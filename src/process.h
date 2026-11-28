@@ -15,45 +15,7 @@
 #include "utils/strings.h"
 #include "utils/trig.h"
 
-static inline float correctPowerTmp(float K, float nInv) { return correct_power_scalar(K, nInv); }
-
-static inline void accumulate_power(buffer_t *buffer, uint32_t base, uint32_t count) {
-    uint32_t i = 0;
-    uint32_t n_vec = count - (count % VEC_LEN);
-    for (; i < n_vec; i += VEC_LEN) {
-        VEC r = {.data = *(vecf_data *)(buffer->blockReal + i)};
-        VEC im = {.data = *(vecf_data *)(buffer->blockImag + i)};
-        VEC p = {.data = *(vecf_data *)(buffer->power + base + i)};
-        *(vecf_data *)(buffer->power + base + i) = p.data + r.data * r.data + im.data * im.data;
-    }
-    for (; i < count; ++i) {
-        buffer->power[base + i] += (buffer->blockReal[i] * buffer->blockReal[i]) + (buffer->blockImag[i] * buffer->blockImag[i]);
-    }
-}
-
-/* Accumulate the per-harmonic Wilkie-corrected IHS power.  The input buffer
- * holds Rayleigh-scale harmonic powers because refresh_weighted_signal_buffer()
- * normalizes |Z_k|^2 to unit expectation. */
-static inline void accumulate_power_corrected(buffer_t *buffer, uint32_t base, uint32_t count, float nInv) {
-    uint32_t i = 0;
-    uint32_t n_vec = count - (count % VEC_LEN);
-    for (; i < n_vec; i += VEC_LEN) {
-        VEC r = {.data = *(vecf_data *)(buffer->blockReal + i)};
-        VEC im = {.data = *(vecf_data *)(buffer->blockImag + i)};
-        VEC q = {.data = r.data * r.data + im.data * im.data};
-        VEC corrected = correctPower(q, nInv);
-        VEC p = {.data = *(vecf_data *)(buffer->power + base + i)};
-        *(vecf_data *)(buffer->power + base + i) = p.data + corrected.data;
-    }
-    for (; i < count; ++i) {
-        float q = (buffer->blockReal[i] * buffer->blockReal[i]) + (buffer->blockImag[i] * buffer->blockImag[i]);
-        buffer->power[base + i] += correct_power_scalar(q, nInv);
-    }
-}
-
 static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq) {
-    // Grow the power grid on demand: serial sweeps need the full nfreq+1 entries,
-    // while parallel workers only need their slice (slice_nfreq+1).
     if (!buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
     memset(buffer->power, 0, ((size_t)nfreq + 1U) * sizeof(float));
 
@@ -63,62 +25,102 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
     if (!(n_inv > 0.0f) || !float_is_finite_bits(n_inv)) n_inv = 0.0f;
     const bool use_corrected = corrected && (n_inv > 0.0f);
 
-    nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
-
-    const size_t num_blocks = ((size_t)nfreq + (size_t)buffer->activeOutputLen - 1U) / (size_t)buffer->activeOutputLen;
-    const size_t block_len = (size_t)buffer->activeOutputLen;
-
-    /* Full blocks run in the NuFFT's slot order and only the per-frequency
-     * power is bit-reversed (once per block, after all harmonics are summed);
-     * the final partial block stays frequency-ordered because it must not
-     * solve beyond nfreq.  A single harmonic is not worth it: the deferred path
-     * then permutes as much as the classic one, so `terms == 1` keeps the
-     * per-call permutation. */
-    const bool deferred = buffer->terms >= 2U && nufft1_workspace_slots_ok(buffer->nufftWorkspace) != 0;
-
-    /* Two-level ladder, one harmonic at a time: the term factor is folded into
-     * the base frequency and the step, so only row 0 is ever live and a buffer
-     * needs just two state plus two step rows.  Every MAX_TWIDDLE_REUSE blocks
-     * the state is rebuilt from an exact double phase (level 1), otherwise it is
-     * advanced by one complex multiply per block (level 0) - no third level. */
-    for (uint32_t t = 0; t < buffer->terms; ++t) {
-        if (ladder_start(&buffer->ladder, buffer->x, (size_t)buffer->n, (size_t)buffer->paddedLen, 1U, buffer->activeOutputLen, num_blocks,
-                         fmin * (double)(t + 1U), fstep * (double)(t + 1U), buffer->wy, NULL, 0.0f) != 0) {
-            return false;
-        }
-        /* Row 0 never moves: hoist the NuFFT input pointers out of the loop. */
-        const float *state_r = NULL;
-        const float *state_i = NULL;
-        ladder_state(&buffer->ladder, 0, &state_r, &state_i);
-        for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-            uint32_t base = (uint32_t)(block_idx * block_len);
-            uint32_t count = (uint32_t)block_len;
-            if ((size_t)base + count > nfreq) count = nfreq - base;
-            const bool slot_block = deferred && (count == block_len);
-            if (block_idx > 0U) ladder_advance(&buffer->ladder, block_idx);
-            if (slot_block)
-                nufft1_execute_slots(buffer->nufftWorkspace, state_r, state_i, buffer->blockReal, buffer->blockImag, (int)(t + 1U));
-            else
-                nufft1_execute(buffer->nufftWorkspace, state_r, state_i, buffer->blockReal, buffer->blockImag, (int)(t + 1U));
-            /* The accumulation is elementwise, so it runs in whichever order the
-             * NuFFT produced; the per-block slot -> grid conversion below fixes
-             * the order once, after every harmonic has been added - with the
-             * same per-point operation order as the frequency-ordered path, so
-             * the spectrum stays bit-identical. */
-            if (use_corrected)
-                accumulate_power_corrected(buffer, base, count, n_inv);
-            else
-                accumulate_power(buffer, base, count);
-        }
+    if (nufft1_workspace_get_active_mpoints(buffer->nufftWorkspace) != (int)buffer->n) {
+        nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     }
 
-    if (deferred) {
-        /* One bit reversal of the scalar power grid per block, instead of one
-         * permutation of the complex NuFFT output per (harmonic, block). */
-        for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-            const uint32_t base = (uint32_t)(block_idx * block_len);
-            if (base + block_len > nfreq) break; /* the partial tail is already ordered */
-            nufft1_slots_to_grid(buffer->nufftWorkspace, buffer->power + base, (int)block_len);
+    const uint32_t block_len = buffer->activeOutputLen;
+    if (block_len == 0U || !buffer->blockAcc || !buffer->blockReal || !buffer->blockImag) return false;
+
+    const size_t num_blocks = ((size_t)nfreq + (size_t)block_len - 1U) / (size_t)block_len;
+    const bool deferred = nufft1_workspace_slots_ok(buffer->nufftWorkspace) != 0;
+    const int exec_mode = deferred ? NUFFT1_OUT_SLOTS_RAW : NUFFT1_OUT_NATURAL;
+    const float *deconv = nufft1_deconv(params->nufftPlan);
+    const float *slot_dec = deferred ? nufft1_slot_deconv(params->nufftPlan) : NULL;
+    if (!deconv || (deferred && !slot_dec)) return false;
+
+    VEC *acc = (VEC *)buffer->blockAcc;
+    VEC *out_r = (VEC *)buffer->blockReal;
+    VEC *out_i = (VEC *)buffer->blockImag;
+
+    for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        const size_t rem_blocks = num_blocks - block_base;
+        const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
+        const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
+        const int total_remaining = (int)(nfreq - base);
+
+        memset(acc, 0, (size_t)block_len * sizeof(VEC));
+
+        const bool wilkie_in_slots = use_corrected && (buffer->terms >= 2U || !deferred);
+        for (uint32_t t = 0; t < buffer->terms; ++t) {
+            nufft1_execute_breadth(buffer->nufftWorkspace, buffer->x, buffer->wy, fmin, (int)block_len, (int)block_base, (int)(t + 1U), exec_mode,
+                                   buffer->blockReal, buffer->blockImag);
+            if (wilkie_in_slots) {
+                if (deferred) {
+                    for (uint32_t s = 0; s < block_len; ++s) {
+                        const vecf_data sd = SET_VEC(slot_dec[s]).data;
+                        const VEC q = {.data = (out_r[s].data * out_r[s].data + out_i[s].data * out_i[s].data) * (sd * sd)};
+                        const VEC corr = correctPower(q, n_inv);
+                        acc[s].data += corr.data;
+                    }
+                } else {
+                    for (uint32_t s = 0; s < block_len; ++s) {
+                        const VEC q = {.data = out_r[s].data * out_r[s].data + out_i[s].data * out_i[s].data};
+                        const VEC corr = correctPower(q, n_inv);
+                        acc[s].data += corr.data;
+                    }
+                }
+            } else {
+                for (uint32_t s = 0; s < block_len; ++s) {
+                    acc[s].data += out_r[s].data * out_r[s].data + out_i[s].data * out_i[s].data;
+                }
+            }
+        }
+
+        if (deferred) {
+            nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->blockAcc, buffer->power + base, (int)block_len, active_lanes, total_remaining);
+            if (!wilkie_in_slots) {
+                for (int v = 0; v < active_lanes; ++v) {
+                    const uint32_t lane_base = base + (uint32_t)v * block_len;
+                    if (lane_base >= nfreq) break;
+                    uint32_t count_v = block_len;
+                    if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                    float *dst = buffer->power + lane_base;
+                    uint32_t k = 0;
+                    uint32_t n_vec = count_v - (count_v % (uint32_t)VEC_LEN);
+                    if (use_corrected) {
+                        for (; k < n_vec; k += (uint32_t)VEC_LEN) {
+                            VEC d = {.data = *(vecf_data *)(deconv + k)};
+                            VEC p = {.data = *(vecf_data *)(dst + k)};
+                            VEC q = {.data = p.data * (d.data * d.data)};
+                            *(vecf_data *)(dst + k) = correctPower(q, n_inv).data;
+                        }
+                        for (; k < count_v; ++k) {
+                            float d = deconv[k];
+                            dst[k] = correct_power_scalar(dst[k] * (d * d), n_inv);
+                        }
+                    } else {
+                        for (; k < n_vec; k += (uint32_t)VEC_LEN) {
+                            VEC d = {.data = *(vecf_data *)(deconv + k)};
+                            VEC p = {.data = *(vecf_data *)(dst + k)};
+                            *(vecf_data *)(dst + k) = p.data * (d.data * d.data);
+                        }
+                        for (; k < count_v; ++k) {
+                            float d = deconv[k];
+                            dst[k] *= d * d;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                float *dst = buffer->power + lane_base;
+                for (uint32_t k = 0; k < count_v; ++k) dst[k] = acc[k].values[v];
+            }
         }
     }
     return true;
@@ -248,6 +250,8 @@ static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
     buf->resolvedUseAov = primary->resolvedUseAov;
     buf->resolvedStatistic = primary->resolvedStatistic;
 
+    nufft1_workspace_copy_precomputed(buf->nufftWorkspace, primary->nufftWorkspace);
+
     // Run serial IHS sweep on this worker's frequency sub-range
     double slice_fmin = ctx->fmin + (double)work->freq_start * ctx->fstep;
     if (!execute_nufft_sweep(buf, ctx->params, slice_fmin, ctx->fstep, work->slice_nfreq)) {
@@ -306,8 +310,8 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
     if (nworksets < 2U) nworksets = 2U;
 
     // Keep the primary's full plan (activated with nfreq before this sweep) instead of
-    // re-activating a per-thread plan: the smaller plan/ladder changes the numerics vs
-    // serial. Workers copy the primary's plan, so parallel == serial bit-for-bit.
+    // re-activating a per-thread plan so parallel == serial.
+    nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     uint32_t per_thread_nfreq = (nfreq + nworksets - 1U) / nworksets;
     (void)per_thread_nfreq;
 
@@ -502,8 +506,8 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
     if (nworksets < 2U) nworksets = 2U;
 
     // Keep the primary's full plan (activated with nfreq before this sweep) instead of
-    // re-activating a per-thread plan: the smaller plan/ladder changes the numerics vs
-    // serial. Workers copy the primary's plan, so parallel == serial bit-for-bit.
+    // re-activating a per-thread plan so parallel == serial.
+    nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     uint32_t per_thread_nfreq = (nfreq + nworksets - 1U) / nworksets;
     (void)per_thread_nfreq;
 

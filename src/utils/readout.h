@@ -56,10 +56,16 @@ static inline void free_buffer(buffer_t* buffer) {
     buffer->blockReal = NULL;
     free(buffer->blockImag);
     buffer->blockImag = NULL;
+    free(buffer->blockAcc);
+    buffer->blockAcc = NULL;
     free(buffer->fftReal);
     buffer->fftReal = NULL;
     free(buffer->fftImag);
     buffer->fftImag = NULL;
+    free(buffer->fftReal2);
+    buffer->fftReal2 = NULL;
+    free(buffer->fftImag2);
+    buffer->fftImag2 = NULL;
     free(buffer->cobraReal);
     buffer->cobraReal = NULL;
     free(buffer->cobraImag);
@@ -83,13 +89,17 @@ static inline void free_buffer(buffer_t* buffer) {
     buffer->aovPowerGrid = NULL;
     free(buffer->aovConditionGrid);
     buffer->aovConditionGrid = NULL;
+    free(buffer->aovWeights);
+    buffer->aovWeights = NULL;
+    free(buffer->aovYWeights);
+    buffer->aovYWeights = NULL;
+    buffer->aovWeightsCap = 0;
     buffer->aovArrayCap = 0;
     buffer->aovTerms = 0;
     free(buffer->aovSolverVec);
     buffer->aovSolverVec = NULL;
     buffer->aovSolverVecCap = 0;
     buffer->aovSolverTerms = 0;
-    ladder_free(&buffer->ladder);
     if (buffer->peaks) {
         free(buffer->peaks);
         buffer->peaks = NULL;
@@ -110,10 +120,10 @@ static inline void free_buffer(buffer_t* buffer) {
     }
 }
 
-// Lazily allocate (or grow) AoV working arrays to exactly the required capacity.
-static inline bool buffer_ensure_aov_arrays(buffer_t* buffer, size_t cap, int nterms) {
-    if (buffer->aovSw && buffer->aovArrayCap >= cap && buffer->aovTerms >= nterms) return true;
-    // Free old (too-small) arrays
+// Lazily allocate (or grow) breadth AoV working arrays (VEC_LEN floats per slot).
+static inline bool buffer_ensure_aov_arrays(buffer_t* buffer, size_t slot_cap, int nterms) {
+    size_t vcap = slot_cap * (size_t)VEC_LEN;
+    if (buffer->aovSw && buffer->aovArrayCap >= slot_cap && buffer->aovTerms >= nterms) return true;
     free(buffer->aovSw);
     buffer->aovSw = NULL;
     free(buffer->aovCw);
@@ -133,21 +143,38 @@ static inline bool buffer_ensure_aov_arrays(buffer_t* buffer, size_t cap, int nt
     buffer->aovArrayCap = 0;
     buffer->aovTerms = 0;
     int max_factor = 2 * nterms;
-    size_t trig_len = (size_t)(max_factor + 1) * cap;
-    size_t ytrig_len = (size_t)(nterms + 1) * cap;
+    size_t trig_len = (size_t)(max_factor + 1) * vcap;
+    size_t ytrig_len = (size_t)(nterms + 1) * vcap;
     buffer->aovSw = aligned_alloc(64, round_buffer(trig_len * sizeof(float)));
     buffer->aovCw = aligned_alloc(64, round_buffer(trig_len * sizeof(float)));
     buffer->aovSyw = aligned_alloc(64, round_buffer(ytrig_len * sizeof(float)));
     buffer->aovCyw = aligned_alloc(64, round_buffer(ytrig_len * sizeof(float)));
-    buffer->aovPower = aligned_alloc(64, round_buffer(cap * sizeof(float)));
-    buffer->aovCondition = aligned_alloc(64, round_buffer(cap * sizeof(float)));
-    buffer->aovPowerGrid = aligned_alloc(64, round_buffer(cap * sizeof(float)));
-    buffer->aovConditionGrid = aligned_alloc(64, round_buffer(cap * sizeof(float)));
+    buffer->aovPower = aligned_alloc(64, round_buffer(vcap * sizeof(float)));
+    buffer->aovCondition = aligned_alloc(64, round_buffer(vcap * sizeof(float)));
+    buffer->aovPowerGrid = aligned_alloc(64, round_buffer(vcap * sizeof(float)));
+    buffer->aovConditionGrid = aligned_alloc(64, round_buffer(vcap * sizeof(float)));
     if (!buffer->aovSw || !buffer->aovCw || !buffer->aovSyw || !buffer->aovCyw || !buffer->aovPower || !buffer->aovCondition || !buffer->aovPowerGrid ||
         !buffer->aovConditionGrid)
         return false;
-    buffer->aovArrayCap = cap;
+    buffer->aovArrayCap = slot_cap;
     buffer->aovTerms = nterms;
+    return true;
+}
+
+static inline bool buffer_ensure_aov_weights(buffer_t* buffer, size_t npoints) {
+    if (buffer->aovWeights && buffer->aovYWeights && buffer->aovWeightsCap >= npoints) return true;
+    float* nw = aligned_alloc(64, round_buffer(npoints * sizeof(float)));
+    float* nyw = aligned_alloc(64, round_buffer(npoints * sizeof(float)));
+    if (!nw || !nyw) {
+        free(nw);
+        free(nyw);
+        return false;
+    }
+    free(buffer->aovWeights);
+    free(buffer->aovYWeights);
+    buffer->aovWeights = nw;
+    buffer->aovYWeights = nyw;
+    buffer->aovWeightsCap = npoints;
     return true;
 }
 
@@ -228,13 +255,17 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     if (mode_uses_direct_eval_grid(params->mode) && !buffer->power) goto error;
     if (params_may_use_ihs(params) && !buffer->power) goto error;
     if (!buffer->blockReal) {
-        buffer->blockReal = aligned_alloc(64, round_buffer((size_t)params->outputLen * sizeof(float)));
+        buffer->blockReal = aligned_alloc(64, round_buffer((size_t)params->outputLen * (size_t)VEC_LEN * sizeof(float)));
     }
     if (!buffer->blockReal) goto error;
     if (!buffer->blockImag) {
-        buffer->blockImag = aligned_alloc(64, round_buffer((size_t)params->outputLen * sizeof(float)));
+        buffer->blockImag = aligned_alloc(64, round_buffer((size_t)params->outputLen * (size_t)VEC_LEN * sizeof(float)));
     }
     if (!buffer->blockImag) goto error;
+    if (!buffer->blockAcc) {
+        buffer->blockAcc = aligned_alloc(64, round_buffer((size_t)params->outputLen * (size_t)VEC_LEN * sizeof(float)));
+    }
+    if (!buffer->blockAcc) goto error;
     if (!buffer->fftReal) {
         buffer->fftReal = aligned_alloc(64, round_buffer(params->nufftExternalSizes.fft_len * sizeof(float)));
     }
@@ -243,6 +274,16 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
         buffer->fftImag = aligned_alloc(64, round_buffer(params->nufftExternalSizes.fft_len * sizeof(float)));
     }
     if (!buffer->fftImag) goto error;
+    if (params_may_use_aov(params)) {
+        if (!buffer->fftReal2) {
+            buffer->fftReal2 = aligned_alloc(64, round_buffer(params->nufftExternalSizes.fft_len * sizeof(float)));
+        }
+        if (!buffer->fftReal2) goto error;
+        if (!buffer->fftImag2) {
+            buffer->fftImag2 = aligned_alloc(64, round_buffer(params->nufftExternalSizes.fft_len * sizeof(float)));
+        }
+        if (!buffer->fftImag2) goto error;
+    }
     if (!buffer->cobraReal) {
         buffer->cobraReal = aligned_alloc(64, round_buffer(params->nufftExternalSizes.cobra_len * sizeof(float)));
     }
@@ -254,6 +295,9 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     if (!buffer->nufftWorkspace) {
         if (!params->nufftPlan) goto error;
         buffer->nufftWorkspace = nufft1_create_workspace(params->nufftPlan, buffer->fftReal, buffer->fftImag, buffer->cobraReal, buffer->cobraImag);
+        if (buffer->nufftWorkspace && buffer->fftReal2 && buffer->fftImag2) {
+            nufft1_workspace_set_pair_buffers(buffer->nufftWorkspace, buffer->fftReal2, buffer->fftImag2);
+        }
     }
     if (!buffer->nufftWorkspace) goto error;
     if (params_may_use_aov(params) && !buffer->aovScratch) {

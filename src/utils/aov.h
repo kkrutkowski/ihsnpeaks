@@ -8,7 +8,6 @@
 #include <string.h>
 
 #include "common.h"
-#include "ladder.h"
 #include "readout.h"
 #include "simd.h"
 #include "strings.h"
@@ -616,12 +615,155 @@ static inline void aov_stream_peak_value(aov_peak_stream_t *stream, buffer_t *bu
     stream->center_r2 = r2;
 }
 
+static inline void aov_gls_breadth(const VEC *Sw, const VEC *Cw, const VEC *Syw, const VEC *Cyw, int nslots, float chi2_ref, const float *slot_dec,
+                                   VEC *power_out, VEC *condition_out) {
+    const float inv_chi2_ref = 1.0f / chi2_ref;
+    const vecf_data v_half = SET_VEC(0.5f).data;
+    const vecf_data v_sqrt_half = SET_VEC((float)M_SQRT1_2).data;
+    const vecf_data v_zero = SET_VEC(0.0f).data;
+    const vecf_data v_one = SET_VEC(1.0f).data;
+    const vecf_data v_two = SET_VEC(2.0f).data;
+    const vecf_data v_three = SET_VEC(3.0f).data;
+    const vecf_data v_limit = SET_VEC(0.9999999f).data;
+
+    for (int s = 0; s < nslots; ++s) {
+        const vecf_data ws = Cw[s].data;
+        const vecf_data yws = Cyw[s].data;
+        const vecf_data inv_ws = v_one / ws;
+
+        const vecf_data S = Sw[(size_t)nslots + (size_t)s].data;
+        const vecf_data C = Cw[(size_t)nslots + (size_t)s].data;
+        const vecf_data S2 = Sw[(size_t)2 * (size_t)nslots + (size_t)s].data;
+        const vecf_data C2 = Cw[(size_t)2 * (size_t)nslots + (size_t)s].data;
+        const vecf_data Sh = Syw[(size_t)nslots + (size_t)s].data;
+        const vecf_data Ch = Cyw[(size_t)nslots + (size_t)s].data;
+
+        const vecf_data num = S2 - (v_two * S * C * inv_ws);
+        const vecf_data den = C2 - ((C * C - S * S) * inv_ws);
+        const vecf_data radius = vecf_sqrt((VEC){.data = num * num + den * den}).data;
+
+        const veci_data nz = (radius != v_zero);
+        const veci_data den_neg = (den < v_zero);
+        const vecf_data den_abs = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)den_neg}, (VEC){.data = -den}, (VEC){.data = den}).data;
+        const vecf_data den_sign = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)den_neg}, SET_VEC(-1.0f), SET_VEC(1.0f)).data;
+        const vecf_data safe_rad = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)nz}, (VEC){.data = radius}, SET_VEC(1.0f)).data;
+        const vecf_data S2w = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)nz}, (VEC){.data = den_sign * num / safe_rad}, SET_VEC(0.0f)).data;
+        const vecf_data C2w = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)nz}, (VEC){.data = den_abs / safe_rad}, SET_VEC(1.0f)).data;
+
+        vecf_data one_plus_c2 = v_one + C2w;
+        vecf_data one_minus_c2 = v_one - C2w;
+        one_plus_c2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(one_plus_c2 < v_zero)}, SET_VEC(0.0f), (VEC){.data = one_plus_c2}).data;
+        one_minus_c2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(one_minus_c2 < v_zero)}, SET_VEC(0.0f), (VEC){.data = one_minus_c2}).data;
+
+        const vecf_data Ctau = v_sqrt_half * vecf_sqrt((VEC){.data = one_plus_c2}).data;
+        const vecf_data abs_Stau = v_sqrt_half * vecf_sqrt((VEC){.data = one_minus_c2}).data;
+        vecf_data Stau = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(S2w > v_zero)}, (VEC){.data = abs_Stau}, SET_VEC(0.0f)).data;
+        Stau = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(S2w < v_zero)}, (VEC){.data = -abs_Stau}, (VEC){.data = Stau}).data;
+
+        vecf_data YC = Ch * Ctau + Sh * Stau;
+        vecf_data YS = Sh * Ctau - Ch * Stau;
+        const vecf_data XC = C * Ctau + S * Stau;
+        const vecf_data XS = S * Ctau - C * Stau;
+
+        vecf_data CC = v_half * (ws + C2 * C2w + S2 * S2w);
+        vecf_data SS = v_half * (ws - (C2 * C2w + S2 * S2w));
+        CC -= (XC * XC) * inv_ws;
+        SS -= (XS * XS) * inv_ws;
+        YC -= (yws * XC) * inv_ws;
+        YS -= (yws * XS) * inv_ws;
+
+        const float dec = slot_dec ? slot_dec[s] : 1.0f;
+        const vecf_data raw_r2 = ((YC * YC) / CC + (YS * YS) / SS) * SET_VEC(dec * inv_chi2_ref).data;
+        VEC clamped;
+        for (int v = 0; v < VEC_LEN; ++v) clamped.values[v] = aov_clamp_r2(((VEC){.data = raw_r2}).values[v]);
+        power_out[s] = clamped;
+
+        if (condition_out) {
+            const vecf_data c = C * inv_ws;
+            const vecf_data sn = S * inv_ws;
+            const vecf_data c2 = C2 * inv_ws;
+            const vecf_data s2 = S2 * inv_ws;
+            const vecf_data c2_plus_s2 = c * c + sn * sn;
+            const vecf_data k2_num_r = c2 - c * c + sn * sn;
+            const vecf_data k2_num_i = s2 - v_two * c * sn;
+            const vecf_data k2_den = v_one - c2_plus_s2;
+
+            vecf_data k1_abs2 = c2_plus_s2;
+            k1_abs2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k1_abs2 > v_limit)}, (VEC){.data = v_limit}, (VEC){.data = k1_abs2}).data;
+            k1_abs2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k1_abs2 >= v_zero)}, (VEC){.data = k1_abs2}, (VEC){.data = v_limit}).data;
+
+            const vecf_data k2_den_safe = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k2_den > v_zero)}, (VEC){.data = k2_den}, SET_VEC(1.0f)).data;
+            const vecf_data k2_ratio = (k2_num_r * k2_num_r + k2_num_i * k2_num_i) / (k2_den_safe * k2_den_safe);
+            vecf_data k2_abs2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k2_den > v_zero)}, (VEC){.data = k2_ratio}, (VEC){.data = v_limit}).data;
+            k2_abs2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k2_abs2 > v_limit)}, (VEC){.data = v_limit}, (VEC){.data = k2_abs2}).data;
+            k2_abs2 = (vecf_data)vecf_select_f((UVEC){.data = (vecu_data)(k2_abs2 >= v_zero)}, (VEC){.data = k2_abs2}, (VEC){.data = v_limit}).data;
+
+            const vecf_data r1 = vecf_sqrt((VEC){.data = k1_abs2}).data;
+            const vecf_data r2 = vecf_sqrt((VEC){.data = k2_abs2}).data;
+            condition_out[s].data = v_three * ((v_one + r1) / (v_one - r1)) * ((v_one + r2) / (v_one - r2));
+        }
+    }
+}
+
+static inline int aov_solve_periodogram_breadth(const VEC *Sw, const VEC *Cw, const VEC *Syw, const VEC *Cyw, int nslots, int degree, float chi2_ref,
+                                                const float *slot_dec, VEC *power_out, VEC *condition_out, buffer_t *buffer) {
+    int norder = (2 * degree) + 1;
+    if (!buffer_ensure_aov_solver_vec(buffer, degree)) return -1;
+    VEC *rows = (VEC *)buffer->aovSolverVec;
+    if (!rows || buffer->aovSolverVecCap < (size_t)(2 * (norder + 1) + 6 * norder)) return -1;
+    VEC *Rr = rows;
+    VEC *Ri = Rr + (size_t)norder + 1U;
+    VEC *Yr = Ri + (size_t)norder + 1U;
+    VEC *Yi = Yr + (size_t)norder;
+    VEC *Xr = Yi + (size_t)norder;
+    VEC *Xi = Xr + (size_t)norder;
+    VEC *Ar = Xi + (size_t)norder;
+    VEC *Ai = Ar + (size_t)norder;
+
+    const float inv_chi2_ref = 1.0f / chi2_ref;
+    for (int s = 0; s < nslots; ++s) {
+        for (int k = 0; k < norder; ++k) {
+            int h = k - degree;
+            const size_t off = (size_t)k * (size_t)nslots + (size_t)s;
+            Rr[k].data = Cw[off].data;
+            Ri[k].data = -Sw[off].data;
+            if (h == 0) {
+                Yr[k].data = Cyw[s].data;
+                Yi[k].data = SET_VEC(0.0f).data;
+            } else if (h > 0) {
+                const size_t yoff = (size_t)h * (size_t)nslots + (size_t)s;
+                Yr[k].data = Cyw[yoff].data;
+                Yi[k].data = -Syw[yoff].data;
+            } else {
+                const size_t yoff = (size_t)(-h) * (size_t)nslots + (size_t)s;
+                Yr[k].data = Cyw[yoff].data;
+                Yi[k].data = Syw[yoff].data;
+            }
+        }
+        Rr[norder] = SET_VEC(0.0f);
+        Ri[norder] = SET_VEC(0.0f);
+
+        VEC cond = aov_solve_levinson_vec((size_t)norder, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
+        if (condition_out) condition_out[s] = cond;
+
+        const float scale = (slot_dec ? slot_dec[s] : 1.0f) * inv_chi2_ref;
+        VEC out;
+        for (int lane = 0; lane < VEC_LEN; ++lane) {
+            if (aov_condition_is_singular(cond.values[lane])) {
+                out.values[lane] = aov_invalid_value();
+            } else {
+                out.values[lane] = aov_clamp_r2(Xr[0].values[lane] * scale);
+            }
+        }
+        power_out[s] = out;
+    }
+    return 0;
+}
+
 static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, float threshold, double df,
                                     bool write_spectrum, bool store_power, bool scan_peaks, int precision, char *stringBuff,
                                     const aov_reference_t *precomputed_ref) {
     if (nfreq == 0) return 0;
-    // Power grid is only touched when store_power is requested; grow it on demand
-    // so parallel workers only allocate their slice (slice_nfreq+1).
     if (store_power && !buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return -1;
     if (!aov_target_has_dof(buffer, params->nterms)) {
         if (write_spectrum || store_power) {
@@ -653,103 +795,133 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
     uint32_t block_len = buffer->activeOutputLen;
     if (block_len == 0U) return -1;
 
-    // Block-sized arrays (stride = count <= block_len) — block-streaming design:
-    // each outputLen-sized block is filled with trig sums, solved, and streamed,
-    // then its arrays are reused by the next block. Memory now scales with one
-    // FFT-grid block instead of the full nfreq grid.
     if (!buffer_ensure_aov_arrays(buffer, (size_t)block_len, params->nterms)) return -1;
-    float *Sw = buffer->aovSw;
-    float *Cw = buffer->aovCw;
-    float *Syw = buffer->aovSyw;
-    float *Cyw = buffer->aovCyw;
-    float *power_arr = buffer->aovPower;
-    float *cond_arr = buffer->aovCondition;
+    if (!buffer_ensure_aov_weights(buffer, (size_t)buffer->n)) return -1;
+    if ((!buffer->fftReal2 || !buffer->fftImag2) && buffer->nufftWorkspace) {
+        nufft1_external_sizes sz = nufft1_external_sizes_for_plan((int)buffer->activeGridLen, params->gridMode);
+        if (!buffer->fftReal2) buffer->fftReal2 = aligned_alloc(64, round_buffer(sz.fft_len * sizeof(float)));
+        if (!buffer->fftImag2) buffer->fftImag2 = aligned_alloc(64, round_buffer(sz.fft_len * sizeof(float)));
+        if (!buffer->fftReal2 || !buffer->fftImag2) return -1;
+        nufft1_workspace_set_pair_buffers(buffer->nufftWorkspace, buffer->fftReal2, buffer->fftImag2);
+    }
+
+    float *__restrict w_arr = buffer->aovWeights;
+    float *__restrict yw_arr = buffer->aovYWeights;
+    for (uint32_t m = 0; m < buffer->n; ++m) {
+        float w = 1.0f / ((buffer->dy[m] * buffer->dy[m]) + params->epsilon);
+        w_arr[m] = w;
+        yw_arr[m] = w * (buffer->y[m] - ref.ymean);
+    }
 
     if (nufft1_workspace_get_active_mpoints(buffer->nufftWorkspace) != (int)buffer->n) {
         nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     }
 
-    // Block-by-block: phase 1 (trig sums) + phase 2 (solve) + phase 3 (stream) per block,
-    // then discard. The peak stream state persists across blocks so peaks at block
-    // boundaries are still detected.
     size_t num_blocks = ((size_t)nfreq + (size_t)block_len - 1U) / (size_t)block_len;
     int status = 0;
     aov_peak_stream_t stream = {0};
     int n_eff = periodogram_effective_n(buffer);
     bool is_bayes = (target_statistic(buffer, params) == STATISTIC_BAYES);
 
-    // Two-level twiddle ladder shared by both sum sets: harmonic q holds
-    // weight * exp(2*pi*i*x*q*(fmin + fstep*block_len*block)). The unweighted
-    // (q = 1..2d) and y-weighted (q = 1..d) sums therefore advance the twiddle
-    // once per (block, q) instead of rebuilding it for every block and q.
-    if (ladder_start(&buffer->ladder, buffer->x, (size_t)buffer->n, (size_t)buffer->paddedLen, (uint32_t)max_factor, block_len, num_blocks, fmin, fstep, NULL,
-                     buffer->dy, params->epsilon) != 0) {
-        return -1;
-    }
-
-    // Factor-0 terms are constants and are never rewritten by the block passes,
-    // so initialize them once for the whole (at most block_len long) row space.
-    for (uint32_t i = 0; i < block_len; ++i) {
-        Sw[i] = 0.0f;
-        Cw[i] = ref.ws;
-        Syw[i] = 0.0f;
-        Cyw[i] = ref.yws;
-    }
-
-    /* Deferred bit reversal: full blocks are transformed in the NuFFT's slot
-     * order and only the per-frequency results (R^2 and, for Bayes, the
-     * condition bound) are bit-reversed into grid order.  The final partial
-     * block stays frequency-ordered, so no system is solved beyond nfreq. */
     const bool deferred = nufft1_workspace_slots_ok(buffer->nufftWorkspace) != 0;
+    const int exec_mode = deferred ? NUFFT1_OUT_SLOTS_RAW : NUFFT1_OUT_NATURAL;
+    const float *slot_phi = deferred ? nufft1_slot_phi_hat(params->nufftPlan) : NULL;
+    const float *slot_dec = deferred ? nufft1_slot_deconv(params->nufftPlan) : NULL;
+    if (deferred && (!slot_phi || !slot_dec)) return -1;
 
-    for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-        uint32_t base = (uint32_t)(block_idx * (size_t)block_len);
-        uint32_t count = block_len;
-        if (base + count > nfreq) count = nfreq - base;
-        const bool slot_block = deferred && (count == block_len);
+    VEC *Sw_v = (VEC *)buffer->aovSw;
+    VEC *Cw_v = (VEC *)buffer->aovCw;
+    VEC *Syw_v = (VEC *)buffer->aovSyw;
+    VEC *Cyw_v = (VEC *)buffer->aovCyw;
+    VEC *power_v = (VEC *)buffer->aovPower;
+    VEC *cond_v = is_bayes ? (VEC *)buffer->aovCondition : NULL;
 
-        if (block_idx > 0U) ladder_advance(&buffer->ladder, block_idx);
+    const vecf_data v_zero = SET_VEC(0.0f).data;
+    const vecf_data v_ws = SET_VEC(ref.ws).data;
+    const vecf_data v_yws = SET_VEC(ref.yws).data;
+    if (slot_phi) {
+        for (uint32_t s = 0; s < block_len; ++s) {
+            const vecf_data phi = SET_VEC(slot_phi[s]).data;
+            Sw_v[s].data = v_zero;
+            Cw_v[s].data = v_ws * phi;
+            Syw_v[s].data = v_zero;
+            Cyw_v[s].data = v_yws * phi;
+        }
+    } else {
+        for (uint32_t s = 0; s < block_len; ++s) {
+            Sw_v[s].data = v_zero;
+            Cw_v[s].data = v_ws;
+            Syw_v[s].data = v_zero;
+            Cyw_v[s].data = v_yws;
+        }
+    }
 
-        // Phase 1: trig sums for this block (one merged pass, stride = count)
-        ladder_block_sums(&buffer->ladder, buffer->nufftWorkspace, buffer->y, ref.ymean, Sw, Cw, Syw, Cyw, buffer->blockReal, buffer->blockImag, count,
-                          slot_block);
+    const size_t row_floats = (size_t)block_len * (size_t)VEC_LEN;
+    float *bayes_arr = buffer->blockReal;
 
-        // Phase 2: solve this block
+    for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        const size_t rem_blocks = num_blocks - block_base;
+        const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
+        const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
+        const int total_remaining = (int)(nfreq - base);
+
+        for (int q = 1; q <= degree; ++q) {
+            const size_t qoff = (size_t)q * row_floats;
+            nufft1_execute_breadth_pair(buffer->nufftWorkspace, buffer->x, w_arr, yw_arr, fmin, (int)block_len, (int)block_base, q, exec_mode,
+                                        buffer->aovCw + qoff, buffer->aovSw + qoff, buffer->aovCyw + qoff, buffer->aovSyw + qoff);
+        }
+        for (int q = degree + 1; q <= max_factor; ++q) {
+            const size_t qoff = (size_t)q * row_floats;
+            nufft1_execute_breadth(buffer->nufftWorkspace, buffer->x, w_arr, fmin, (int)block_len, (int)block_base, q, exec_mode, buffer->aovCw + qoff,
+                                   buffer->aovSw + qoff);
+        }
+
         if (degree == 1) {
-            aov_gls_impl(Sw, Cw, Syw, Cyw, (int)count, ref.ws, ref.yws, ref.chi2_ref, power_arr, cond_arr);
+            aov_gls_breadth(Sw_v, Cw_v, Syw_v, Cyw_v, (int)block_len, ref.chi2_ref, slot_dec, power_v, cond_v);
         } else {
-            status = aov_solve_periodogram_vec(Sw, Cw, Syw, Cyw, (int)count, degree, ref.chi2_ref, power_arr, cond_arr, buffer);
+            status = aov_solve_periodogram_breadth(Sw_v, Cw_v, Syw_v, Cyw_v, (int)block_len, degree, ref.chi2_ref, slot_dec, power_v, cond_v, buffer);
             if (status != 0) break;
         }
 
-        // Phase 2b: only the results are permuted back into grid order
-        float *power_grid = power_arr;
-        float *cond_grid = cond_arr;
-        if (slot_block) {
-            power_grid = buffer->aovPowerGrid;
-            cond_grid = buffer->aovConditionGrid;
+        if (deferred) {
+            nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->aovPower, buffer->aovPowerGrid, (int)block_len, active_lanes, total_remaining);
             if (is_bayes)
-                nufft1_results_to_grid_pair(buffer->nufftWorkspace, power_arr, cond_arr, power_grid, cond_grid, (int)count);
-            else
-                nufft1_results_to_grid(buffer->nufftWorkspace, power_arr, power_grid, (int)count);
+                nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->aovCondition, buffer->aovConditionGrid, (int)block_len, active_lanes,
+                                            total_remaining);
+        } else {
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                float *pdst = buffer->aovPowerGrid + (size_t)v * (size_t)block_len;
+                float *cdst = is_bayes ? (buffer->aovConditionGrid + (size_t)v * (size_t)block_len) : NULL;
+                for (uint32_t k = 0; k < count_v; ++k) {
+                    pdst[k] = power_v[k].values[v];
+                    if (cdst) cdst[k] = cond_v[k].values[v];
+                }
+            }
         }
 
-        // Phase 3: stream this block with global frequency indices
-        float *bayes_arr = Sw;
-        if (is_bayes) {
-            /* The batch converter expects the (2d+1)*P upper bound and
-             * removes the dimensional factor internally. */
-            nll_convert_spectrum_bayes_batch(power_grid, cond_grid, bayes_arr, count, degree, n_eff);
-        }
-
-        for (uint32_t i = 0; i < count; ++i) {
-            uint32_t idx = base + i;
-            double freq = fmin + ((double)idx * fstep);
-            float r2_val = power_grid[i];
-            float stream_val = is_bayes ? bayes_arr[i] : r2_val;
-            if (store_power) buffer->power[idx] = stream_val;
-            aov_stream_peak_value(&stream, buffer, params, freq, stream_val, r2_val, idx, nfreq, threshold, fstep, df, stringBuff, precision, write_spectrum,
-                                  scan_peaks);
+        for (int v = 0; v < active_lanes; ++v) {
+            const uint32_t lane_base = base + (uint32_t)v * block_len;
+            if (lane_base >= nfreq) break;
+            uint32_t count_v = block_len;
+            if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+            const float *power_grid = buffer->aovPowerGrid + (size_t)v * (size_t)block_len;
+            if (is_bayes) {
+                const float *cond_grid = buffer->aovConditionGrid + (size_t)v * (size_t)block_len;
+                nll_convert_spectrum_bayes_batch(power_grid, cond_grid, bayes_arr, count_v, degree, n_eff);
+            }
+            for (uint32_t i = 0; i < count_v; ++i) {
+                const uint32_t idx = lane_base + i;
+                const double freq = fmin + ((double)idx * fstep);
+                const float r2_val = power_grid[i];
+                const float stream_val = is_bayes ? bayes_arr[i] : r2_val;
+                if (store_power) buffer->power[idx] = stream_val;
+                aov_stream_peak_value(&stream, buffer, params, freq, stream_val, r2_val, idx, nfreq, threshold, fstep, df, stringBuff, precision,
+                                      write_spectrum, scan_peaks);
+            }
         }
     }
     return status;

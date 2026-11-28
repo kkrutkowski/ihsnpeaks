@@ -288,32 +288,65 @@ static int lc_progress_is_cancelled(lc_progress_t *p) { return p ? atomic_load(&
 
 /* Progress-aware serial IHS sweep (mirrors execute_nufft_sweep).
  * If skip_precompute is true, the caller has already precomputed (and this workspace copied it). */
-static bool lc_ihs_sweep_progress(buffer_t *buffer, double fmin, double fstep, uint32_t nfreq, lc_progress_t *progress, bool skip_precompute) {
+static bool lc_ihs_sweep_progress(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, lc_progress_t *progress,
+                                  bool skip_precompute) {
     if (!buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
     memset(buffer->power, 0, ((size_t)nfreq + 1U) * sizeof(float));
-    if (!skip_precompute) {
+    if (!skip_precompute && nufft1_workspace_get_active_mpoints(buffer->nufftWorkspace) != (int)buffer->n) {
         nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     }
 
-    size_t num_blocks = ((size_t)nfreq + (size_t)buffer->activeOutputLen - 1U) / (size_t)buffer->activeOutputLen;
-    /* Two-level ladder, one harmonic per term (term factor folded into the base
-     * frequency and step); exact-phase resync every MAX_TWIDDLE_REUSE blocks. */
-    for (uint32_t t = 0; t < buffer->terms; ++t) {
-        if (ladder_start(&buffer->ladder, buffer->x, (size_t)buffer->n, (size_t)buffer->paddedLen, 1U, buffer->activeOutputLen, num_blocks,
-                         fmin * (double)(t + 1U), fstep * (double)(t + 1U), buffer->wy, NULL, 0.0f) != 0) {
-            return false;
+    const uint32_t block_len = buffer->activeOutputLen;
+    if (block_len == 0U || !buffer->blockAcc || !buffer->blockReal || !buffer->blockImag) return false;
+
+    const size_t num_blocks = ((size_t)nfreq + (size_t)block_len - 1U) / (size_t)block_len;
+    const bool deferred = nufft1_workspace_slots_ok(buffer->nufftWorkspace) != 0;
+    const int exec_mode = deferred ? NUFFT1_OUT_SLOTS_RAW : NUFFT1_OUT_NATURAL;
+    const float *deconv = nufft1_deconv(params->nufftPlan);
+    if (!deconv) return false;
+
+    VEC *acc = (VEC *)buffer->blockAcc;
+    VEC *out_r = (VEC *)buffer->blockReal;
+    VEC *out_i = (VEC *)buffer->blockImag;
+
+    for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        const size_t rem_blocks = num_blocks - block_base;
+        const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
+        const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
+        const int total_remaining = (int)(nfreq - base);
+
+        memset(acc, 0, (size_t)block_len * sizeof(VEC));
+        for (uint32_t t = 0; t < buffer->terms; ++t) {
+            nufft1_execute_breadth(buffer->nufftWorkspace, buffer->x, buffer->wy, fmin, (int)block_len, (int)block_base, (int)(t + 1U), exec_mode,
+                                   buffer->blockReal, buffer->blockImag);
+            for (uint32_t s = 0; s < block_len; ++s) {
+                acc[s].data += out_r[s].data * out_r[s].data + out_i[s].data * out_i[s].data;
+            }
+            lc_progress_add_done(progress, (uint32_t)active_lanes);
         }
-        const float *state_r = NULL;
-        const float *state_i = NULL;
-        for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-            uint32_t base = (uint32_t)(block_idx * (size_t)buffer->activeOutputLen);
-            uint32_t count = buffer->activeOutputLen;
-            if (base + count > nfreq) count = nfreq - base;
-            if (block_idx > 0U) ladder_advance(&buffer->ladder, block_idx);
-            ladder_state(&buffer->ladder, 0, &state_r, &state_i);
-            nufft1_execute(buffer->nufftWorkspace, state_r, state_i, buffer->blockReal, buffer->blockImag, (int)(t + 1U));
-            accumulate_power(buffer, base, count);
-            lc_progress_add_done(progress, 1U);
+
+        if (deferred) {
+            nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->blockAcc, buffer->power + base, (int)block_len, active_lanes, total_remaining);
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                float *dst = buffer->power + lane_base;
+                for (uint32_t k = 0; k < count_v; ++k) {
+                    float d = deconv[k];
+                    dst[k] *= d * d;
+                }
+            }
+        } else {
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                float *dst = buffer->power + lane_base;
+                for (uint32_t k = 0; k < count_v; ++k) dst[k] = acc[k].values[v];
+            }
         }
     }
     return true;
@@ -347,7 +380,7 @@ static void lc_ihs_slice_worker(void *data, long i, int tid) {
     nufft1_workspace_copy_precomputed(buf->nufftWorkspace, primary->nufftWorkspace);
 
     double slice_fmin = ctx->fmin + (double)work->freq_start * ctx->fstep;
-    work->status = lc_ihs_sweep_progress(buf, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->progress, true) ? 0 : -1;
+    work->status = lc_ihs_sweep_progress(buf, ctx->params, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->progress, true) ? 0 : -1;
 
     buf->x = own_x; buf->y = own_y; buf->dy = own_dy; buf->wy = own_wy;
 }
@@ -360,7 +393,7 @@ static bool lc_execute_ihs_sweep_parallel(buffer_t *buffer, parameters *params, 
         uint32_t outLen = buffer->activeOutputLen > 0 ? buffer->activeOutputLen : 1;
         uint32_t nb = (nfreq + outLen - 1U) / outLen;
         lc_progress_set_total(progress, (uint32_t)buffer->terms * nb);
-        return lc_ihs_sweep_progress(buffer, fmin, fstep, nfreq, progress, false);
+        return lc_ihs_sweep_progress(buffer, params, fmin, fstep, nfreq, progress, false);
     }
 
     int nthreads = pool->n_threads;
@@ -436,53 +469,126 @@ static int lc_aov_sweep_progress(buffer_t *buffer, parameters *params, double fm
     uint32_t block_len = buffer->activeOutputLen;
     if (block_len == 0U) return -1;
 
-    // Block-sized arrays (stride = count <= block_len): each outputLen-sized block is
-    // filled with trig sums, solved, and stored, then its arrays are reused by the
-    // next block, so memory scales with one FFT-grid block instead of the full grid.
     if (!buffer_ensure_aov_arrays(buffer, (size_t)block_len, params->nterms)) return -1;
-    float *Sw = buffer->aovSw, *Cw = buffer->aovCw, *Syw = buffer->aovSyw, *Cyw = buffer->aovCyw, *power_arr = buffer->aovPower;
+    if (!buffer_ensure_aov_weights(buffer, (size_t)buffer->n)) return -1;
+    if ((!buffer->fftReal2 || !buffer->fftImag2) && buffer->nufftWorkspace) {
+        nufft1_external_sizes sz = nufft1_external_sizes_for_plan((int)buffer->activeGridLen, params->gridMode);
+        if (!buffer->fftReal2) buffer->fftReal2 = aligned_alloc(64, round_buffer(sz.fft_len * sizeof(float)));
+        if (!buffer->fftImag2) buffer->fftImag2 = aligned_alloc(64, round_buffer(sz.fft_len * sizeof(float)));
+        if (!buffer->fftReal2 || !buffer->fftImag2) return -1;
+        nufft1_workspace_set_pair_buffers(buffer->nufftWorkspace, buffer->fftReal2, buffer->fftImag2);
+    }
+
+    float *__restrict w_arr = buffer->aovWeights;
+    float *__restrict yw_arr = buffer->aovYWeights;
+    for (uint32_t m = 0; m < buffer->n; ++m) {
+        float w = 1.0f / ((buffer->dy[m] * buffer->dy[m]) + params->epsilon);
+        w_arr[m] = w;
+        yw_arr[m] = w * (buffer->y[m] - ref->ymean);
+    }
 
     if (!skip_precompute && nufft1_workspace_get_active_mpoints(buffer->nufftWorkspace) != (int)buffer->n) {
         nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
     }
 
     size_t num_blocks = ((size_t)nfreq + (size_t)block_len - 1U) / (size_t)block_len;
+    bool is_bayes = (params->statistic == STATISTIC_BAYES);
+    const bool deferred = nufft1_workspace_slots_ok(buffer->nufftWorkspace) != 0;
+    const int exec_mode = deferred ? NUFFT1_OUT_SLOTS_RAW : NUFFT1_OUT_NATURAL;
+    const float *slot_phi = deferred ? nufft1_slot_phi_hat(params->nufftPlan) : NULL;
+    const float *slot_dec = deferred ? nufft1_slot_deconv(params->nufftPlan) : NULL;
+    if (deferred && (!slot_phi || !slot_dec)) return -1;
 
-    /* Two-level ladder shared by both sum sets (harmonic q = 1..2d unweighted,
-     * q = 1..d y-weighted): one advance per (block, q) instead of a full rebuild
-     * per block and harmonic. */
-    if (ladder_start(&buffer->ladder, buffer->x, (size_t)buffer->n, (size_t)buffer->paddedLen, (uint32_t)max_factor, block_len, num_blocks, fmin, fstep,
-                     NULL, buffer->dy, params->epsilon) != 0) {
-        return -1;
+    VEC *Sw_v = (VEC *)buffer->aovSw;
+    VEC *Cw_v = (VEC *)buffer->aovCw;
+    VEC *Syw_v = (VEC *)buffer->aovSyw;
+    VEC *Cyw_v = (VEC *)buffer->aovCyw;
+    VEC *power_v = (VEC *)buffer->aovPower;
+    VEC *cond_v = is_bayes ? (VEC *)buffer->aovCondition : NULL;
+
+    const vecf_data v_zero = SET_VEC(0.0f).data;
+    const vecf_data v_ws = SET_VEC(ref->ws).data;
+    const vecf_data v_yws = SET_VEC(ref->yws).data;
+    if (slot_phi) {
+        for (uint32_t s = 0; s < block_len; ++s) {
+            const vecf_data phi = SET_VEC(slot_phi[s]).data;
+            Sw_v[s].data = v_zero;
+            Cw_v[s].data = v_ws * phi;
+            Syw_v[s].data = v_zero;
+            Cyw_v[s].data = v_yws * phi;
+        }
+    } else {
+        for (uint32_t s = 0; s < block_len; ++s) {
+            Sw_v[s].data = v_zero;
+            Cw_v[s].data = v_ws;
+            Syw_v[s].data = v_zero;
+            Cyw_v[s].data = v_yws;
+        }
     }
 
-    for (uint32_t i = 0; i < block_len; ++i) {
-        Sw[i] = 0.0f; Cw[i] = ref->ws; Syw[i] = 0.0f; Cyw[i] = ref->yws;
-    }
+    const size_t row_floats = (size_t)block_len * (size_t)VEC_LEN;
+    float *bayes_arr = buffer->blockReal;
+    int n_eff = periodogram_effective_n(buffer);
 
-    for (size_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-        uint32_t base = (uint32_t)(block_idx * (size_t)block_len);
-        uint32_t count = block_len;
-        if (base + count > nfreq) count = nfreq - base;
+    for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        const size_t rem_blocks = num_blocks - block_base;
+        const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
+        const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
+        const int total_remaining = (int)(nfreq - base);
 
-        if (block_idx > 0U) ladder_advance(&buffer->ladder, block_idx);
-        ladder_block_sums(&buffer->ladder, buffer->nufftWorkspace, buffer->y, ref->ymean, Sw, Cw, Syw, Cyw, buffer->blockReal, buffer->blockImag, count);
-        for (int q = 0; q < 3 * degree; ++q) lc_progress_add_done(progress, 1U);
+        for (int q = 1; q <= degree; ++q) {
+            const size_t qoff = (size_t)q * row_floats;
+            nufft1_execute_breadth_pair(buffer->nufftWorkspace, buffer->x, w_arr, yw_arr, fmin, (int)block_len, (int)block_base, q, exec_mode,
+                                        buffer->aovCw + qoff, buffer->aovSw + qoff, buffer->aovCyw + qoff, buffer->aovSyw + qoff);
+        }
+        for (int q = degree + 1; q <= max_factor; ++q) {
+            const size_t qoff = (size_t)q * row_floats;
+            nufft1_execute_breadth(buffer->nufftWorkspace, buffer->x, w_arr, fmin, (int)block_len, (int)block_base, q, exec_mode, buffer->aovCw + qoff,
+                                   buffer->aovSw + qoff);
+        }
+        lc_progress_add_done(progress, (uint32_t)(3 * degree * active_lanes));
 
-        float *cond_arr = buffer->aovCondition;
         if (degree == 1) {
-            aov_gls_impl(Sw, Cw, Syw, Cyw, (int)count, ref->ws, ref->yws, ref->chi2_ref, power_arr, cond_arr);
+            aov_gls_breadth(Sw_v, Cw_v, Syw_v, Cyw_v, (int)block_len, ref->chi2_ref, slot_dec, power_v, cond_v);
         } else {
-            int status = aov_solve_periodogram_vec(Sw, Cw, Syw, Cyw, (int)count, degree, ref->chi2_ref, power_arr, cond_arr, buffer);
+            int status = aov_solve_periodogram_breadth(Sw_v, Cw_v, Syw_v, Cyw_v, (int)block_len, degree, ref->chi2_ref, slot_dec, power_v, cond_v, buffer);
             if (status != 0) return status;
         }
 
-        if (params->statistic == STATISTIC_BAYES) {
-            int n_eff = periodogram_effective_n(buffer);
-            nll_convert_spectrum_bayes_batch(power_arr, cond_arr, power_arr, count, degree, n_eff);
+        if (deferred) {
+            nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->aovPower, buffer->aovPowerGrid, (int)block_len, active_lanes, total_remaining);
+            if (is_bayes)
+                nufft1_finish_slots_breadth(buffer->nufftWorkspace, buffer->aovCondition, buffer->aovConditionGrid, (int)block_len, active_lanes,
+                                            total_remaining);
+        } else {
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                float *pdst = buffer->aovPowerGrid + (size_t)v * (size_t)block_len;
+                float *cdst = is_bayes ? (buffer->aovConditionGrid + (size_t)v * (size_t)block_len) : NULL;
+                for (uint32_t k = 0; k < count_v; ++k) {
+                    pdst[k] = power_v[k].values[v];
+                    if (cdst) cdst[k] = cond_v[k].values[v];
+                }
+            }
         }
 
-        for (uint32_t i = 0; i < count; ++i) buffer->power[base + i] = power_arr[i];
+        for (int v = 0; v < active_lanes; ++v) {
+            const uint32_t lane_base = base + (uint32_t)v * block_len;
+            if (lane_base >= nfreq) break;
+            uint32_t count_v = block_len;
+            if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+            const float *power_grid = buffer->aovPowerGrid + (size_t)v * (size_t)block_len;
+            if (is_bayes) {
+                const float *cond_grid = buffer->aovConditionGrid + (size_t)v * (size_t)block_len;
+                nll_convert_spectrum_bayes_batch(power_grid, cond_grid, bayes_arr, count_v, degree, n_eff);
+                for (uint32_t i = 0; i < count_v; ++i) buffer->power[lane_base + i] = bayes_arr[i];
+            } else {
+                for (uint32_t i = 0; i < count_v; ++i) buffer->power[lane_base + i] = power_grid[i];
+            }
+        }
     }
     return 0;
 }

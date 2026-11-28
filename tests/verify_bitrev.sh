@@ -52,7 +52,7 @@ run_isa() {
     grep '^HASH ' "$OUT_DIR/${name}.cobra.out" | sed 's/ exec_us=.*//' > "$OUT_DIR/${name}.hash.cobra"
     grep '^HASH ' "$OUT_DIR/${name}.cobravo.out" | sed 's/ exec_us=.*//' > "$OUT_DIR/${name}.hash.cobravo"
     if ! diff -u "$OUT_DIR/${name}.hash.cobra" "$OUT_DIR/${name}.hash.cobravo"; then
-        echo "verify_bitrev: NuFFT output differs between COBRA and COBRAVO under $name" >&2
+        echo "verify_bitrev: NuFFT output differs between table and COBRAVO under $name" >&2
         exit 1
     fi
 }

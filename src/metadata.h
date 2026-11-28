@@ -16,7 +16,15 @@
 
 #include "utils/readout.h"
 
-#include "scaling.h"
+#if defined(__has_include)
+#    if __has_include("scaling.h")
+#        include "scaling.h"
+#    else
+#        include "scaling_generic.h"
+#    endif
+#else
+#    include "scaling.h"
+#endif
 #include "utils/common.h"
 #include "utils/convolution.h"
 
@@ -236,22 +244,20 @@ static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_siz
 }
 
 static void initialize_nufft_plan(parameters *params) {
-    double beta = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_BETA : F_PSWF43_BETA;
+    double beta_exec = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_BETA : F_PSWF43_B_PPOLY_BETA;
+    double beta_pre = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_PRE : F_PSWF43_B_PPOLY_PRE;
     double gamma = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_GAMMA : F_PSWF43_GAMMA;
-    int plan_degree = params_may_use_aov(params) ? params->nterms : 0;
+    int is_aov = params_may_use_aov(params) ? 1 : 0;
 
     uint64_t opt_len = params->avgLen > 0U ? params->avgLen : (uint64_t)params->maxLen;
     if (params->maxLen > 0U && opt_len > (uint64_t)params->maxLen) opt_len = (uint64_t)params->maxLen;
     if (opt_len == 0U) opt_len = 1U;
     if (opt_len > (uint64_t)INT_MAX) opt_len = (uint64_t)INT_MAX;
 
-    int base_len = nufft1_optimize_plan_size((int)params->maxFreqCount, (int)opt_len, plan_degree, F_ALPHA, beta, gamma, pswf_backend(params->gridMode));
-    if (params->gridMode == NUFFT1_PSWF43) {
-        base_len = nufft1_pswf43_plan_len_from_base(base_len);
-    }
-    if (base_len < (1 << 8)) base_len = 1 << 8;
+    int base_len = nufft1_optimize_plan_size((int)params->maxFreqCount, (int)opt_len, params->nterms, is_aov, F_B_ALPHA, beta_exec, beta_pre, gamma,
+                                             F_B_FFT_RATIO, pswf_backend(params->gridMode));
+    if (base_len < 16) base_len = 16;
     if (base_len > (1 << 20)) base_len = 1 << 20;
-    if (params->gridMode == NUFFT1_PSWF43) base_len = nufft1_pswf43_plan_len_from_base(base_len);
 
     params->gridLen = (uint32_t)base_len;
     params->outputLen = nufft_output_len_for_grid(params->gridLen, params->gridMode);
