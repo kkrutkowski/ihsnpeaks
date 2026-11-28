@@ -166,6 +166,9 @@ typedef struct {
     uint32_t memBlockSize;
     double neff;
     double amp_neff;
+    double effSpanIhs;
+    double effSpanAov;
+    double effSpanUnweighted;
 
     peak_t* peaks;
     uint32_t nPeaks;
@@ -380,6 +383,29 @@ static inline bool target_uses_aov(const buffer_t* buffer, const parameters* par
 static inline statistic_type_t target_statistic(const buffer_t* buffer, const parameters* params) {
     if (buffer && buffer->hasResolvedTargetConfig) return buffer->resolvedStatistic;
     return params ? params->statistic : STATISTIC_RAW;
+}
+
+static inline double buffer_baseline_span(const buffer_t* buffer, const parameters* params, bool use_aov) {
+    if (!buffer || !buffer->x || buffer->n < 2U) return 0.0;
+    double chosen = 0.0;
+    if (params && mode_uses_direct_eval_grid(params->mode)) {
+        chosen = (params->gbEvalMode == GB_EVAL_BLS) ? buffer->effSpanAov : buffer->effSpanUnweighted;
+    } else {
+        chosen = use_aov ? buffer->effSpanAov : buffer->effSpanIhs;
+    }
+    if (chosen > 0.0 && double_is_finite_bits(chosen)) return chosen;
+    double fallback = buffer->x[buffer->n - 1U] - buffer->x[0];
+    return (fallback > 0.0 && double_is_finite_bits(fallback)) ? fallback : 0.0;
+}
+
+static inline double effective_grid_fmin(const parameters* params, double baseline_span) {
+    if (params->fmin == 0.0f && baseline_span > 0.0) return 2.0 / baseline_span;
+    return (double)params->fmin;
+}
+
+static inline uint32_t target_frequency_count(const parameters* params, double fmin, double fstep) {
+    if (fstep <= 0.0 || (double)params->fmax <= fmin) return 0;
+    return (uint32_t)floor(((double)params->fmax - fmin) / fstep) + 1U;
 }
 
 #endif  // COMMON_H

@@ -1038,7 +1038,7 @@ static int ctx_ensure_resources(lc_compute_ctx_t *ctx, uint32_t n, double time_s
     ctx->params.avgLen = n;
     ctx->params.maxTimeSpan = time_span;
     ctx->params.maxSize = 4096U;
-    ctx->params.maxFreqCount = estimate_frequency_count(&ctx->params, time_span);
+    ctx->params.maxFreqCount = estimate_frequency_count(&ctx->params, time_span * sqrt(3.0));
     initialize_nufft_plan(&ctx->params);
 
     memset(&ctx->primary, 0, sizeof(ctx->primary));
@@ -1107,7 +1107,8 @@ LC_API int lc_compute_periodogram_ctx(lc_compute_ctx_t *ctx, const lc_data_t *da
     buf->n = n;
     preprocess_buffer(buf, params->epsilon, params->detrend_degree, params->detrend_norm);
 
-    double grid_span = buf->x[buf->n - 1] - buf->x[0];
+    double grid_span = buffer_baseline_span(buf, params, use_aov);
+    if (grid_span <= 0.0) grid_span = buf->x[buf->n - 1] - buf->x[0];
     if (grid_span <= 0.0) grid_span = buf->x[buf->n - 1];
     const eval_method_t *eval_method = eval_method_for_params(params);
     double fmin = effective_grid_fmin(params, grid_span);

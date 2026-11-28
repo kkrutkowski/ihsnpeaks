@@ -622,6 +622,76 @@ static inline void refresh_weighted_signal_buffer(buffer_t* buffer, double epsil
     }
 }
 
+typedef enum {
+    TIME_SPAN_WEIGHT_UNIFORM = 0,
+    TIME_SPAN_WEIGHT_AOV = 1,
+    TIME_SPAN_WEIGHT_IHS = 2,
+} time_span_weight_kind_t;
+
+static inline double time_span_point_weight(const buffer_t* buffer, double epsilon, time_span_weight_kind_t kind, uint32_t idx) {
+    if (kind == TIME_SPAN_WEIGHT_AOV) {
+        double dy = buffer->dy ? (double)buffer->dy[idx] : 1.0;
+        return 1.0 / (dy * dy + epsilon);
+    }
+    if (kind == TIME_SPAN_WEIGHT_IHS) {
+        return buffer->wy ? fabs((double)buffer->wy[idx]) : 0.0;
+    }
+    return 1.0;
+}
+
+/* Effective time span 2*sqrt(3)*sigma_t (= 2 / baseline) for one weighting rule. */
+static inline double compute_weighted_time_eff_span(const buffer_t* buffer, double epsilon, time_span_weight_kind_t kind) {
+    if (!buffer || !buffer->x || buffer->n < 2U) return 0.0;
+    const uint32_t n = buffer->n;
+    double wsum = 0.0;
+    double wxsum = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        double w = time_span_point_weight(buffer, epsilon, kind, i);
+        if (!(w > 0.0) || !double_is_finite_bits(w)) continue;
+        wsum += w;
+        wxsum += w * buffer->x[i];
+    }
+    if (!(wsum > 0.0) || !double_is_finite_bits(wsum)) return 0.0;
+
+    double mean_t = wxsum / wsum;
+    double m2 = 0.0;
+    for (uint32_t i = 0; i < n; i++) {
+        double w = time_span_point_weight(buffer, epsilon, kind, i);
+        if (!(w > 0.0) || !double_is_finite_bits(w)) continue;
+        double dt = buffer->x[i] - mean_t;
+        m2 += w * dt * dt;
+    }
+    double var = m2 / wsum;
+    if (!(var > 0.0) || !double_is_finite_bits(var)) return 0.0;
+    return sqrt(12.0 * var);
+}
+
+static inline void compute_buffer_effective_spans(buffer_t* buffer, double epsilon) {
+    if (!buffer || !buffer->x || buffer->n < 2U) {
+        if (buffer) {
+            buffer->effSpanUnweighted = 0.0;
+            buffer->effSpanAov = 0.0;
+            buffer->effSpanIhs = 0.0;
+        }
+        return;
+    }
+    double raw_span = buffer->x[buffer->n - 1U] - buffer->x[0];
+    if (!(raw_span > 0.0) || !double_is_finite_bits(raw_span)) raw_span = 0.0;
+
+    double span_unw = compute_weighted_time_eff_span(buffer, epsilon, TIME_SPAN_WEIGHT_UNIFORM);
+    if (!(span_unw > 0.0)) span_unw = raw_span;
+
+    double span_aov = compute_weighted_time_eff_span(buffer, epsilon, TIME_SPAN_WEIGHT_AOV);
+    if (!(span_aov > 0.0)) span_aov = span_unw;
+
+    double span_ihs = compute_weighted_time_eff_span(buffer, epsilon, TIME_SPAN_WEIGHT_IHS);
+    if (!(span_ihs > 0.0)) span_ihs = span_aov;
+
+    buffer->effSpanUnweighted = span_unw;
+    buffer->effSpanAov = span_aov;
+    buffer->effSpanIhs = span_ihs;
+}
+
 static inline void preprocess_buffer(buffer_t* buffer, double epsilon, int detrend_degree, norm_type detrend_norm) {
     if (buffer->dy) {
         for (uint32_t i = 0; i < buffer->n; i++) {
@@ -642,6 +712,7 @@ static inline void preprocess_buffer(buffer_t* buffer, double epsilon, int detre
     }
     buffer->neff = wsqsum > 0.0 ? ((wsum * wsum) / wsqsum) - 2.0 : 0.0;
     refresh_weighted_signal_buffer(buffer, epsilon);
+    compute_buffer_effective_spans(buffer, epsilon);
 }
 
 static inline void read_fits(const char* in_file, buffer_t* buffer) {

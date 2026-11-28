@@ -86,7 +86,7 @@ grep -q "Periodogram method: auto (AoV enabled)" <<<"$dbg_aov" || fail "mixed_ao
 "$BINARY" "$TMP/lc.dat" 50 -d 3 -t 1.0 -g ihs --statistic raw -j 1 -b 0 > "$TMP/ref_long_ihs.txt"
 ref_short_freq=$(awk '/^[[:space:]]+[0-9]/ {print $1; exit}' "$TMP/ref_short_aov.txt")
 ref_long_freq=$(awk '/^[[:space:]]+[0-9]/ {print $1; exit}' "$TMP/ref_long_ihs.txt")
-got_short_freq=$(awk -F'\t' '$1 ~ /short\.dat$/ {print $2}' "$TMP/mixed_aov.tsv")
+got_short_freq=$(awk -F'\t' '$1 ~ /short\.dat$/ {gsub(/^\[|,.*$/, "", $5); print $5}' "$TMP/mixed_aov.tsv")
 got_long_freq=$(awk -F'\t' '$1 ~ /long\.dat$/ {print $2}' "$TMP/mixed_aov.tsv")
 
 python3 - "$ref_short_freq" "$got_short_freq" "$ref_long_freq" "$got_long_freq" <<'PY'

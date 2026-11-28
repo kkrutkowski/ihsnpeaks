@@ -82,15 +82,17 @@ static void inspect_dat_file(const char *path, uint32_t *line_count, double *tim
 }
 
 static uint32_t estimate_frequency_count(const parameters *params, double time_span) {
-    if (time_span <= 0.0 || params->fmax <= params->fmin) return 1;
+    if (time_span <= 0.0) return 1;
+    double fmin = effective_grid_fmin(params, time_span);
+    if ((double)params->fmax <= fmin) return 1;
     double count;
     if (mode_uses_direct_gb_grid(params->mode)) {
         const eval_method_t *method = eval_method_for_params(params);
         double fstep = method->direct_frequency_step(params->maxLen, time_span, params);
         if (fstep <= 0.0) return 1;
-        count = ((double)params->fmax - (double)params->fmin) / fstep;
+        count = ((double)params->fmax - fmin) / fstep;
     } else {
-        count = ((double)params->fmax - (double)params->fmin) * (double)params->nterms * (double)params->oversamplingFactor * time_span * 0.5;
+        count = ((double)params->fmax - fmin) * (double)params->nterms * (double)params->oversamplingFactor * time_span * 0.5;
     }
     if (count > (double)UINT32_MAX - 2.0) return UINT32_MAX - 1U;
     return (uint32_t)floor(count) + 1U;
@@ -182,9 +184,13 @@ static double threshold_d4(int nterms) {
     return d * d * d * d;
 }
 
-static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_size, const parameters *params, double *ihs_neff, double *aov_neff) {
+static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_size, const parameters *params, double *ihs_neff, double *aov_neff,
+                              double *eff_span_ihs, double *eff_span_aov, double *eff_span_unweighted) {
     if (ihs_neff) *ihs_neff = 0.0;
     if (aov_neff) *aov_neff = 0.0;
+    if (eff_span_ihs) *eff_span_ihs = 0.0;
+    if (eff_span_aov) *eff_span_aov = 0.0;
+    if (eff_span_unweighted) *eff_span_unweighted = 0.0;
     if (!path || row_cap == 0U) return false;
 
     bool is_fits = has_fits_suffix(path);
@@ -217,6 +223,9 @@ static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_siz
         preprocess_buffer(&tmp, params->epsilon, params->detrend_degree, params->detrend_norm);
         if (ihs_neff) *ihs_neff = tmp.amp_neff;
         if (aov_neff) *aov_neff = tmp.neff;
+        if (eff_span_ihs) *eff_span_ihs = tmp.effSpanIhs;
+        if (eff_span_aov) *eff_span_aov = tmp.effSpanAov;
+        if (eff_span_unweighted) *eff_span_unweighted = tmp.effSpanUnweighted;
     }
     free(tmp.x);
     free(tmp.y);
@@ -413,7 +422,7 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
                 }
             }
             double ihs_neff = 0.0;
-            bool ok = inspect_file_neff(meta->smallest_path, smallest_count, meta->smallest_size, params, &ihs_neff, NULL);
+            bool ok = inspect_file_neff(meta->smallest_path, smallest_count, meta->smallest_size, params, &ihs_neff, NULL, NULL, NULL, NULL);
             params->autoAllowAov = !ok || !(ihs_neff > threshold_d4(params->nterms));
         } else {
             params->autoAllowAov = true;
@@ -428,7 +437,9 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
 
     size_t file_count = meta->file_count > 0U ? meta->file_count : 1U;
     params->avgLen = meta->total_bytes / ((uint64_t)DEFAULT_MEASUREMENT_SIZE * (uint64_t)file_count);
-    params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan);
+    /* Popoviciu upper bound (2*sqrt(3)*sigma_t <= sqrt(3)*Delta_T) ensures batch
+     * buffers accommodate edge-heavy files without inspecting every file. */
+    params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan * sqrt(3.0));
     initialize_nufft_plan(params);
 
     free(meta->largest_dat_path);
@@ -659,33 +670,37 @@ static bool process_target_single(parameters *params, char *resolved) {
     params->maxLen = line_count;
     params->avgLen = line_count;
     params->maxTimeSpan = time_span;
-    params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan);
 
-    if (params->periodogramMethod == PERIODOGRAM_AUTO ||
-        (params->statistic == STATISTIC_AUTO && periodogram_uses_aov(params->periodogramMethod) && params->debug)) {
-        double ihs_neff = 0.0;
-        double aov_neff = 0.0;
-        bool ok = inspect_file_neff(resolved, line_count, file_stat.st_size, params, &ihs_neff, &aov_neff);
-        double d4 = threshold_d4(params->nterms);
-        bool use_aov = periodogram_uses_aov(params->periodogramMethod);
-        if (params->periodogramMethod == PERIODOGRAM_AUTO) {
-            use_aov = !ok || !(ihs_neff > d4);
-        }
-        params->autoAllowAov = use_aov;
-        statistic_type_t resolved_stat = params->statistic;
-        if (resolved_stat == STATISTIC_AUTO) {
-            resolved_stat = use_aov ? ((!ok || (10.0 * aov_neff < d4)) ? STATISTIC_BAYES : STATISTIC_RAW) : STATISTIC_RAW;
-        }
-        params->hasSingleResolved = true;
-        params->singleResolvedUseAov = use_aov;
-        params->singleResolvedStatistic = resolved_stat;
-    } else {
-        bool use_aov = periodogram_uses_aov(params->periodogramMethod);
-        params->autoAllowAov = use_aov;
-        params->hasSingleResolved = true;
-        params->singleResolvedUseAov = use_aov;
-        params->singleResolvedStatistic = (params->statistic == STATISTIC_AUTO) ? STATISTIC_RAW : params->statistic;
+    double ihs_neff = 0.0;
+    double aov_neff = 0.0;
+    double span_ihs = 0.0;
+    double span_aov = 0.0;
+    double span_unw = 0.0;
+    bool ok = inspect_file_neff(resolved, line_count, file_stat.st_size, params, &ihs_neff, &aov_neff, &span_ihs, &span_aov, &span_unw);
+    double d4 = threshold_d4(params->nterms);
+    bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    if (params->periodogramMethod == PERIODOGRAM_AUTO) {
+        use_aov = !ok || !(ihs_neff > d4);
     }
+    params->autoAllowAov = use_aov;
+    statistic_type_t resolved_stat = params->statistic;
+    if (resolved_stat == STATISTIC_AUTO) {
+        resolved_stat = use_aov ? ((!ok || (10.0 * aov_neff < d4)) ? STATISTIC_BAYES : STATISTIC_RAW) : STATISTIC_RAW;
+    }
+    params->hasSingleResolved = true;
+    params->singleResolvedUseAov = use_aov;
+    params->singleResolvedStatistic = resolved_stat;
+
+    double exact_span = time_span;
+    if (ok) {
+        if (mode_uses_direct_eval_grid(params->mode)) {
+            exact_span = (params->gbEvalMode == GB_EVAL_BLS) ? span_aov : span_unw;
+        } else {
+            exact_span = use_aov ? span_aov : span_ihs;
+        }
+    }
+    if (!(exact_span > 0.0)) exact_span = time_span;
+    params->maxFreqCount = estimate_frequency_count(params, exact_span);
 
     initialize_nufft_plan(params);
 

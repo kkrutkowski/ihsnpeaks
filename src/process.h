@@ -17,16 +17,6 @@
 
 static inline float correctPowerTmp(float K, float nInv) { return correct_power_scalar(K, nInv); }
 
-static inline double effective_grid_fmin(const parameters *params, double delta_t) {
-    if (params->fmin == 0.0f && delta_t > 0.0) return 2.0 / delta_t;
-    return (double)params->fmin;
-}
-
-static inline uint32_t target_frequency_count(const parameters *params, double fmin, double fstep) {
-    if (fstep <= 0.0 || (double)params->fmax <= fmin) return 0;
-    return (uint32_t)floor(((double)params->fmax - fmin) / fstep) + 1U;
-}
-
 static inline void accumulate_power(buffer_t *buffer, uint32_t base, uint32_t count) {
     uint32_t i = 0;
     uint32_t n_vec = count - (count % VEC_LEN);
@@ -922,22 +912,25 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
     peak_t *candidate_peaks = params->prewhiten ? peak_base + params->npeaks : peak_base;
     int selected_count = 0;
 
-    const int n = 1 + (int)(log10(buffer->x[buffer->n - 1] * (double)(params->oversamplingFactor * params->nterms)));
-    double fmin = effective_grid_fmin(params, buffer->x[buffer->n - 1]);
     const bool use_aov = target_uses_aov(buffer, params);
     const eval_method_t *eval_method = eval_method_for_params(params);
     const bool direct_eval_grid = mode_uses_direct_eval_grid(params->mode);
+    double baseline_span = buffer_baseline_span(buffer, params, use_aov);
+    if (!(baseline_span > 0.0)) baseline_span = buffer->x[buffer->n - 1];
+    const double prec_arg = baseline_span * (double)(params->oversamplingFactor * params->nterms);
+    const int n = (prec_arg > 1.0 && double_is_finite_bits(prec_arg)) ? (1 + (int)log10(prec_arg)) : 1;
+    double fmin = effective_grid_fmin(params, baseline_span);
     const int aov_n_eff = periodogram_effective_n(buffer);
     const bool aov_valid = !use_aov || aov_target_has_dof(buffer, params->nterms);
     const bool threshold_valid = direct_eval_grid || aov_valid;
     const float threshold = threshold_valid ? (float)correct_threshold(params, buffer) : INFINITY;
     double fstep = 0.0;
-    if (mode_uses_direct_eval_grid(params->mode)) {
-        fstep = eval_method->direct_frequency_step(buffer->n, buffer->x[buffer->n - 1], params);
+    if (direct_eval_grid) {
+        fstep = eval_method->direct_frequency_step(buffer->n, baseline_span, params);
     } else {
-        fstep = 1.0 / (double)(params->nterms * (double)params->oversamplingFactor * buffer->x[buffer->n - 1] * 0.5);
+        fstep = 1.0 / ((double)params->nterms * (double)params->oversamplingFactor * baseline_span * 0.5);
     }
-    double df = 1.0 / buffer->x[buffer->n - 1];
+    double df = 1.0 / baseline_span;
     uint32_t nfreq = target_frequency_count(params, fmin, fstep);
     if (nfreq > buffer->maxFreqCount) nfreq = buffer->maxFreqCount;
     const bool spectrum_prewhiten = params->spectrum && params->prewhiten;
