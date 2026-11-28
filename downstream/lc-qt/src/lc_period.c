@@ -22,7 +22,7 @@
 #    define DEFAULT_MEASUREMENT_SIZE 24
 #endif
 #ifndef IHSNPEAKS_VERSION
-#    define IHSNPEAKS_VERSION "v1.1.0"
+#    define IHSNPEAKS_VERSION "v1.1.1-preview"
 #endif
 
 #include <stdatomic.h>
@@ -143,7 +143,7 @@ int lc_load_dat(const char *path, lc_data_t *out) {
         }
     }
     fclose(fp);
-    if (maxLen == 0) maxLen = 1;
+    if (maxLen < UINT32_MAX) maxLen++; /* account for a final row without trailing '\n' */
 
     buffer_t *buf = alloc_read_buffer(maxLen, readBufSize);
     if (!buf) return -1;

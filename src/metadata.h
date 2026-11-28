@@ -44,14 +44,34 @@ static void inspect_dat_file(const char *path, uint32_t *line_count, double *tim
         exit(EXIT_FAILURE);
     }
 
-    double x = 0.0, y = 0.0, dy = 0.0;
+    char *line = NULL;
+    size_t line_cap = 0;
+    ssize_t line_len;
     double first_x = 0.0, last_x = 0.0;
     uint32_t count = 0;
-    while (fscanf(file, "%lf %lf %lf", &x, &y, &dy) == 3) {
+    while ((line_len = getline(&line, &line_cap, file)) != -1) {
+        char *p = line;
+        char *line_end = line + line_len;
+        while (p < line_end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        if (p >= line_end || *p == '#') continue;
+
+        char *next = NULL;
+        double x = strtod(p, &next);
+        if (next == p || (next < line_end && *next != ' ' && *next != '\t')) continue;
+
+        p = next;
+        while (p < line_end && (*p == ' ' || *p == '\t')) p++;
+        if (p >= line_end || *p == '\r' || *p == '\n' || *p == '#') continue;
+
+        double y = strtod(p, &next);
+        if (next == p || (next < line_end && *next != ' ' && *next != '\t' && *next != '\r' && *next != '\n' && *next != '#')) continue;
+        if (!isfinite(x) || !isfinite(y)) continue;
+
         if (count == 0) first_x = x;
         last_x = x;
         ++count;
     }
+    free(line);
     fclose(file);
 
     *line_count = count;

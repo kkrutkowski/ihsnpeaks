@@ -732,11 +732,13 @@ static inline void read_fits(const char* in_file, buffer_t* buffer) {
 }
 
 static inline void read_dat(const char* in_file, buffer_t* buffer) {
+    buffer->n = 0;
+
     // Open the file
     int fd = open(in_file, O_RDONLY);
     if (fd == -1) {
         perror("Error opening file");
-        // return;
+        return;
     }
 
     // Get the size of the file
@@ -744,9 +746,14 @@ static inline void read_dat(const char* in_file, buffer_t* buffer) {
     if (fstat(fd, &file_stat) == -1) {
         perror("Failed to get file size");
         close(fd);
-        // return;
+        return;
     }
-    size_t file_size = file_stat.st_size;
+    if (file_stat.st_size <= 0) {
+        fprintf(stderr, "No data read from file\n");
+        close(fd);
+        return;
+    }
+    size_t file_size = (size_t)file_stat.st_size;
 
     // Advise the kernel about sequential access when the platform exposes it.
 #if defined(__linux__) && defined(POSIX_FADV_SEQUENTIAL)
@@ -772,26 +779,77 @@ static inline void read_dat(const char* in_file, buffer_t* buffer) {
     close(fd);
     dataBuffer[bytes_read] = '\0';
 
-    // Parse the data
+    // Parse the data line-by-line so an optional 3rd column (dy) never crosses into the next row.
     char* it = dataBuffer;
     char* end = dataBuffer + bytes_read;
-    double tempX;
-    float tempY, tempDY;
     size_t idx = 0;
 
     while (it < end && idx < buffer->len) {
-        // Parse temporary variables
-        tempX = fast_strtod(it, &it);
-        if (it == NULL || it >= end) break;
-        it++;
-        tempY = fast_strtof(it, &it);
-        if (it == NULL || it >= end) break;
-        it++;
-        tempDY = fast_strtof(it, &it);
-        if (it == NULL || it >= end) break;
-        it++;
+        // Skip leading whitespace and blank lines
+        while (it < end && (*it == ' ' || *it == '\t' || *it == '\r' || *it == '\n')) {
+            it++;
+        }
+        if (it >= end) break;
 
-        // printf("%f\t%f\t%f\n", tempX, tempY, tempDY); // ok
+        // Skip comment lines
+        if (*it == '#') {
+            while (it < end && *it != '\n') it++;
+            continue;
+        }
+
+        // Column 1: x (time)
+        char* next = NULL;
+        double tempX = fast_strtod(it, &next);
+        if (next == it || (next < end && *next != ' ' && *next != '\t')) {
+            while (it < end && *it != '\n') it++;
+            continue;
+        }
+        it = next;
+
+        // Skip horizontal whitespace before column 2
+        while (it < end && (*it == ' ' || *it == '\t')) {
+            it++;
+        }
+        if (it >= end || *it == '\n' || *it == '\r' || *it == '#') {
+            while (it < end && *it != '\n') it++;
+            continue;
+        }
+
+        // Column 2: y (measurement)
+        float tempY = fast_strtof(it, &next);
+        if (next == it || (next < end && *next != ' ' && *next != '\t' && *next != '\r' && *next != '\n' && *next != '#')) {
+            while (it < end && *it != '\n') it++;
+            continue;
+        }
+        it = next;
+
+        // Skip horizontal whitespace before optional column 3
+        while (it < end && (*it == ' ' || *it == '\t')) {
+            it++;
+        }
+
+        // Optional column 3: dy (uncertainty); default to uniform 1.0f when omitted on this line
+        float tempDY = 1.0f;
+        if (it < end && *it != '\n' && *it != '\r' && *it != '#') {
+            float parsedDY = fast_strtof(it, &next);
+            if (next > it && (next >= end || *next == ' ' || *next == '\t' || *next == '\r' || *next == '\n' || *next == '#')) {
+                tempDY = parsedDY;
+                it = next;
+            }
+        }
+
+        // Discard remaining characters on this line (extra columns / inline comments)
+        while (it < end && *it != '\n') {
+            it++;
+        }
+        if (it < end && *it == '\n') {
+            it++;
+        }
+
+        if (!isfinite(tempX) || !isfinite(tempY)) {
+            continue;
+        }
+
         buffer->x[idx] = tempX;
         buffer->y[idx] = tempY;
         buffer->dy[idx] = tempDY;
