@@ -1,5 +1,5 @@
 #define DEFAULT_MEASUREMENT_SIZE 24
-#define IHSNPEAKS_VERSION "v1.1.1-preview"
+#define IHSNPEAKS_VERSION "v1.1.1"
 
 #if __STDC_VERSION__ < 202311L  // If C23 is not available
 #    define constexpr const

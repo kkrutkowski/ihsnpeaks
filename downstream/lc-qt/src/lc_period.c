@@ -22,7 +22,7 @@
 #    define DEFAULT_MEASUREMENT_SIZE 24
 #endif
 #ifndef IHSNPEAKS_VERSION
-#    define IHSNPEAKS_VERSION "v1.1.1-preview"
+#    define IHSNPEAKS_VERSION "v1.1.1"
 #endif
 
 #include <stdatomic.h>
@@ -1145,7 +1145,7 @@ static int ctx_ensure_resources(lc_compute_ctx_t *ctx, uint32_t n, double time_s
     ctx->params.maxTimeSpan = time_span;
     ctx->params.maxSize = 4096U;
     ctx->params.maxFreqCount = estimate_frequency_count(&ctx->params, time_span * sqrt(3.0));
-    initialize_nufft_plan(&ctx->params);
+    initialize_nufft_plan(&ctx->params, 0U);
 
     memset(&ctx->primary, 0, sizeof(ctx->primary));
     ctx->params.spectrum = 1;  // primary holds the full power grid (NLL conversion reads it)
