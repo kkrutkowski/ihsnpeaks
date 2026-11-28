@@ -7,6 +7,12 @@
 #include <stdint.h>
 #include <string.h>
 
+#if (defined(__SSE2__) || defined(__AVX__) || defined(__AVX512F__)) && (defined(__x86_64__) || defined(__i386__))
+#    include <immintrin.h>
+#elif defined(__aarch64__)
+#    include <arm_neon.h>
+#endif
+
 #ifndef VEC_BYTES
 #    ifdef __AVX512F__
 #        define VEC_BYTES 64
@@ -25,7 +31,9 @@
 typedef float vecf_data __attribute__((vector_size(VEC_BYTES)));
 typedef double vecd_data __attribute__((vector_size(VEC_BYTES)));
 typedef int32_t veci_data __attribute__((vector_size(VEC_BYTES)));
+typedef uint32_t vecu_data __attribute__((vector_size(VEC_BYTES)));
 typedef int64_t vecl_data __attribute__((vector_size(VEC_BYTES)));
+typedef uint64_t vecu64_data __attribute__((vector_size(VEC_BYTES)));
 
 typedef union {
     vecf_data data;
@@ -46,15 +54,29 @@ typedef union {
 } IVEC;
 
 typedef union {
+    vecu_data data;
+    vecu_data gdata;
+    uint32_t values[IVEC_LEN];
+} UVEC;
+
+typedef union {
     vecl_data data;
     vecl_data gdata;
     int64_t values[LVEC_LEN];
 } LVEC;
 
+typedef union {
+    vecu64_data data;
+    vecu64_data gdata;
+    uint64_t values[LVEC_LEN];
+} ULVEC;
+
 #define SET_VEC(val) ((VEC){.data = (vecf_data){} + (float)(val)})
 #define SET_DVEC(val) ((DVEC){.data = (vecd_data){} + (double)(val)})
 #define SET_IVEC(val) ((IVEC){.data = (veci_data){} + (int32_t)(val)})
+#define SET_UVEC(val) ((UVEC){.data = (vecu_data){} + (uint32_t)(val)})
 #define SET_LVEC(val) ((LVEC){.data = (vecl_data){} + (int64_t)(val)})
+#define SET_ULVEC(val) ((ULVEC){.data = (vecu64_data){} + (uint64_t)(val)})
 
 #ifndef AOV_R2_MAX
 #    define AOV_R2_MAX (1.0f - 1.0e-7f)
@@ -780,6 +802,66 @@ static inline void nll_convert_spectrum_bayes_batch(const float *r2_in, const fl
 #ifndef lnFAP
 #    define lnFAP(dK, dH, R2, N) lnFAP_fast((dK), (dH), (double)(R2), (N))
 #endif
+
+static inline VEC vecf_sqrt(VEC v) {
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__)) && \
+    ((VEC_BYTES == 64 && defined(__AVX512F__)) || (VEC_BYTES == 32 && defined(__AVX__)) || VEC_BYTES == 16)
+#    if VEC_BYTES == 64
+    return (VEC){.data = (vecf_data)_mm512_sqrt_ps((__m512)v.data)};
+#    elif VEC_BYTES == 32
+    return (VEC){.data = (vecf_data)_mm256_sqrt_ps((__m256)v.data)};
+#    else
+    return (VEC){.data = (vecf_data)_mm_sqrt_ps((__m128)v.data)};
+#    endif
+#elif defined(__aarch64__) && VEC_BYTES == 16
+    return (VEC){.data = (vecf_data)vsqrtq_f32((float32x4_t)v.data)};
+#else
+    VEC r = {0};
+    for (int i = 0; i < VEC_LEN; ++i) r.values[i] = sqrtf(v.values[i]);
+    return r;
+#endif
+}
+
+static inline VEC vecf_select_f(UVEC mask, VEC a, VEC b) {
+    vecu_data ab, bb, rb;
+    memcpy(&ab, &a.data, sizeof(ab));
+    memcpy(&bb, &b.data, sizeof(bb));
+    rb = (ab & mask.data) | (bb & ~mask.data);
+    VEC r;
+    memcpy(&r.data, &rb, sizeof(r.data));
+    return r;
+}
+
+static inline DVEC dvec_floor(DVEC x) {
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+    DVEC k = {0};
+    for (int i = 0; i < DVEC_LEN; ++i) k.values[i] = floor(x.values[i]);
+    return k;
+#else
+    /* Baseline SSE2 (no roundsd): int64_t truncation avoids libm calls for
+     * |x| < 2^52 and falls back to floor() only on out-of-range lanes. */
+    const DVEC one = SET_DVEC(1.0);
+    const DVEC lim = SET_DVEC(4503599627370496.0);
+    DVEC k;
+    for (int i = 0; i < DVEC_LEN; ++i) k.values[i] = (double)(int64_t)x.values[i];
+    vecl_data gt = (vecl_data)(k.data > x.data);
+    vecl_data one_b;
+    memcpy(&one_b, &one.data, sizeof(one_b));
+    one_b &= gt;
+    vecd_data adj;
+    memcpy(&adj, &one_b, sizeof(adj));
+    k.data -= adj;
+    vecl_data big = (vecl_data)(x.data >= lim.data) | (vecl_data)(x.data <= -lim.data);
+    int64_t any = 0;
+    LVEC big_u = {.data = big};
+    for (int i = 0; i < DVEC_LEN; ++i) any |= big_u.values[i];
+    if (__builtin_expect(any != 0, 0)) {
+        for (int i = 0; i < DVEC_LEN; ++i)
+            if (big_u.values[i]) k.values[i] = floor(x.values[i]);
+    }
+    return k;
+#endif
+}
 
 /* Unaligned VEC load/store.  memcpy keeps the type punning well-defined and
  * still lowers to a single movups/vmovups.  Note: deliberately not named

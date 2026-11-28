@@ -540,8 +540,10 @@ static void generate_fft_buffer(uint32_t n, float *real_buffer, float *imag_buff
         uint32_t half_step = step >> 1U;
         for (uint32_t j = 0; j < half_step; ++j) {
             float angle = -(float)j / (float)step;
-            real_buffer[shift + j] = cos2pif_tls(angle);
-            imag_buffer[shift + j] = -sin2pif_tls(angle);
+            float c, s;
+            sincos2pif_tls(angle, &c, &s);
+            real_buffer[shift + j] = c;
+            imag_buffer[shift + j] = -s;
         }
         shift += half_step;
     }
@@ -657,12 +659,15 @@ static void generate_fft_buffer_fused_r2(uint32_t n, float *real_buffer, float *
             for (uint32_t l = 0; l < VECF_LEN; ++l) {
                 uint32_t j = jb + l;
                 size_t b = (size_t)shift + 2U * jb + l;
+                float c1, s1, c2, s2;
                 float a1 = -(float)j / (float)step;
-                real_buffer[b] = cos2pif_tls(a1);
-                imag_buffer[b] = -sin2pif_tls(a1);
+                sincos2pif_tls(a1, &c1, &s1);
+                real_buffer[b] = c1;
+                imag_buffer[b] = -s1;
                 float a2 = -(float)(2U * j) / (float)step;
-                real_buffer[b + VECF_LEN] = cos2pif_tls(a2);
-                imag_buffer[b + VECF_LEN] = -sin2pif_tls(a2);
+                sincos2pif_tls(a2, &c2, &s2);
+                real_buffer[b + VECF_LEN] = c2;
+                imag_buffer[b + VECF_LEN] = -s2;
             }
         }
         shift += 2U * q;
@@ -673,8 +678,10 @@ static void generate_fft_buffer_fused_r2(uint32_t n, float *real_buffer, float *
         uint32_t half = step >> 1U;
         for (uint32_t j = 0; j < half; ++j) {
             float a = -(float)j / (float)step;
-            real_buffer[shift + j] = cos2pif_tls(a);
-            imag_buffer[shift + j] = -sin2pif_tls(a);
+            float c, s;
+            sincos2pif_tls(a, &c, &s);
+            real_buffer[shift + j] = c;
+            imag_buffer[shift + j] = -s;
         }
         shift += half;
         step >>= 1U;
@@ -686,8 +693,10 @@ static void generate_fft_buffer_fused_r2(uint32_t n, float *real_buffer, float *
         uint32_t half = step >> 1U;
         for (uint32_t j = 0; j < half; ++j) {
             float a = -(float)j / (float)step;
-            real_buffer[shift + j] = cos2pif_tls(a);
-            imag_buffer[shift + j] = -sin2pif_tls(a);
+            float c, s;
+            sincos2pif_tls(a, &c, &s);
+            real_buffer[shift + j] = c;
+            imag_buffer[shift + j] = -s;
         }
         shift += half;
     }
@@ -1189,9 +1198,8 @@ void nufft1_precompute(nufft1_workspace *workspace, const double *x, int Mpoints
         for (int m = 0; m < Mpoints; ++m) {
             double xm = x[m] * df * (double)k_factor;
             double phase = xm * out_shift;
-            double phase_frac = phase - (double)((int)phase);
-            current_shift_r[m] = cos2pif_tls((float)phase_frac);
-            current_shift_i[m] = sin2pif_tls((float)phase_frac);
+            double phase_frac = phase - floor(phase);
+            sincos2pif_tls((float)phase_frac, &current_shift_r[m], &current_shift_i[m]);
 
             double x_n = xm * n_fft;
             int m_left = (int)ceil(x_n - (double)PSWF_W * 0.5);

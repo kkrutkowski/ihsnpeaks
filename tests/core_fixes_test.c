@@ -225,9 +225,9 @@ static void test_d1_condition_matches_levinson(void) {
       Yi[k] = Syw[-h];
     }
   }
-  float Ar[3] = {0}, Ai[3] = {0}, Apr[3] = {0}, Api[3] = {0};
+  float Ar[3] = {0}, Ai[3] = {0};
   float lev_cond =
-      aov_solve_levinson_scalar(3, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai, Apr, Api);
+      aov_solve_levinson_scalar(3, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
   float lev_power = Xr[0] / (float)chi2_ref;
 
   check_close("d1 power vs Levinson", (double)power, (double)lev_power, 2.0e-5);
@@ -315,16 +315,14 @@ static void test_levinson_quadratic_form(void) {
       q += conj(Y[i]) * X[i];
     double want = creal(q);
 
-    float Rr[9], Ri[9], Yr[9], Yi[9], Xr[9], Xi[9], Ar[9], Ai[9], Apr[9],
-        Api[9];
+    float Rr[9], Ri[9], Yr[9], Yi[9], Xr[9], Xi[9], Ar[9], Ai[9];
     for (int i = 0; i < n; ++i) {
       Rr[i] = (float)creal(R[i]);
       Ri[i] = (float)cimag(R[i]);
       Yr[i] = (float)creal(Y[i]);
       Yi[i] = (float)cimag(Y[i]);
     }
-    aov_solve_levinson_scalar((size_t)n, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai, Apr,
-                              Api);
+    aov_solve_levinson_scalar((size_t)n, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
     char label[64];
     snprintf(label, sizeof(label), "Levinson quadratic form d=%d", d);
     check_close(label, (double)Xr[0], want, 2.0e-4 * (1.0 + fabs(want)));

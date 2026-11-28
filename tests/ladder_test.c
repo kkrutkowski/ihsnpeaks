@@ -392,14 +392,45 @@ static void test_block_sums(int degree) {
     free(cobra_i);
 }
 
+static void test_sincos_d_vec(void) {
+    double max_err = 0.0;
+    const double scales[3] = {1.0, 1.0e6, 3.0e9}; /* includes > 2^31 integer cycles */
+
+    for (int trial = 0; trial < 3000; ++trial) {
+        double scale = scales[trial % 3];
+        DVEC lo, hi;
+        for (int lane = 0; lane < DVEC_LEN; ++lane) {
+            lo.values[lane] = (rnd_unit() * 2.0 - 1.0) * scale;
+            hi.values[lane] = (rnd_unit() * 2.0 - 1.0) * scale;
+        }
+        VEC vc, vs;
+        sincos2pif_d_vec(lo, hi, &vc, &vs);
+        for (int lane = 0; lane < DVEC_LEN; ++lane) {
+            double ph_lo = lo.values[lane] - floor(lo.values[lane]);
+            double ph_hi = hi.values[lane] - floor(hi.values[lane]);
+            double dc_lo = fabs((double)vc.values[lane] - cos(2.0 * M_PI * ph_lo));
+            double ds_lo = fabs((double)vs.values[lane] - sin(2.0 * M_PI * ph_lo));
+            double dc_hi = fabs((double)vc.values[DVEC_LEN + lane] - cos(2.0 * M_PI * ph_hi));
+            double ds_hi = fabs((double)vs.values[DVEC_LEN + lane] - sin(2.0 * M_PI * ph_hi));
+            if (dc_lo > max_err) max_err = dc_lo;
+            if (ds_lo > max_err) max_err = ds_lo;
+            if (dc_hi > max_err) max_err = dc_hi;
+            if (ds_hi > max_err) max_err = ds_hi;
+        }
+    }
+    printf("  sincos2pif_d_vec (incl. |x| > 2^31): max|err|=%.3e\n", max_err);
+    check_close("sincos2pif_d_vec accuracy", max_err, 0.0, 1.0e-6);
+}
+
 int main(void) {
     printf("ladder_test: two-level twiddle ladder and vector trig\n");
 
     printf("[1] vector trig parity\n");
     test_vector_trig();
 
-    printf("[2] double phase fold\n");
+    printf("[2] double phase fold & sincos2pif_d_vec\n");
     test_phase_fold();
+    test_sincos_d_vec();
 
     printf("[3] ladder state accuracy\n");
     test_ladder_state(false, false);

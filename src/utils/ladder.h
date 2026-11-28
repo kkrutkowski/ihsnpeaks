@@ -31,7 +31,8 @@
  * [harmonic * pad + point] with pad a multiple of VEC_LEN.
  *
  * Resync graph: phase = x_i * q * (fmin + df * block_len * block) in double ->
- * DVEC multiply -> fractional part -> one VEC -> sin2pif_vec/cos2pif_vec.
+ * DVEC multiply -> modulo-1 reduction + simultaneous octant cos/sin via
+ * sincos2pif_d_vec().
  *
  * MAX_TWIDDLE_REUSE is the level-0 reuse budget; it does not have to be a
  * power of two (the ladder no longer carries a radix decomposition).  Build
@@ -168,20 +169,20 @@ static void ladder_regenerate_harmonic(twiddle_ladder *ladder, uint32_t h, size_
         DVEC x_lo, x_hi;
         memcpy(&x_lo, ladder->x + i, sizeof(x_lo));
         memcpy(&x_hi, ladder->x + i + DVEC_LEN, sizeof(x_hi));
-        VEC phase = aov_dvec_pair_to_vecf(aov_fold_phase_dvec((DVEC){.data = x_lo.data * scale}), aov_fold_phase_dvec((DVEC){.data = x_hi.data * scale}));
+        VEC cos_phase, sin_phase;
+        sincos2pif_d_vec((DVEC){.data = x_lo.data * scale}, (DVEC){.data = x_hi.data * scale}, &cos_phase, &sin_phase);
         VEC weight = load_vecf_u(amp + i);
-        VEC cos_phase = cos2pif_vec(phase);
-        VEC sin_phase = sin2pif_vec(phase);
         store_vecf_u(state_r + i, (VEC){.data = weight.data * cos_phase.data});
         store_vecf_u(state_i + i, (VEC){.data = weight.data * sin_phase.data});
     }
     for (; i < n; ++i) {
         double phase = ladder->x[i] * scale;
-        phase -= (double)(long long)phase;
-        float ph = (float)phase;
+        phase -= floor(phase);
         float weight = amp[i];
-        state_r[i] = weight * cos2pif_tls(ph);
-        state_i[i] = weight * sin2pif_tls(ph);
+        float cr, ci;
+        sincos2pif_tls((float)phase, &cr, &ci);
+        state_r[i] = weight * cr;
+        state_i[i] = weight * ci;
     }
 }
 
@@ -261,17 +262,25 @@ static inline int ladder_start(twiddle_ladder *ladder, const double *x, size_t n
     }
 
     if (need_steps) {
+        const size_t n_vec = n - (n % (size_t)VEC_LEN);
         for (uint32_t h = 0; h < harmonics; ++h) {
             const double scale = (double)(h + 1U) * df * (double)block_len;
             float *restrict step_r = ladder->step_r + (size_t)h * pad;
             float *restrict step_i = ladder->step_i + (size_t)h * pad;
             size_t i = 0;
+            for (; i < n_vec; i += VEC_LEN) {
+                DVEC x_lo, x_hi;
+                memcpy(&x_lo, x + i, sizeof(x_lo));
+                memcpy(&x_hi, x + i + DVEC_LEN, sizeof(x_hi));
+                VEC cr, ci;
+                sincos2pif_d_vec((DVEC){.data = x_lo.data * scale}, (DVEC){.data = x_hi.data * scale}, &cr, &ci);
+                store_vecf_u(step_r + i, cr);
+                store_vecf_u(step_i + i, ci);
+            }
             for (; i < n; ++i) {
                 double phase = x[i] * scale;
-                phase -= (double)(long long)phase;
-                float ph = (float)phase;
-                step_r[i] = cos2pif_tls(ph);
-                step_i[i] = sin2pif_tls(ph);
+                phase -= floor(phase);
+                sincos2pif_tls((float)phase, &step_r[i], &step_i[i]);
             }
             for (; i < pad; ++i) { /* zero state tail * 1 stays zero */
                 step_r[i] = 1.0f;

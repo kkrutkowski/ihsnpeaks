@@ -1,89 +1,80 @@
 #ifndef TRIG_H
 #define TRIG_H
 
+#include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "simd.h"
 
 /* =========================================================================
- * Scalar quadrant-reduced sin/cos kernels.
+ * Fast octant-reduced 2*pi-periodic trig kernels (from Toeplitz-LS).
  *
- * The phase argument is a float number of cycles; the fractional part is
- * taken with an (int) cast, so callers must keep |x| < 2^31.  Reference
- * consumers are expected to reduce large phases in double precision first
- * (see aov_fold_phase_dvec() and the twiddle ladder) and only then convert
- * to float.
+ * Reducing to [-0.125, 0.125] (f^2 <= 1/64) cuts the minimax polynomial
+ * degree to 4 terms while achieving < 0.5 ULP accuracy and exact cos(0) = 1.
+ * The octant index q lets us evaluate sin and cos together branchlessly via
+ * bitwise select and IEEE-754 sign-bit XOR.
  * ========================================================================= */
 
-static inline float sin2pif_tls(float x) {
-    float f = x - (float)((int)x);
+#define TLS_COS2PIF_C3 (-83.5918198f)
+#define TLS_COS2PIF_C2 64.9212341f
+#define TLS_COS2PIF_C1 (-19.7391529f)
+#define TLS_COS2PIF_C0 1.0f
+
+#define TLS_SIN2PIF_S3 (-75.4016113f)
+#define TLS_SIN2PIF_S2 81.5925446f
+#define TLS_SIN2PIF_S1 (-41.3416634f)
+#define TLS_SIN2PIF_S0 6.28318548f
+
+static inline float tls_cos2pif_oct1(float f2) {
+    float p = f2 * TLS_COS2PIF_C3 + TLS_COS2PIF_C2;
+    p = p * f2 + TLS_COS2PIF_C1;
+    return p * f2 + TLS_COS2PIF_C0;
+}
+
+static inline float tls_sin2pif_oct1(float f, float f2) {
+    float p = f2 * TLS_SIN2PIF_S3 + TLS_SIN2PIF_S2;
+    p = p * f2 + TLS_SIN2PIF_S1;
+    p = p * f2 + TLS_SIN2PIF_S0;
+    return p * f;
+}
+
+static inline void sincos2pif_tls(float x, float *c_out, float *s_out) {
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+    const float k = rintf(x * 4.0f);
+    const float r = x - k * 0.25f;
+    const uint32_t q = (uint32_t)(int32_t)k;
+#else
+    float f = x - (float)((int32_t)x);
     if (f < 0.0f) f += 1.0f;
-    float sign = 1.0f;
-    if (f >= 0.5f) {
-        sign = -1.0f;
-        f -= 0.5f;
-    }
-    if (f > 0.25f) f = 0.5f - f;
-    float f2 = f * f;
-    float p = f2 * 39.536706065730207835108712734262f - 76.549782293595742666226937116116f;
-    p = p * f2 + 81.601004073261773523492199897936f;
-    p = p * f2 - 41.341655031416278077153126232486f;
-    p = p * f2 + 6.2831851600894774430188071795666f;
-    p *= f;
-    return p * sign;
+    const uint32_t q = (uint32_t)(int32_t)(f * 4.0f + 0.5f);
+    const float r = f - (float)q * 0.25f;
+#endif
+    const float f2 = r * r;
+    const float pc = tls_cos2pif_oct1(f2);
+    const float ps = tls_sin2pif_oct1(r, f2);
+    const float cm = (q & 1u) ? ps : pc;
+    const float sm = (q & 1u) ? pc : ps;
+    *c_out = ((q + 1u) & 2u) ? -cm : cm;
+    *s_out = (q & 2u) ? -sm : sm;
+}
+
+static inline float sin2pif_tls(float x) {
+    float c, s;
+    sincos2pif_tls(x, &c, &s);
+    return s;
 }
 
 static inline float cos2pif_tls(float x) {
-    float f = x - (float)((int)x);
-    if (f < 0.0f) f += 1.0f;
-    if (f > 0.5f) f = 1.0f - f;
-    float sign = 1.0f;
-    if (f > 0.25f) {
-        sign = -1.0f;
-        f = 0.5f - f;
-    }
-    float f2 = f * f;
-    float p = f2 * 56.242380464873243259663276802701f - 85.240330322699427859509454517828f;
-    p = p * f2 + 64.934590626780991246193352727536f;
-    p = p * f2 - 19.739171434702393618770795066531f;
-    p = p * f2 + 0.99999995346667013630639784578184f;
-    return p * sign;
+    float c, s;
+    sincos2pif_tls(x, &c, &s);
+    return c;
 }
 
 /* =========================================================================
- * Vector kernels and the double->float phase fold used by the twiddle ladder.
- *
- * The ladder resynchronises by folding an exact double phase into its
- * fractional part and regenerating cos/sin with the same quadrant-reduced
- * polynomials as above, but VEC-wide: two DVEC lanes are converted to two
- * half-wide float vectors and concatenated into one VEC.
- *
- * The fold truncates towards zero (the fractional part keeps the sign and the
- * vector reducers below apply the scalar "if (f < 0) f += 1" rule).
- *
- * By default the truncation uses a DVEC-sized 32-bit integer vector: SSE2 and
- * AVX2 have a vector double->int32 conversion (cvttpd2dq) but only a scalar
- * double->int64 one, so the 32-bit form is shorter and branch-free (measured
- * on the fold loop: 13 vs 19 instructions on SSE2, 15 vs 27 on AVX2, neutral on
- * AVX-512).  The 32-bit truncation assumes |phase| < 2^31, which is exactly the
- * contract of the scalar kernels above.  Build with -DLADDER_FOLD_INT64=1 for
- * wider phases; that variant is bit-identical for canonical phases.
+ * Vector octant kernels and double->float phase reduction.
  * ========================================================================= */
 
-/* Everything below relies on GNU vector extensions plus __builtin_convertvector,
- * exactly like simd.h already does for the rest of the SIMD layer. */
-
-#ifndef LADDER_FOLD_INT64
-#    define LADDER_FOLD_INT64 0
-#endif
-
-/* One lane per double in a DVEC. */
-#if LADDER_FOLD_INT64
-typedef int64_t trig_fold_int __attribute__((vector_size(VEC_BYTES)));
-#else
-typedef int32_t trig_fold_int __attribute__((vector_size(VEC_BYTES / 2)));
-#endif
-/* Half a VEC: exactly DVEC_LEN floats. */
 typedef float trig_half_vecf __attribute__((vector_size(VEC_BYTES / 2)));
 
 typedef union {
@@ -94,8 +85,17 @@ typedef union {
 /* Exact fractional part of a double phase: phase - trunc(phase), |result| < 1. */
 static inline DVEC aov_fold_phase_dvec(DVEC phase) {
     DVEC out;
-    trig_fold_int trunc_int = __builtin_convertvector(phase.data, trig_fold_int);
+    const DVEC lim = SET_DVEC(4503599627370496.0);
+    vecl_data trunc_int = __builtin_convertvector(phase.data, vecl_data);
     out.data = phase.data - __builtin_convertvector(trunc_int, vecd_data);
+    vecl_data big = (vecl_data)(phase.data >= lim.data) | (vecl_data)(phase.data <= -lim.data);
+    int64_t any = 0;
+    LVEC big_u = {.data = big};
+    for (int i = 0; i < DVEC_LEN; ++i) any |= big_u.values[i];
+    if (__builtin_expect(any != 0, 0)) {
+        for (int i = 0; i < DVEC_LEN; ++i)
+            if (big_u.values[i]) out.values[i] = phase.values[i] - trunc(phase.values[i]);
+    }
     return out;
 }
 
@@ -107,41 +107,85 @@ static inline VEC aov_dvec_pair_to_vecf(DVEC lo, DVEC hi) {
     return (VEC){.data = pair.data};
 }
 
-/* Vector counterparts of sin2pif_tls()/cos2pif_tls() (same constants and
- * reduction).  Comparison results are -1/0 masks, which doubles as the sign. */
+static inline void sincos2pif_octant_vec(VEC r, UVEC q, VEC *c_out, VEC *s_out) {
+    const vecf_data f2 = r.data * r.data;
+
+    vecf_data ps = f2 * TLS_SIN2PIF_S3 + TLS_SIN2PIF_S2;
+    ps = ps * f2 + TLS_SIN2PIF_S1;
+    ps = ps * f2 + TLS_SIN2PIF_S0;
+    const VEC s_oct = {.data = ps * r.data};
+
+    vecf_data pc = f2 * TLS_COS2PIF_C3 + TLS_COS2PIF_C2;
+    pc = pc * f2 + TLS_COS2PIF_C1;
+    const VEC c_oct = {.data = pc * f2 + TLS_COS2PIF_C0};
+
+    const vecu_data one = (vecu_data){} + 1u;
+    const vecu_data two = (vecu_data){} + 2u;
+    const UVEC swap = {.data = (vecu_data)((q.data & one) != (vecu_data){})};
+    const VEC cm = vecf_select_f(swap, s_oct, c_oct);
+    const VEC sm = vecf_select_f(swap, c_oct, s_oct);
+
+    vecu_data sb, cb;
+    memcpy(&sb, &sm.data, sizeof(sb));
+    memcpy(&cb, &cm.data, sizeof(cb));
+    sb ^= (q.data & two) << 30;
+    cb ^= ((q.data + one) & two) << 30;
+    memcpy(&s_out->data, &sb, sizeof(s_out->data));
+    memcpy(&c_out->data, &cb, sizeof(c_out->data));
+}
+
+/* Simultaneous sin & cos of two DVEC double phases (x_lo, x_hi), packed into one
+ * float VEC after modulo-1 reduction in double precision.  Avoids any int32
+ * phase range limit even on multi-decade time baselines. */
+static inline void sincos2pif_d_vec(DVEC x_lo, DVEC x_hi, VEC *c_out, VEC *s_out) {
+    const DVEC r_lo = {.data = x_lo.data - dvec_floor(x_lo).data};
+    const DVEC r_hi = {.data = x_hi.data - dvec_floor(x_hi).data};
+    const VEC f = aov_dvec_pair_to_vecf(r_lo, r_hi);
+
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+    VEC k = {0};
+    for (int i = 0; i < VEC_LEN; ++i) k.values[i] = rintf(f.values[i] * 4.0f);
+    const VEC r = {.data = f.data - k.data * 0.25f};
+    UVEC q = {0};
+    for (int i = 0; i < VEC_LEN; ++i) q.values[i] = (uint32_t)(int32_t)k.values[i];
+#else
+    const veci_data qi = __builtin_convertvector(f.data * 4.0f + 0.5f, veci_data);
+    const UVEC q = {.data = (vecu_data)qi};
+    const VEC r = {.data = f.data - __builtin_convertvector(qi, vecf_data) * 0.25f};
+#endif
+
+    sincos2pif_octant_vec(r, q, c_out, s_out);
+}
+
+static inline void sincos2pif_vec(VEC x, VEC *c_out, VEC *s_out) {
+#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
+    VEC k = {0};
+    for (int i = 0; i < VEC_LEN; ++i) k.values[i] = rintf(x.values[i] * 4.0f);
+    const VEC r = {.data = x.data - k.data * 0.25f};
+    UVEC q = {0};
+    for (int i = 0; i < VEC_LEN; ++i) q.values[i] = (uint32_t)(int32_t)k.values[i];
+#else
+    vecf_data f = x.data - __builtin_convertvector(__builtin_convertvector(x.data, veci_data), vecf_data);
+    const veci_data neg = f < (vecf_data){};
+    f = f - __builtin_convertvector(neg, vecf_data);
+    const veci_data qi = __builtin_convertvector(f * 4.0f + 0.5f, veci_data);
+    const UVEC q = {.data = (vecu_data)qi};
+    const VEC r = {.data = f - __builtin_convertvector(qi, vecf_data) * 0.25f};
+#endif
+
+    sincos2pif_octant_vec(r, q, c_out, s_out);
+}
+
 static inline VEC sin2pif_vec(VEC x) {
-    VEC f = {.data = x.data - __builtin_convertvector(__builtin_convertvector(x.data, veci_data), vecf_data)};
-    veci_data neg = f.data < (vecf_data){};
-    f.data = f.data - __builtin_convertvector(neg, vecf_data);
-    veci_data big = f.data >= ((vecf_data){} + 0.5f);
-    veci_data sign = ((veci_data){} + 1) + 2 * big;
-    f.data = f.data + __builtin_convertvector(big, vecf_data) * 0.5f;
-    veci_data fold = f.data > ((vecf_data){} + 0.25f);
-    f.data = f.data + __builtin_convertvector(fold, vecf_data) * (2.0f * f.data - 0.5f);
-    vecf_data f2 = f.data * f.data;
-    vecf_data p = f2 * 39.536706065730207835108712734262f - 76.549782293595742666226937116116f;
-    p = p * f2 + 81.601004073261773523492199897936f;
-    p = p * f2 - 41.341655031416278077153126232486f;
-    p = p * f2 + 6.2831851600894774430188071795666f;
-    p = p * f.data;
-    return (VEC){.data = p * __builtin_convertvector(sign, vecf_data)};
+    VEC c, s;
+    sincos2pif_vec(x, &c, &s);
+    return s;
 }
 
 static inline VEC cos2pif_vec(VEC x) {
-    VEC f = {.data = x.data - __builtin_convertvector(__builtin_convertvector(x.data, veci_data), vecf_data)};
-    veci_data neg = f.data < (vecf_data){};
-    f.data = f.data - __builtin_convertvector(neg, vecf_data);
-    veci_data over = f.data > ((vecf_data){} + 0.5f);
-    f.data = f.data + __builtin_convertvector(over, vecf_data) * (2.0f * f.data - 1.0f);
-    veci_data fold = f.data > ((vecf_data){} + 0.25f);
-    veci_data sign = ((veci_data){} + 1) + 2 * fold;
-    f.data = f.data + __builtin_convertvector(fold, vecf_data) * (2.0f * f.data - 0.5f);
-    vecf_data f2 = f.data * f.data;
-    vecf_data p = f2 * 56.242380464873243259663276802701f - 85.240330322699427859509454517828f;
-    p = p * f2 + 64.934590626780991246193352727536f;
-    p = p * f2 - 19.739171434702393618770795066531f;
-    p = p * f2 + 0.99999995346667013630639784578184f;
-    return (VEC){.data = p * __builtin_convertvector(sign, vecf_data)};
+    VEC c, s;
+    sincos2pif_vec(x, &c, &s);
+    return c;
 }
 
 #endif  // TRIG_H

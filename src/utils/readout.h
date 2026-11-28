@@ -165,12 +165,12 @@ static inline bool buffer_ensure_power(buffer_t* buffer, size_t cap) {
 }
 
 // Lazily allocate (or grow) the VEC-sized Levinson row scratch used by the
-// vectorized AoV solver.  Rows: Rr/Ri (norder+1) + Yr/Yi/Xr/Xi/Ar/Ai/Apr/Api
+// vectorized AoV solver.  Rows: Rr/Ri (norder+1) + Yr/Yi/Xr/Xi/Ar/Ai
 // (norder each) VECs, stored as raw floats of VEC_LEN lanes each.
 static inline bool buffer_ensure_aov_solver_vec(buffer_t* buffer, int nterms) {
     if (buffer->aovSolverVec && buffer->aovSolverTerms >= nterms) return true;
     int norder = (2 * nterms) + 1;
-    size_t vec_count = (size_t)(2 * (norder + 1) + 8 * norder);
+    size_t vec_count = (size_t)(2 * (norder + 1) + 6 * norder);
     float* nv = aligned_alloc(64, round_buffer(vec_count * VEC_LEN * sizeof(float)));
     if (!nv) return false;
     free(buffer->aovSolverVec);

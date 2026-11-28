@@ -33,7 +33,8 @@ static inline bool aov_target_has_dof(const buffer_t *buffer, int degree) { retu
 
 static inline size_t aov_single_scratch_len(int degree) {
     if (degree <= 0) return 0U;
-    return (size_t)(26 * degree + 16);
+    int norder = (2 * degree) + 1;
+    return (size_t)(2 * (norder + 1) + 6 * norder);
 }
 
 static inline float aov_clamp_r2(float r2) {
@@ -104,119 +105,220 @@ static inline bool aov_condition_is_singular(float condition_bound) {
 }
 
 static inline VEC aov_solve_levinson_vec(size_t n, const VEC *restrict Rr, const VEC *restrict Ri, const VEC *restrict Yr, const VEC *restrict Yi,
-                                         VEC *restrict Xr, VEC *restrict Xi, VEC *restrict Ar, VEC *restrict Ai, VEC *restrict Apr, VEC *restrict Api) {
-    VEC E = Rr[0];
-    VEC cond_bound = SET_VEC((float)n);
+                                         VEC *restrict Xr, VEC *restrict Xi, VEC *restrict Ar, VEC *restrict Ai) {
+    const vecf_data one = SET_VEC(1.0f).data;
+    const vecf_data zero = SET_VEC(0.0f).data;
+    vecf_data E = Rr[0].data;
+    vecf_data inv_E = one / E;
+    const vecf_data y0r = Yr[0].data;
+    const vecf_data y0i = Yi[0].data;
+    vecf_data r2 = (y0r * y0r + y0i * y0i) * inv_E;
+    vecf_data cond_num = SET_VEC((float)n).data;
+    vecf_data cond_den = one;
 
-    VEC inv_E = {.data = SET_VEC(1.0f).data / E.data};
-    VEC r2 = {.data = (Yr[0].data * Yr[0].data + Yi[0].data * Yi[0].data) * inv_E.data};
-
-    Ar[0] = SET_VEC(1.0f);
-    Ai[0] = SET_VEC(0.0f);
+    Ar[0].data = one;
+    Ai[0].data = zero;
 
     for (size_t k = 1; k < n; ++k) {
-        VEC lambda_r = SET_VEC(0.0f);
-        VEC lambda_i = SET_VEC(0.0f);
-        for (size_t i = 0; i < k; ++i) {
-            lambda_r.data += Rr[k - i].data * Ar[i].data - Ri[k - i].data * Ai[i].data;
-            lambda_i.data += Rr[k - i].data * Ai[i].data + Ri[k - i].data * Ar[i].data;
+        /* 4-way unrolled reflection inner product: lambda = sum_{i=0}^{k-1} R[k-i] * a[i] */
+        vecf_data lr0 = Rr[k].data, li0 = Ri[k].data; /* i = 0: a[0] == 1 + 0i */
+        vecf_data lr1 = zero, li1 = zero;
+        vecf_data lr2 = zero, li2 = zero;
+        vecf_data lr3 = zero, li3 = zero;
+        size_t i = 1;
+        for (; i + 3 < k; i += 4) {
+            vecf_data r0r = Rr[k - i].data, r0i = Ri[k - i].data, a0r = Ar[i].data, a0i = Ai[i].data;
+            lr0 += r0r * a0r - r0i * a0i;
+            li0 += r0r * a0i + r0i * a0r;
+
+            vecf_data r1r = Rr[k - i - 1].data, r1i = Ri[k - i - 1].data, a1r = Ar[i + 1].data, a1i = Ai[i + 1].data;
+            lr1 += r1r * a1r - r1i * a1i;
+            li1 += r1r * a1i + r1i * a1r;
+
+            vecf_data r2r = Rr[k - i - 2].data, r2i = Ri[k - i - 2].data, a2r = Ar[i + 2].data, a2i = Ai[i + 2].data;
+            lr2 += r2r * a2r - r2i * a2i;
+            li2 += r2r * a2i + r2i * a2r;
+
+            vecf_data r3r = Rr[k - i - 3].data, r3i = Ri[k - i - 3].data, a3r = Ar[i + 3].data, a3i = Ai[i + 3].data;
+            lr3 += r3r * a3r - r3i * a3i;
+            li3 += r3r * a3i + r3i * a3r;
+        }
+        for (; i < k; ++i) {
+            vecf_data rr = Rr[k - i].data, ri = Ri[k - i].data, ar = Ar[i].data, ai = Ai[i].data;
+            lr0 += rr * ar - ri * ai;
+            li0 += rr * ai + ri * ar;
+        }
+        vecf_data lambda_r = (lr0 + lr1) + (lr2 + lr3);
+        vecf_data lambda_i = (li0 + li1) + (li2 + li3);
+
+        vecf_data gamma_r = -lambda_r * inv_E;
+        vecf_data gamma_i = -lambda_i * inv_E;
+
+        /* Overlap 1/E and sqrt(|gamma|^2) with the O(k) symmetric update + xi work. */
+        vecf_data abs2_gamma = gamma_r * gamma_r + gamma_i * gamma_i;
+        vecf_data abs_gamma = vecf_sqrt((VEC){.data = abs2_gamma}).data;
+        E *= one - abs2_gamma;
+        inv_E = one / E;
+
+        /* a[k] = gamma; initialize xi with i=0 and i=k terms. */
+        Ar[k].data = gamma_r;
+        Ai[k].data = gamma_i;
+        vecf_data xr0 = Yr[k].data + (gamma_r * y0r - gamma_i * y0i);
+        vecf_data xi0 = Yi[k].data + (gamma_r * y0i + gamma_i * y0r);
+        vecf_data xr1 = zero, xi1 = zero;
+
+        /* Paired in-place symmetric update of (a[lo], a[hi]) fused with xi accumulation. */
+        size_t lo = 1, hi = k - 1;
+        for (; lo < hi; ++lo, --hi) {
+            vecf_data alr = Ar[lo].data, ali = Ai[lo].data;
+            vecf_data ahr = Ar[hi].data, ahi = Ai[hi].data;
+
+            vecf_data nlr = alr + (gamma_r * ahr + gamma_i * ahi);
+            vecf_data nli = ali + (gamma_i * ahr - gamma_r * ahi);
+            vecf_data nhr = ahr + (gamma_r * alr + gamma_i * ali);
+            vecf_data nhi = ahi + (gamma_i * alr - gamma_r * ali);
+
+            Ar[lo].data = nlr;
+            Ai[lo].data = nli;
+            Ar[hi].data = nhr;
+            Ai[hi].data = nhi;
+
+            vecf_data yhr = Yr[hi].data, yhi = Yi[hi].data;
+            vecf_data ylr = Yr[lo].data, yli = Yi[lo].data;
+            xr0 += nlr * yhr - nli * yhi;
+            xi0 += nlr * yhi + nli * yhr;
+            xr1 += nhr * ylr - nhi * yli;
+            xi1 += nhr * yli + nhi * ylr;
+        }
+        if (lo == hi) {
+            vecf_data alr = Ar[lo].data, ali = Ai[lo].data;
+            vecf_data nlr = alr + (gamma_r * alr + gamma_i * ali);
+            vecf_data nli = ali + (gamma_i * alr - gamma_r * ali);
+            Ar[lo].data = nlr;
+            Ai[lo].data = nli;
+            vecf_data ylr = Yr[lo].data, yli = Yi[lo].data;
+            xr0 += nlr * ylr - nli * yli;
+            xi0 += nlr * yli + nli * ylr;
         }
 
-        VEC gamma_r = {.data = -lambda_r.data * inv_E.data};
-        VEC gamma_i = {.data = -lambda_i.data * inv_E.data};
+        cond_num *= one + abs_gamma;
+        cond_den *= one - abs_gamma;
 
-        for (size_t i = 0; i < k; ++i) {
-            Apr[i] = Ar[i];
-            Api[i] = Ai[i];
-        }
-
-        Ar[k].data = gamma_r.data * Apr[0].data + gamma_i.data * Api[0].data;
-        Ai[k].data = -gamma_r.data * Api[0].data + gamma_i.data * Apr[0].data;
-
-        for (size_t i = 1; i < k; ++i) {
-            VEC ap_r = Apr[k - i];
-            VEC ap_i = {.data = -Api[k - i].data};
-            Ar[i].data = Apr[i].data + gamma_r.data * ap_r.data - gamma_i.data * ap_i.data;
-            Ai[i].data = Api[i].data + gamma_r.data * ap_i.data + gamma_i.data * ap_r.data;
-        }
-
-        VEC abs2_gamma = {.data = gamma_r.data * gamma_r.data + gamma_i.data * gamma_i.data};
-        cond_bound.data *= aov_reflection_condition_step_vec(abs2_gamma).data;
-        E.data *= SET_VEC(1.0f).data - abs2_gamma.data;
-        inv_E.data = SET_VEC(1.0f).data / E.data;
-
-        /* Forward R^2 inner product: xi_k = sum_{i=0}^k a[i] * y[k-i] */
-        VEC xi_r = Yr[k];
-        VEC xi_i = Yi[k];
-        for (size_t i = 1; i <= k; ++i) {
-            xi_r.data += Ar[i].data * Yr[k - i].data - Ai[i].data * Yi[k - i].data;
-            xi_i.data += Ar[i].data * Yi[k - i].data + Ai[i].data * Yr[k - i].data;
-        }
-        VEC abs2_xi = {.data = xi_r.data * xi_r.data + xi_i.data * xi_i.data};
-        r2.data += abs2_xi.data * inv_E.data;
+        vecf_data xr = xr0 + xr1;
+        vecf_data xi = xi0 + xi1;
+        vecf_data abs2_xi = xr * xr + xi * xi;
+        r2 += abs2_xi * inv_E;
     }
 
-    Xr[0] = r2;
-    Xi[0] = SET_VEC(0.0f);
-    return cond_bound;
+    Xr[0].data = r2;
+    Xi[0].data = zero;
+    return (VEC){.data = cond_num / cond_den};
 }
 
 static inline float aov_solve_levinson_scalar(size_t n, const float *restrict Rr, const float *restrict Ri, const float *restrict Yr, const float *restrict Yi,
-                                              float *restrict Xr, float *restrict Xi, float *restrict Ar, float *restrict Ai, float *restrict Apr,
-                                              float *restrict Api) {
+                                              float *restrict Xr, float *restrict Xi, float *restrict Ar, float *restrict Ai) {
     float E = Rr[0];
-    float cond_bound = (float)n;
     float inv_E = 1.0f / E;
-    float r2 = ((Yr[0] * Yr[0]) + (Yi[0] * Yi[0])) * inv_E;
+    const float y0r = Yr[0];
+    const float y0i = Yi[0];
+    float r2 = ((y0r * y0r) + (y0i * y0i)) * inv_E;
+    float cond_num = (float)n;
+    float cond_den = 1.0f;
 
     Ar[0] = 1.0f;
     Ai[0] = 0.0f;
 
     for (size_t k = 1; k < n; ++k) {
-        float lambda_r = 0.0f;
-        float lambda_i = 0.0f;
-        for (size_t i = 0; i < k; ++i) {
-            lambda_r += Rr[k - i] * Ar[i] - Ri[k - i] * Ai[i];
-            lambda_i += Rr[k - i] * Ai[i] + Ri[k - i] * Ar[i];
+        /* 4-way unrolled reflection inner product: lambda = sum_{i=0}^{k-1} R[k-i] * a[i] */
+        float lr0 = Rr[k], li0 = Ri[k];
+        float lr1 = 0.0f, li1 = 0.0f;
+        float lr2 = 0.0f, li2 = 0.0f;
+        float lr3 = 0.0f, li3 = 0.0f;
+        size_t i = 1;
+        for (; i + 3 < k; i += 4) {
+            float r0r = Rr[k - i], r0i = Ri[k - i], a0r = Ar[i], a0i = Ai[i];
+            lr0 += r0r * a0r - r0i * a0i;
+            li0 += r0r * a0i + r0i * a0r;
+
+            float r1r = Rr[k - i - 1], r1i = Ri[k - i - 1], a1r = Ar[i + 1], a1i = Ai[i + 1];
+            lr1 += r1r * a1r - r1i * a1i;
+            li1 += r1r * a1i + r1i * a1r;
+
+            float r2r = Rr[k - i - 2], r2i = Ri[k - i - 2], a2r = Ar[i + 2], a2i = Ai[i + 2];
+            lr2 += r2r * a2r - r2i * a2i;
+            li2 += r2r * a2i + r2i * a2r;
+
+            float r3r = Rr[k - i - 3], r3i = Ri[k - i - 3], a3r = Ar[i + 3], a3i = Ai[i + 3];
+            lr3 += r3r * a3r - r3i * a3i;
+            li3 += r3r * a3i + r3i * a3r;
         }
+        for (; i < k; ++i) {
+            float rr = Rr[k - i], ri = Ri[k - i], ar = Ar[i], ai = Ai[i];
+            lr0 += rr * ar - ri * ai;
+            li0 += rr * ai + ri * ar;
+        }
+        float lambda_r = (lr0 + lr1) + (lr2 + lr3);
+        float lambda_i = (li0 + li1) + (li2 + li3);
 
         float gamma_r = -lambda_r * inv_E;
         float gamma_i = -lambda_i * inv_E;
 
-        for (size_t i = 0; i < k; ++i) {
-            Apr[i] = Ar[i];
-            Api[i] = Ai[i];
-        }
-
-        Ar[k] = gamma_r * Apr[0] + gamma_i * Api[0];
-        Ai[k] = -gamma_r * Api[0] + gamma_i * Apr[0];
-
-        for (size_t i = 1; i < k; ++i) {
-            float ap_r = Apr[k - i];
-            float ap_i = -Api[k - i];
-            Ar[i] = Apr[i] + gamma_r * ap_r - gamma_i * ap_i;
-            Ai[i] = Api[i] + gamma_r * ap_i + gamma_i * ap_r;
-        }
-
         float abs2_gamma = gamma_r * gamma_r + gamma_i * gamma_i;
-        cond_bound *= aov_reflection_condition_step(abs2_gamma);
+        float abs_gamma = sqrtf(abs2_gamma);
         E *= 1.0f - abs2_gamma;
         inv_E = 1.0f / E;
 
-        /* Forward R^2 inner product: xi_k = sum_{i=0}^k a[i] * y[k-i] */
-        float xi_r = Yr[k];
-        float xi_i = Yi[k];
-        for (size_t i = 1; i <= k; ++i) {
-            xi_r += Ar[i] * Yr[k - i] - Ai[i] * Yi[k - i];
-            xi_i += Ar[i] * Yi[k - i] + Ai[i] * Yr[k - i];
+        Ar[k] = gamma_r;
+        Ai[k] = gamma_i;
+        float xr0 = Yr[k] + (gamma_r * y0r - gamma_i * y0i);
+        float xi0 = Yi[k] + (gamma_r * y0i + gamma_i * y0r);
+        float xr1 = 0.0f, xi1 = 0.0f;
+
+        size_t lo = 1, hi = k - 1;
+        for (; lo < hi; ++lo, --hi) {
+            float alr = Ar[lo], ali = Ai[lo];
+            float ahr = Ar[hi], ahi = Ai[hi];
+
+            float nlr = alr + (gamma_r * ahr + gamma_i * ahi);
+            float nli = ali + (gamma_i * ahr - gamma_r * ahi);
+            float nhr = ahr + (gamma_r * alr + gamma_i * ali);
+            float nhi = ahi + (gamma_i * alr - gamma_r * ali);
+
+            Ar[lo] = nlr;
+            Ai[lo] = nli;
+            Ar[hi] = nhr;
+            Ai[hi] = nhi;
+
+            float yhr = Yr[hi], yhi = Yi[hi];
+            float ylr = Yr[lo], yli = Yi[lo];
+            xr0 += nlr * yhr - nli * yhi;
+            xi0 += nlr * yhi + nli * yhr;
+            xr1 += nhr * ylr - nhi * yli;
+            xi1 += nhr * yli + nhi * ylr;
         }
-        float abs2_xi = xi_r * xi_r + xi_i * xi_i;
+        if (lo == hi) {
+            float alr = Ar[lo], ali = Ai[lo];
+            float nlr = alr + (gamma_r * alr + gamma_i * ali);
+            float nli = ali + (gamma_i * alr - gamma_r * ali);
+            Ar[lo] = nlr;
+            Ai[lo] = nli;
+            float ylr = Yr[lo], yli = Yi[lo];
+            xr0 += nlr * ylr - nli * yli;
+            xi0 += nlr * yli + nli * ylr;
+        }
+
+        cond_num *= 1.0f + abs_gamma;
+        cond_den *= 1.0f - abs_gamma;
+
+        float xr = xr0 + xr1;
+        float xi = xi0 + xi1;
+        float abs2_xi = xr * xr + xi * xi;
         r2 += abs2_xi * inv_E;
     }
 
     Xr[0] = r2;
     Xi[0] = 0.0f;
-    return cond_bound;
+    return cond_num / cond_den;
 }
 
 static inline void aov_gls_impl(const float *Sw, const float *Cw, const float *Syw, const float *Cyw, int nfreq, float ws, float yws, float chi2_ref,
@@ -312,7 +414,7 @@ static inline float aov_solve_single_from_sums(const float *Sw, const float *Cw,
     }
 
     int norder = (2 * degree) + 1;
-    size_t required = ((size_t)norder + 1U) * 2U + ((size_t)norder * 8U);
+    size_t required = ((size_t)norder + 1U) * 2U + ((size_t)norder * 6U);
     if (!scratch || scratch_len < required) return aov_invalid_value();
 
     size_t offset = 0;
@@ -331,10 +433,6 @@ static inline float aov_solve_single_from_sums(const float *Sw, const float *Cw,
     float *Ar = scratch + offset;
     offset += (size_t)norder;
     float *Ai = scratch + offset;
-    offset += (size_t)norder;
-    float *Apr = scratch + offset;
-    offset += (size_t)norder;
-    float *Api = scratch + offset;
 
     for (int k = 0; k < norder; ++k) {
         Rr[k] = Cw[k];
@@ -354,7 +452,7 @@ static inline float aov_solve_single_from_sums(const float *Sw, const float *Cw,
     Rr[norder] = 0.0f;
     Ri[norder] = 0.0f;
 
-    float condition = aov_solve_levinson_scalar((size_t)norder, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai, Apr, Api);
+    float condition = aov_solve_levinson_scalar((size_t)norder, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
     if (aov_condition_is_singular(condition)) return aov_invalid_value();
 
     float dot = Xr[0];
@@ -366,9 +464,9 @@ static inline int aov_solve_periodogram_vec(const float *Sw, const float *Cw, co
     int norder = (2 * degree) + 1;
     if (!buffer_ensure_aov_solver_vec(buffer, degree)) return -1;
     /* Row scratch lives in the buffer: no per-block allocation in the hot path.
-     * Layout: Rr/Ri (norder+1) then eight norder-long VEC rows. */
+     * Layout: Rr/Ri (norder+1) then six norder-long VEC rows. */
     VEC *rows = (VEC *)buffer->aovSolverVec;
-    if (!rows || buffer->aovSolverVecCap < (size_t)(2 * (norder + 1) + 8 * norder)) return -1;
+    if (!rows || buffer->aovSolverVecCap < (size_t)(2 * (norder + 1) + 6 * norder)) return -1;
     VEC *Rr = rows;
     VEC *Ri = Rr + (size_t)norder + 1U;
     VEC *Yr = Ri + (size_t)norder + 1U;
@@ -377,8 +475,6 @@ static inline int aov_solve_periodogram_vec(const float *Sw, const float *Cw, co
     VEC *Xi = Xr + (size_t)norder;
     VEC *Ar = Xi + (size_t)norder;
     VEC *Ai = Ar + (size_t)norder;
-    VEC *Apr = Ai + (size_t)norder;
-    VEC *Api = Apr + (size_t)norder;
 
     float inv_chi2_ref = 1.0f / chi2_ref;
     for (int base = 0; base < nfreq; base += VEC_LEN) {
@@ -428,7 +524,7 @@ static inline int aov_solve_periodogram_vec(const float *Sw, const float *Cw, co
         Rr[norder] = SET_VEC(0.0f);
         Ri[norder] = SET_VEC(0.0f);
 
-        VEC condition = aov_solve_levinson_vec((size_t)norder, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai, Apr, Api);
+        VEC condition = aov_solve_levinson_vec((size_t)norder, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
         for (int lane = 0; lane < VEC_LEN; ++lane) {
             int idx = base + lane;
             if (idx >= nfreq) continue;
@@ -704,8 +800,8 @@ static inline float aov_get_stat(buffer_t *buffer, const parameters *params, dou
         phase -= (double)(long long)phase;
         for (int k = 1; k <= 2 * degree; ++k) {
             float kphase = (float)(phase * (double)k);
-            float c = cos2pif_tls(kphase);
-            float s = sin2pif_tls(kphase);
+            float c, s;
+            sincos2pif_tls(kphase, &c, &s);
             Cw[k] += weight * c;
             Sw[k] += weight * s;
             if (k <= degree) {
