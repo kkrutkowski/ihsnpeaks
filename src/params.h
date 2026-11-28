@@ -323,6 +323,85 @@ static bool parse_eval(const char *arg, parameters *params) {
     return false;
 }
 
+static const char *find_matching_longopt(const char *token, const ko_longopt_t *longopts) {
+    if (!token || !longopts || token[0] != '-' || token[1] == '-' || token[1] == '\0') return NULL;
+    const char *body = token + 1;
+    const char *eq = strchr(body, '=');
+    size_t len = eq ? (size_t)(eq - body) : strlen(body);
+    if (len < 3U) return NULL;
+    const char *partial = NULL;
+    int partial_count = 0;
+    for (int k = 0; longopts[k].name != NULL; ++k) {
+        if (strncmp(body, longopts[k].name, len) == 0) {
+            if (longopts[k].name[len] == '\0') return longopts[k].name;
+            partial = longopts[k].name;
+            ++partial_count;
+        }
+    }
+    return partial_count == 1 ? partial : NULL;
+}
+
+static inline bool parse_strict_int_arg(const char *arg, long min_val, long max_val, int *out) {
+    if (!arg || arg[0] == '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(arg, &end, 10);
+    if (errno != 0 || end == arg || *end != '\0' || v < min_val || v > max_val) return false;
+    *out = (int)v;
+    return true;
+}
+
+static inline bool parse_strict_double_arg(const char *arg, double *out) {
+    if (!arg || arg[0] == '\0') return false;
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(arg, &end);
+    if (end == arg || *end != '\0' || !isfinite(v)) return false;
+    if (errno == ERANGE && fabs(v) > 1.0) return false;
+    *out = v;
+    return true;
+}
+
+static void fail_single_hyphen_cluster(int argc, char *argv[], const ketopt_t *opt, const ko_longopt_t *longopts) {
+    const char *tok = (opt->i > 0 && opt->i < argc) ? argv[opt->i] : "";
+    const char *match = find_matching_longopt(tok, longopts);
+    if (match) {
+        fprintf(stderr,
+                "Invalid single-hyphen option '%s': long options must start with '--' (did you mean '--%s'?). Single-hyphen flag clustering is not allowed.\n",
+                tok, match);
+    } else {
+        fprintf(stderr, "Invalid single-hyphen option '%s': combining flags without spaces is not allowed (separate them with spaces, e.g. '-s -p').\n", tok);
+    }
+    exit(EXIT_FAILURE);
+}
+
+static const char *find_opt_token_for_arg(int argc, char *argv[], const ketopt_t *opt) {
+    if (!opt || !opt->arg) return NULL;
+    for (int idx = 1; idx < argc; ++idx) {
+        if (argv[idx]) {
+            size_t len = strlen(argv[idx]);
+            if (opt->arg >= argv[idx] && opt->arg <= argv[idx] + len) return argv[idx];
+        }
+    }
+    return NULL;
+}
+
+static void fail_numeric_option(const char *opt_name, const char *arg, const char *tok, const char *expected, const ko_longopt_t *longopts) {
+    const char *match = (tok && tok[0] == '-' && tok[1] != '-') ? find_matching_longopt(tok, longopts) : NULL;
+    if (match) {
+        fprintf(stderr, "Invalid single-hyphen option '%s': long options must start with '--' (did you mean '--%s'?).\n", tok, match);
+    } else {
+        fprintf(stderr, "Invalid value '%s' for option '%s'. Expected %s.\n", arg ? arg : "", opt_name, expected);
+    }
+    exit(EXIT_FAILURE);
+}
+
+static inline void check_unbundled_short_flag(int argc, char *argv[], const ketopt_t *opt, const ko_longopt_t *longopts) {
+    if (opt->longidx == -1 && opt->pos > 0 && opt->i > 0 && opt->i < argc && argv[opt->i][opt->pos] != '\0') {
+        fail_single_hyphen_cluster(argc, argv, opt, longopts);
+    }
+}
+
 // Function to parse command-line arguments into a parameters struct
 static parameters read_parameters(int argc, char *argv[]) {
     parameters params = init_parameters(argc, &argv[0]);
@@ -390,34 +469,68 @@ static parameters read_parameters(int argc, char *argv[]) {
     while ((c = ketopt(&opt, argc, argv, 1, "o:d:n:c:t:f:e:j:m:g:b:siph", longopts)) != -1) {
         // printf("argument: %c", c);
         switch (c) {
-            case 'o':
-                params.oversamplingFactor = atof(opt.arg);
+            case 'o': {
+                double val = 0.0;
+                if (!parse_strict_double_arg(opt.arg, &val) || !(val > 0.0)) {
+                    fail_numeric_option("-o", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a positive number", longopts);
+                }
+                params.oversamplingFactor = (float)val;
                 break;
-            case 'n':
-                params.npeaks = atoi(opt.arg);
+            }
+            case 'n': {
+                int val = 0;
+                if (!parse_strict_int_arg(opt.arg, 0, INT_MAX, &val)) {
+                    fail_numeric_option("-n", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative integer", longopts);
+                }
+                params.npeaks = val;
                 break;
-            case 'c':
-                params.columns = atoi(opt.arg);
-                if (params.columns < 0) params.columns = 0;
+            }
+            case 'c': {
+                int val = 0;
+                if (!parse_strict_int_arg(opt.arg, 0, INT_MAX, &val)) {
+                    fail_numeric_option("-c", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative integer", longopts);
+                }
+                params.columns = val;
                 break;
-            case 'd':
-                params.nterms = atoi(opt.arg);
+            }
+            case 'd': {
+                int val = 0;
+                if (!parse_strict_int_arg(opt.arg, 1, INT_MAX, &val)) {
+                    fail_numeric_option("-d", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a positive integer", longopts);
+                }
+                params.nterms = val;
                 break;
-            case 't':
-                params.threshold = atof(opt.arg) * M_LN10;
+            }
+            case 't': {
+                double val = 0.0;
+                if (!parse_strict_double_arg(opt.arg, &val)) {
+                    fail_numeric_option("-t", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a finite number", longopts);
+                }
+                params.threshold = (float)(val * M_LN10);
                 break;
-            case 'f':
-                params.fmin = atof(opt.arg);
+            }
+            case 'f': {
+                double val = 0.0;
+                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0) {
+                    fail_numeric_option("-f", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative number", longopts);
+                }
+                params.fmin = (float)val;
                 break;
+            }
             case 'e':
                 if (!parse_eval(opt.arg, &params)) {
                     fprintf(stderr, "Invalid evaluation '%s'. Expected gbls/gbl or gbaw/gba with optional [alpha], or bls[a,b,count].\n", opt.arg);
                     exit(EXIT_FAILURE);
                 }
                 break;
-            case 'j':
-                params.jobs = atoi(opt.arg);
+            case 'j': {
+                int val = 0;
+                if (!parse_strict_int_arg(opt.arg, 0, INT_MAX, &val)) {
+                    fail_numeric_option("-j", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative integer", longopts);
+                }
+                params.jobs = val;
                 break;
+            }
             case 'b': {
                 const char *bind_arg = opt.arg;
                 if (bind_arg[0] == '=') bind_arg++;
@@ -452,6 +565,7 @@ static parameters read_parameters(int argc, char *argv[]) {
                 }
                 break;
             case 's':
+                check_unbundled_short_flag(argc, argv, &opt, longopts);
                 params.spectrum = true;
                 break;
             case OPT_STATISTIC:
@@ -497,9 +611,14 @@ static parameters read_parameters(int argc, char *argv[]) {
                     exit(EXIT_FAILURE);
                 }
                 break;
-            case OPT_EPSILON:
-                params.epsilon = atof(opt.arg);
+            case OPT_EPSILON: {
+                double val = 0.0;
+                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0) {
+                    fail_numeric_option("--epsilon", opt.arg, NULL, "a non-negative number", longopts);
+                }
+                params.epsilon = (float)val;
                 break;
+            }
             case OPT_NUFFT:
                 if (!parse_nufft_mode(opt.arg, &params.gridMode)) {
                     fprintf(stderr, "Invalid NuFFT backend '%s'. Expected 43, pswf43, 21, or pswf21.\n", opt.arg);
@@ -507,6 +626,7 @@ static parameters read_parameters(int argc, char *argv[]) {
                 }
                 break;
             case 'p':
+                check_unbundled_short_flag(argc, argv, &opt, longopts);
                 params.prewhiten = true;
                 // printf("Prewhitening\n");
                 break;
@@ -517,9 +637,11 @@ static parameters read_parameters(int argc, char *argv[]) {
                 params.outputPeriod = true;
                 break;
             case 'i':
+                check_unbundled_short_flag(argc, argv, &opt, longopts);
                 params.idle = true;
                 break;
             case 'h':
+                check_unbundled_short_flag(argc, argv, &opt, longopts);
                 print_help(argv);
                 exit(0);
                 break;
@@ -546,7 +668,12 @@ static parameters read_parameters(int argc, char *argv[]) {
                     bad = argv[opt.i - 1];
                 }
                 if (bad) {
-                    fprintf(stderr, "Unknown or ambiguous option '%s'\n", bad);
+                    const char *match = find_matching_longopt(bad, longopts);
+                    if (match) {
+                        fprintf(stderr, "Invalid single-hyphen option '%s': long options must start with '--' (did you mean '--%s'?).\n", bad, match);
+                    } else {
+                        fprintf(stderr, "Unknown or ambiguous option '%s'\n", bad);
+                    }
                 } else {
                     fprintf(stderr, "Unknown or ambiguous option\n");
                 }
