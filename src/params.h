@@ -29,6 +29,7 @@ static parameters init_parameters(int argc, char *argv[]) {
     params.oversamplingFactor = 5.0;
     params.epsilon = 0.001;
     params.gbAlpha = 0.125f;
+    params.gbClamp = 4.0;
     params.blsMinRelWidth = 0.01;
     params.blsMaxRelWidth = 0.5;
     params.blsWidthCount = 10;
@@ -86,6 +87,11 @@ void print_parameters(parameters *params) {
         printf("\tBLS relative durations: %.6g .. %.6g (%d)\n", params->blsMinRelWidth, params->blsMaxRelWidth, params->blsWidthCount);
     } else {
         printf("\tGaussian blur alpha: %.6g\n", params->gbAlpha);
+        if (params->gbClamp >= 1.0) {
+            printf("\tGaussian blur clamp: %.6g\n", params->gbClamp);
+        } else {
+            printf("\tGaussian blur clamp: disabled (%.6g)\n", params->gbClamp);
+        }
     }
     printf("\tNpeaks: %d\n", params->npeaks);
     printf("\tColumns: %d\n", params->columns);
@@ -192,6 +198,8 @@ void print_help(char **argv) {
     printf("      --statistic           Statistic type: bayes (Relative Evidence Ratio), raw (Classical NLL), or corrected (IHS-only Wilkie correction;\n");
     printf("                            default: raw for IHS and AoV with 10*N_eff >= d^4, bayes for AoV with 10*N_eff < d^4)\n");
     printf("      --norm                Fitting norm: l2 (standard least-squares, default) or l1 (IRLS L1 fitting for gbls)\n");
+    printf("      --clamp               Set GBLS scale clamping range (default: 4.0; lower values >= 1.0 correspond to more aggressive clamping,\n");
+    printf("                            1.0 locks positive scale to 1.0, and values < 1.0 including zero or negative disable clamping entirely)\n");
     printf("      --ddet, --detrending-degree\n");
     printf("                            Trigonometric polynomial detrending degree (default: 3, 0 = constant only)\n");
     printf("      --detrend-norm, --dnorm\n");
@@ -407,6 +415,7 @@ static parameters read_parameters(int argc, char *argv[]) {
     parameters params = init_parameters(argc, &argv[0]);
 
     enum {
+        OPT_CLAMP = 0xF3,
         OPT_DETREND_NORM = 0xF4,
         OPT_DDET = 0xF5,
         OPT_NORM = 0xF6,
@@ -436,6 +445,7 @@ static parameters read_parameters(int argc, char *argv[]) {
                                       {"epsilon", ko_required_argument, OPT_EPSILON},
                                       {"statistic", ko_required_argument, OPT_STATISTIC},
                                       {"norm", ko_required_argument, OPT_NORM},
+                                      {"clamp", ko_required_argument, OPT_CLAMP},
                                       {"eval", ko_required_argument, 'e'},
                                       {"evaluate", ko_required_argument, 'e'},
                                       {"mode", ko_required_argument, 'm'},
@@ -611,6 +621,14 @@ static parameters read_parameters(int argc, char *argv[]) {
                     exit(EXIT_FAILURE);
                 }
                 break;
+            case OPT_CLAMP: {
+                double val = 0.0;
+                if (!parse_strict_double_arg(opt.arg, &val)) {
+                    fail_numeric_option("--clamp", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a finite number", longopts);
+                }
+                params.gbClamp = val;
+                break;
+            }
             case OPT_EPSILON: {
                 double val = 0.0;
                 if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0) {

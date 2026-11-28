@@ -60,6 +60,8 @@ expect_reject "-nufft=21 single-dash typo" "--nufft" -nufft=21
 expect_reject "-threshold=5 single-dash typo" "--threshold" -threshold=5
 expect_reject "-oversampling=5 single-dash typo" "--oversampling" -oversampling=5
 expect_reject "-jobs=1 single-dash typo" "--jobs" -jobs=1
+expect_reject "-clamp=2.5 single-dash typo" "--clamp" -clamp=2.5
+expect_reject "--clamp garbage" "Invalid value" --clamp foo
 expect_reject "-t garbage" "Invalid value" -t foo
 
 # 3. Valid single-hyphen value forms and properly separated flags still succeed
@@ -67,6 +69,15 @@ expect_reject "-t garbage" "Invalid value" -t foo
 [[ ! -f "$WORK/lc.tsv" ]] || { echo "FAIL: --statistic=raw wrote lc.tsv" >&2; exit 1; }
 "$BINARY" "$WORK/lc.dat" 5 -t15.0 -o5 -f0 -j1 -b=c -s -p >"$WORK/ok2.txt"
 [[ -f "$WORK/lc.tsv" ]] || { echo "FAIL: explicit -s -p did not write lc.tsv" >&2; exit 1; }
-echo "PASS valid attached values (-n1 -m0 -d1 -gihs -t15.0 -b=c) and separated flags (-s -p)"
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --clamp 2.5 --debug >"$WORK/ok3.txt"
+grep -qF "Gaussian blur clamp: 2.5" "$WORK/ok3.txt" || { echo "FAIL: --clamp 2.5 missing in --debug" >&2; exit 1; }
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --clamp=1.0 --debug >"$WORK/ok4.txt"
+grep -qF "Gaussian blur clamp: 1" "$WORK/ok4.txt" || { echo "FAIL: --clamp=1.0 missing in --debug" >&2; exit 1; }
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --clamp=0 --debug >"$WORK/ok5.txt"
+grep -qF "Gaussian blur clamp: disabled" "$WORK/ok5.txt" || { echo "FAIL: --clamp=0 did not disable clamping" >&2; exit 1; }
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --clamp=-1.5 --debug >"$WORK/ok6.txt"
+grep -qF "Gaussian blur clamp: disabled" "$WORK/ok6.txt" || { echo "FAIL: --clamp=-1.5 did not disable clamping" >&2; exit 1; }
+"$BINARY" --help | grep -qF -- "--clamp" || { echo "FAIL: --clamp not documented in --help" >&2; exit 1; }
+echo "PASS valid attached values (-n1 -m0 -d1 -gihs -t15.0 -b=c), separated flags (-s -p), and --clamp options"
 
 echo "verify_cli_flags.sh: PASS"

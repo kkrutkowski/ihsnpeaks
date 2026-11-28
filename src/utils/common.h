@@ -288,6 +288,7 @@ typedef struct {
     float oversamplingFactor;
     float epsilon;
     float gbAlpha;
+    double gbClamp;
     double blsMinRelWidth;
     double blsMaxRelWidth;
     int blsWidthCount;

@@ -18,11 +18,22 @@ static inline double corr(int r) {
     return (((2 * L * L) + 1) / (3 * L * L * L));
 }
 
-static inline double clamp_gbls_scale(double scale) {
+#    ifndef M_LN2
+#        define M_LN2 0.69314718055994530942
+#    endif
+
+/* Soft-clamp OLS scale in log2 space for range > 1.0, fix to 1.0 at range == 1.0
+ * (rejecting scale <= 0.0), or disable clamping entirely when range < 1.0. */
+static inline double clamp_gbls_scale(double scale, double range) {
+    if (range < 1.0) {
+        return scale;
+    }
     if (scale <= 0.0) {
         return 0.0;
     }
-    double range = 4.0;
+    if (range == 1.0) {
+        return 1.0;
+    }
 
     // Brute-force approach. Not used since sharp edges negatively affect final interpolation step.
     // if (scale < 1.0 / range) return 1.0 / range; if (scale > range) return range;
@@ -32,6 +43,18 @@ static inline double clamp_gbls_scale(double scale) {
     double logrange = log2(range);
     double arg = log2(scale) / logrange;
     return pow(2.0, tanh(arg) * logrange);
+}
+
+/* Convert symmetric two-sided NLL to exact one-sided NLL for positive correlation. */
+static inline double gbls_one_sided_nll(double two_sided_nll, bool positive_corr) {
+    if (!double_is_finite_bits(two_sided_nll) || two_sided_nll < 0.0) two_sided_nll = 0.0;
+    if (positive_corr) {
+        return two_sided_nll + M_LN2;
+    }
+    double half_tail = 0.5 * exp(-two_sided_nll);
+    if (half_tail >= 1.0) return 0.0;
+    double val = -log1p(-half_tail);
+    return (val > 0.0 && double_is_finite_bits(val)) ? val : 0.0;
 }
 
 static inline int32_t wrapidx(int32_t idx, int32_t n) {
@@ -149,8 +172,8 @@ typedef struct {
     int n;
 } gb_projection_t;
 
-static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool keep_indices, float gbAlpha, double model_multiplier, norm_type norm,
-                                         gb_projection_t* projection) {
+static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool keep_indices, float gbAlpha, double model_multiplier, double gbClamp,
+                                         norm_type norm, gb_projection_t* projection) {
     if (!buffer || !projection || !buffer->buf || !buffer->buf[0] || !buffer->buf[1] || !buffer->buf[2] || !buffer->pidx || buffer->n == 0) return false;
 
     kvpair* input = (kvpair*)(buffer->buf[0]);
@@ -205,9 +228,11 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
             Sxy += y_val * smooth_val;
         }
 
+        double raw_scale = 0.0;
         double scale = 0.0;
         if (Sxx > 0.0 && Syy > 0.0) {
-            scale = clamp_gbls_scale(Sxy / Sxx);
+            raw_scale = Sxy / Sxx;
+            scale = clamp_gbls_scale(raw_scale, gbClamp);
         }
 
         double sum_abs_y = 0.0;
@@ -284,7 +309,10 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
 
             scale = 0.0;
             if (Swxx > 0.0 && Swyy > 0.0) {
-                scale = clamp_gbls_scale(Swxy / Swxx);
+                raw_scale = Swxy / Swxx;
+                scale = clamp_gbls_scale(raw_scale, gbClamp);
+            } else {
+                raw_scale = 0.0;
             }
 
             if (fabs(scale - prev_scale) < 1e-4) {
@@ -326,10 +354,43 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
         }
 
         double likelihood = 0.0;
-        if (R1 > 0.0 && R1 < 1.0) {
-            likelihood = -((double)n) * log1p(-R1);
-        } else if (R1 >= 1.0 - 1e-15) {
-            likelihood = -((double)n) * log(1e-15);
+        if (gbClamp >= 1.0) {
+            if (n > 2 && Sxx > 0.0 && Syy > 0.0) {
+                if (raw_scale > 0.0) {
+                    double two_nll = 0.0;
+                    if (R1 > 0.0 && R1 < 1.0) {
+                        two_nll = -((double)n) * log1p(-R1);
+                    } else if (R1 >= 1.0 - 1e-15) {
+                        two_nll = -((double)n) * log(1e-15);
+                    }
+                    likelihood = gbls_one_sided_nll(two_nll, true);
+                } else {
+                    double sae_neg = 0.0;
+                    for (int i = 0; i < n; i++) {
+                        double y_val = (double)(sorted[i].parts.val);
+                        sae_neg += fabs(y_val - raw_scale * model[i]);
+                    }
+                    double r1_neg = 0.0;
+                    if (sae0 > 0.0) {
+                        r1_neg = 1.0 - (sae_neg / sae0);
+                        if (r1_neg < 0.0) r1_neg = 0.0;
+                        if (r1_neg > (1.0 - 1e-15)) r1_neg = 1.0 - 1e-15;
+                    }
+                    double two_nll_neg = 0.0;
+                    if (r1_neg > 0.0 && r1_neg < 1.0) {
+                        two_nll_neg = -((double)n) * log1p(-r1_neg);
+                    } else if (r1_neg >= 1.0 - 1e-15) {
+                        two_nll_neg = -((double)n) * log(1e-15);
+                    }
+                    likelihood = gbls_one_sided_nll(two_nll_neg, false);
+                }
+            }
+        } else {
+            if (R1 > 0.0 && R1 < 1.0) {
+                likelihood = -((double)n) * log1p(-R1);
+            } else if (R1 >= 1.0 - 1e-15) {
+                likelihood = -((double)n) * log(1e-15);
+            }
         }
 
         projection->sorted = sorted;
@@ -370,18 +431,31 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
     }
 
     double scale = 0.0;
-    if (Sxx > 0.0 && Syy > 0.0) {
-        scale = clamp_gbls_scale(Sxy / Sxx);
-    }
-
     double R2 = 0.0;
+    double likelihood = 0.0;
     if (Sxx > 0.0 && Syy > 0.0) {
+        double raw_scale = Sxy / Sxx;
+        scale = clamp_gbls_scale(raw_scale, gbClamp);
         double explained = ((2.0 * scale * Sxy) - (scale * scale * Sxx)) / Syy;
         R2 = explained;
-        if (R2 < 0.0) R2 = 0.0;
+        if (R2 <= 0.0) R2 = 0.0;
         if (R2 > (1.0 - 1e-15)) R2 = 1.0 - 1e-15;
+
+        if (gbClamp >= 1.0) {
+            if (n > 2) {
+                if (raw_scale > 0.0) {
+                    likelihood = gbls_one_sided_nll(lnFAP(2, 1, R2, n), true);
+                } else {
+                    double neg_r2 = (raw_scale * Sxy) / Syy;
+                    if (neg_r2 < 0.0) neg_r2 = 0.0;
+                    if (neg_r2 > (1.0 - 1e-15)) neg_r2 = 1.0 - 1e-15;
+                    likelihood = gbls_one_sided_nll(lnFAP(2, 1, neg_r2, n), false);
+                }
+            }
+        } else {
+            likelihood = lnFAP(2, 1, R2, n);
+        }
     }
-    double likelihood = lnFAP(2, 1, R2, n);
 
     projection->sorted = sorted;
     projection->model = output;
@@ -397,9 +471,9 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
     return true;
 }
 
-static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewhiten, float gbAlpha, norm_type norm, float* likelihood_out) {
+static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewhiten, float gbAlpha, double gbClamp, norm_type norm, float* likelihood_out) {
     gb_projection_t projection = {0};
-    if (!gb_prepare_projection(buffer, freq, prewhiten, gbAlpha, 1.0, norm, &projection)) return 0.0f;
+    if (!gb_prepare_projection(buffer, freq, prewhiten, gbAlpha, 1.0, gbClamp, norm, &projection)) return 0.0f;
 
     float stat = (float)projection.stat;
     if (likelihood_out) {
@@ -417,7 +491,7 @@ static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewh
     return stat;
 }
 
-static inline float get_gbaw_t(buffer_t* buffer, double freq, float* amp, float gbAlpha) {
+static inline float get_gbaw_t(buffer_t* buffer, double freq, float* amp, float gbAlpha, double gbClamp) {
     if (!buffer || buffer->n == 0) return 0.0f;
     double ref = 0;
     double res = 0;
@@ -426,7 +500,7 @@ static inline float get_gbaw_t(buffer_t* buffer, double freq, float* amp, float 
     double correction = corr(r);
     double multiplier = 1.0 / (1.0 - correction);
     gb_projection_t projection = {0};
-    if (!gb_prepare_projection(buffer, freq, false, gbAlpha, multiplier, NORM_L2, &projection)) return 0.0f;
+    if (!gb_prepare_projection(buffer, freq, false, gbAlpha, multiplier, gbClamp, NORM_L2, &projection)) return 0.0f;
 
     for (int i = 0; i < projection.n; i++) {
         double y_val = (double)(projection.sorted[i].parts.val);
@@ -629,7 +703,7 @@ static inline double eval_bls_direct_frequency_step(uint32_t n, double time_span
 static inline eval_result_t eval_score_gbls(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
     eval_result_t result = {0};
     float likelihood = 0.0f;
-    float stat = get_r2(buffer, freq, &result.amp, prewhiten, params->gbAlpha, params->norm, &likelihood);
+    float stat = get_r2(buffer, freq, &result.amp, prewhiten, params->gbAlpha, params->gbClamp, params->norm, &likelihood);
     if (!float_is_finite_bits(stat)) return result;
     result.stat = stat;
     result.likelihood = likelihood;
@@ -640,8 +714,8 @@ static inline eval_result_t eval_score_gbls(buffer_t* buffer, const parameters* 
 static inline eval_result_t eval_score_gbaw(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
     eval_result_t result = {0};
     float likelihood = 0.0f;
-    float stat =
-        prewhiten ? get_r2(buffer, freq, &result.amp, true, params->gbAlpha, NORM_L2, &likelihood) : get_gbaw_t(buffer, freq, &result.amp, params->gbAlpha);
+    float stat = prewhiten ? get_r2(buffer, freq, &result.amp, true, params->gbAlpha, params->gbClamp, NORM_L2, &likelihood)
+                           : get_gbaw_t(buffer, freq, &result.amp, params->gbAlpha, params->gbClamp);
     if (!float_is_finite_bits(stat)) return result;
     result.stat = stat;
     result.likelihood = prewhiten ? stat : (float)get_z(stat, buffer->n);

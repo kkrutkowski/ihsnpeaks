@@ -453,7 +453,7 @@ static int lc_model_gb(const double *x, const float *y, const float *dy, uint32_
     buf.pidx = pidx;
 
     gb_projection_t projection = {0};
-    if (!gb_prepare_projection(&buf, freq, true, gbAlpha, 1.0, NORM_L2, &projection)) {
+    if (!gb_prepare_projection(&buf, freq, true, gbAlpha, 1.0, 4.0, NORM_L2, &projection)) {
         free(buf0); free(buf1); free(buf2); free(buf3); free(buf4); free(pidx);
         return -1;
     }
@@ -461,7 +461,7 @@ static int lc_model_gb(const double *x, const float *y, const float *dy, uint32_
     /* Map model values back to original indices.
      * model[i] in projection is the smoothed value for sorted[i];
      * the fitted model = scale * smoothed. */
-    double scale = clamp_gbls_scale(projection.scale);
+    double scale = clamp_gbls_scale(projection.scale, 4.0);
     for (int i = 0; i < projection.n; i++) {
         uint32_t orig_idx = projection.sorted[i].parts.idx;
         if (orig_idx < n) {

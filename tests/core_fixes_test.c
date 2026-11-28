@@ -226,8 +226,7 @@ static void test_d1_condition_matches_levinson(void) {
     }
   }
   float Ar[3] = {0}, Ai[3] = {0};
-  float lev_cond =
-      aov_solve_levinson_scalar(3, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
+  float lev_cond = aov_solve_levinson_scalar(3, Rr, Ri, Yr, Yi, Xr, Xi, Ar, Ai);
   float lev_power = Xr[0] / (float)chi2_ref;
 
   check_close("d1 power vs Levinson", (double)power, (double)lev_power, 2.0e-5);
@@ -367,6 +366,112 @@ static void test_condition_limit(void) {
               1.0e-12);
 }
 
+static void test_gbls_clamp_and_one_sided_nll(void) {
+  /* 1. clamp_gbls_scale regimes */
+  check_close("clamp 4.0 at s=1.0", clamp_gbls_scale(1.0, 4.0), 1.0, 1.0e-12);
+  check_close("clamp 4.0 rejects negative", clamp_gbls_scale(-2.5, 4.0), 0.0,
+              1.0e-12);
+  check_close("clamp 4.0 rejects zero", clamp_gbls_scale(0.0, 4.0), 0.0,
+              1.0e-12);
+  double c4 = clamp_gbls_scale(3.0, 4.0);
+  double c2 = clamp_gbls_scale(3.0, 2.0);
+  check_true("clamp 2.0 more aggressive than 4.0",
+             c2 > 1.0 && c2 < c4 && c4 < 3.0);
+
+  check_close("clamp 1.0 fixes positive to 1.0", clamp_gbls_scale(0.2, 1.0),
+              1.0, 1.0e-12);
+  check_close("clamp 1.0 fixes large positive to 1.0",
+              clamp_gbls_scale(8.0, 1.0), 1.0, 1.0e-12);
+  check_close("clamp 1.0 rejects negative", clamp_gbls_scale(-0.5, 1.0), 0.0,
+              1.0e-12);
+
+  check_close("clamp 0.5 disables clamping (<1)", clamp_gbls_scale(-3.2, 0.5),
+              -3.2, 1.0e-12);
+  check_close("clamp 0.0 disables clamping", clamp_gbls_scale(-3.2, 0.0), -3.2,
+              1.0e-12);
+  check_close("clamp -1.0 disables clamping", clamp_gbls_scale(7.5, -1.0), 7.5,
+              1.0e-12);
+
+  /* 2. gbls_one_sided_nll continuity and asymptotes */
+  check_close("one-sided NLL at 0+ == ln2", gbls_one_sided_nll(0.0, true),
+              M_LN2, 1.0e-12);
+  check_close("one-sided NLL at 0- == ln2", gbls_one_sided_nll(0.0, false),
+              M_LN2, 1.0e-12);
+  double pos_big = gbls_one_sided_nll(25.0, true);
+  double neg_small = gbls_one_sided_nll(2.0, false);
+  double neg_big = gbls_one_sided_nll(25.0, false);
+  check_close("one-sided positive adds ln2", pos_big, 25.0 + M_LN2, 1.0e-12);
+  check_true("one-sided negative stays in (0, ln2) and decreases",
+             neg_big > 0.0 && neg_big < neg_small && neg_small < M_LN2);
+
+  /* 3. End-to-end gb_prepare_projection positive vs anticorrelated series */
+  enum { N = 128 };
+  double x[N];
+  float y_pos[N], y_anticorr[N], dy[N];
+  for (int i = 0; i < N; ++i) {
+    x[i] = (double)i / (double)N;
+    y_pos[i] = sinf((float)(2.0 * M_PI * x[i])) +
+               0.05f * cosf((float)(6.0 * M_PI * x[i]));
+    /* High-frequency oscillation in phase averages near 0 under smoothing so
+     * leave-one-out smooth_val = output - corr*y is strictly anticorrelated. */
+    y_anticorr[i] = (i % 2 == 0) ? 1.0f : -1.0f;
+    dy[i] = 1.0f;
+  }
+
+  buffer_t buf = {0};
+  void *bufs[5];
+  for (int k = 0; k < 5; ++k)
+    bufs[k] = malloc((size_t)N * sizeof(double) > 1024 * sizeof(size_t)
+                         ? (size_t)N * sizeof(double)
+                         : 1024 * sizeof(size_t));
+  size_t pidx[1024];
+  buf.n = N;
+  buf.x = x;
+  buf.dy = dy;
+  buf.buf = bufs;
+  buf.pidx = pidx;
+
+  gb_projection_t p_pos_c4 = {0}, p_neg_c4 = {0}, p_neg_off = {0};
+  buf.y = y_pos;
+  check_true("pos c4 ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
+                                                4.0, NORM_L2, &p_pos_c4));
+  buf.y = y_anticorr;
+  check_true("neg c4 ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
+                                                4.0, NORM_L2, &p_neg_c4));
+  check_true("neg off ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
+                                                 -1.0, NORM_L2, &p_neg_off));
+
+  check_true("pos c4 has scale > 0 and NLL = two_sided + ln2",
+             p_pos_c4.scale > 0.0 &&
+                 fabs(p_pos_c4.likelihood -
+                      (lnFAP(2, 1, p_pos_c4.stat, N) + M_LN2)) < 1.0e-9);
+  check_true("neg c4 rejects scale and stat cleanly while NLL -> 0+",
+             p_neg_c4.scale == 0.0 && p_neg_c4.stat == 0.0 &&
+                 p_neg_c4.likelihood >= 0.0 && p_neg_c4.likelihood < 1.0e-6);
+
+  /* Moderate negative correlation: NLL stays strictly in (0, ln2). */
+  float y_partial_neg[N];
+  for (int i = 0; i < N; ++i) {
+    y_partial_neg[i] =
+        (i < 8 ? ((i % 2 == 0) ? 1.0f : -1.0f) : 0.1f * sinf((float)i));
+  }
+  gb_projection_t p_pneg_c4 = {0};
+  buf.y = y_partial_neg;
+  check_true("partial neg c4 ok",
+             gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0, 4.0, NORM_L2,
+                                   &p_pneg_c4));
+  check_true("partial neg c4 has 0 < likelihood < ln2",
+             p_pneg_c4.scale == 0.0 && p_pneg_c4.stat == 0.0 &&
+                 p_pneg_c4.likelihood > 0.0 && p_pneg_c4.likelihood < M_LN2);
+  check_true("unclamped neg keeps negative scale and exact two-sided NLL",
+             p_neg_off.scale < 0.0 && p_neg_off.stat > 0.5 &&
+                 fabs(p_neg_off.likelihood - lnFAP(2, 1, p_neg_off.stat, N)) <
+                     1.0e-9);
+
+  for (int k = 0; k < 5; ++k)
+    free(bufs[k]);
+}
+
 int main(void) {
   test_cybenko_vector_matches_scalar();
   test_cybenko_vector_finite();
@@ -374,6 +479,7 @@ int main(void) {
   test_levinson_quadratic_form();
   test_correct_power();
   test_condition_limit();
+  test_gbls_clamp_and_one_sided_nll();
 
   if (failures != 0) {
     fprintf(stderr, "core_fixes_test: %d failure(s)\n", failures);
