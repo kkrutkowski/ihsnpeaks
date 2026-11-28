@@ -325,6 +325,69 @@ static void bind_thread_l3_domain(const topo_config_t* cfg, int pool_idx) {
     }
 }
 
+static size_t hwloc_sum_cache_bytes_covering(hwloc_topology_t topo, hwloc_obj_type_t type, hwloc_const_cpuset_t active_set) {
+    int depth = hwloc_get_type_depth(topo, type);
+    if (depth < 0) return 0;
+    int count = hwloc_get_nbobjs_by_depth(topo, depth);
+    size_t total = 0;
+    for (int i = 0; i < count; i++) {
+        hwloc_obj_t obj = hwloc_get_obj_by_depth(topo, depth, (unsigned)i);
+        if (!obj || obj->attr->cache.size == 0) continue;
+        if (!active_set || hwloc_bitmap_intersects(obj->cpuset, active_set)) {
+            total += (size_t)obj->attr->cache.size;
+        }
+    }
+    return total;
+}
+
+static size_t topo_l2_l3_bytes_per_thread(const topo_config_t* cfg, int active_threads, bool use_hwloc_bind) {
+    if (active_threads <= 1) return 0;
+
+    hwloc_topology_t topo = cfg ? cfg->topo : NULL;
+    bool owned_topo = false;
+    if (!topo) {
+        if (hwloc_topology_init(&topo) != 0) return 0;
+        if (hwloc_topology_load(topo) != 0) {
+            hwloc_topology_destroy(topo);
+            return 0;
+        }
+        owned_topo = true;
+    }
+
+    size_t total_bytes = 0;
+    if (cfg && use_hwloc_bind && cfg->total_workers > 0) {
+        hwloc_cpuset_t active_set = hwloc_bitmap_alloc();
+        if (active_set) {
+            int remaining = active_threads;
+            for (int d = 0; d < cfg->num_pools && remaining > 0; d++) {
+                int n = cfg->all_bindings_count[d];
+                for (int w = 0; w < n && remaining > 0; w++) {
+                    hwloc_bitmap_set(active_set, (unsigned)cfg->all_bindings[d][w].os_pu_index);
+                    remaining--;
+                }
+            }
+            if (!hwloc_bitmap_iszero(active_set)) {
+                total_bytes =
+                    hwloc_sum_cache_bytes_covering(topo, HWLOC_OBJ_L2CACHE, active_set) + hwloc_sum_cache_bytes_covering(topo, HWLOC_OBJ_L3CACHE, active_set);
+            }
+            hwloc_bitmap_free(active_set);
+        }
+    } else {
+        int l2_depth = hwloc_get_type_depth(topo, HWLOC_OBJ_L2CACHE);
+        int nl2 = (l2_depth >= 0) ? hwloc_get_nbobjs_by_depth(topo, l2_depth) : 0;
+        size_t l2_sum = hwloc_sum_cache_bytes_covering(topo, HWLOC_OBJ_L2CACHE, NULL);
+        size_t l2_active = l2_sum;
+        if (nl2 > 0 && active_threads < nl2) {
+            l2_active = (l2_sum / (size_t)nl2) * (size_t)active_threads;
+        }
+        size_t l3_sum = hwloc_sum_cache_bytes_covering(topo, HWLOC_OBJ_L3CACHE, NULL);
+        total_bytes = l2_active + l3_sum;
+    }
+
+    if (owned_topo) hwloc_topology_destroy(topo);
+    return total_bytes / (size_t)active_threads;
+}
+
 static void free_topology(topo_config_t* cfg) {
     if (!cfg) return;
     for (int d = 0; d < cfg->num_pools; d++) {

@@ -243,7 +243,19 @@ static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_siz
     return ok;
 }
 
-static void initialize_nufft_plan(parameters *params) {
+static size_t nufft_per_thread_working_set_bytes(uint32_t base_len, const parameters *params) {
+    size_t fft_len = (size_t)base_len * 2U;
+    size_t output_len = (size_t)nufft_output_len_for_grid(base_len, params->gridMode);
+    if (params_may_use_aov(params)) {
+        size_t d = (params->nterms > 0) ? (size_t)params->nterms : 1U;
+        size_t out_arrays = 6U * d + 6U;
+        if (params->statistic == STATISTIC_BAYES) out_arrays += 2U;
+        return (4U * fft_len + out_arrays * output_len) * (size_t)VEC_BYTES;
+    }
+    return (2U * fft_len + 3U * output_len) * (size_t)VEC_BYTES;
+}
+
+static void initialize_nufft_plan(parameters *params, size_t cache_bytes_per_thread) {
     double beta_exec = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_BETA : F_PSWF43_B_PPOLY_BETA;
     double beta_pre = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_PRE : F_PSWF43_B_PPOLY_PRE;
     double gamma = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_GAMMA : F_PSWF43_GAMMA;
@@ -258,6 +270,11 @@ static void initialize_nufft_plan(parameters *params) {
                                              F_B_FFT_RATIO, pswf_backend(params->gridMode));
     if (base_len < 16) base_len = 16;
     if (base_len > (1 << 20)) base_len = 1 << 20;
+    if (cache_bytes_per_thread > (size_t)(256U * 1024U)) {
+        while (base_len > 128 && nufft_per_thread_working_set_bytes((uint32_t)base_len, params) > cache_bytes_per_thread) {
+            base_len >>= 1;
+        }
+    }
 
     params->gridLen = (uint32_t)base_len;
     params->outputLen = nufft_output_len_for_grid(params->gridLen, params->gridMode);
@@ -446,7 +463,6 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
     /* Popoviciu upper bound (2*sqrt(3)*sigma_t <= sqrt(3)*Delta_T) ensures batch
      * buffers accommodate edge-heavy files without inspecting every file. */
     params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan * sqrt(3.0));
-    initialize_nufft_plan(params);
 
     free(meta->largest_dat_path);
     free(meta->largest_fits_path);
@@ -707,8 +723,6 @@ static bool process_target_single(parameters *params, char *resolved) {
     }
     if (!(exact_span > 0.0)) exact_span = time_span;
     params->maxFreqCount = estimate_frequency_count(params, exact_span);
-
-    initialize_nufft_plan(params);
 
     kv_push(target_t, params->targets, target);
     return true;

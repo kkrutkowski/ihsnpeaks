@@ -146,6 +146,9 @@ int main(int argc, char *argv[]) {
         if (params.jobs > 0 && nThreads > params.jobs) nThreads = params.jobs;  // keep explicit -j cap
     }
 
+    size_t cache_bytes_per_thread = (nThreads > 1) ? topo_l2_l3_bytes_per_thread(topo, nThreads, use_hwloc_bind) : 0U;
+    initialize_nufft_plan(&params, cache_bytes_per_thread);
+
     if (params.debug) {
         if (topology_probed) print_topology_summary(topo);
         print_parameters(&params);
