@@ -86,6 +86,7 @@ void print_parameters(parameters *params) {
                            : params->bind_mode == BIND_CACHE  ? "cache"
                                                               : "auto");
     printf("\tLargest file's length: %i\n", params->maxLen);
+    printf("\tAverage file's length: %llu\n", (unsigned long long)params->avgLen);
     printf("\tRead buffer size: %i\n", params->maxSize);
     printf("\tNuFFT grid: pswf%i\n", params->gridMode);
     printf("\tNuFFT plan length: %i\n", params->gridLen);
@@ -111,7 +112,7 @@ static inline int alloc_buffers(parameters *params) {
 
 // Free allocated memory for parameters
 void free_parameters(parameters *params) {
-    free_nufft_plan_cache(params);
+    free_nufft_plan(params);
     free(params->target);  // Free the allocated string
     free(params->prefix);  // Optional photometry path prefix
     params->prefix = NULL;

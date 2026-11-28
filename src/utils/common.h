@@ -157,15 +157,6 @@ typedef struct {
 } peak_t;
 
 typedef struct {
-    uint32_t gridLen;
-    uint32_t outputLen;
-    nufft1_external_sizes externalSizes;
-    nufft1_plan* plan;
-    float* twiddleReal;
-    float* twiddleImag;
-} nufft_plan_cache_entry_t;
-
-typedef struct {
     bool allocated;
     uint8_t loc_iter;
     uint32_t len;
@@ -214,7 +205,6 @@ typedef struct {
     int aovSolverTerms;
     twiddle_ladder ladder;  // two-level twiddle ladder (IHS + AoV sweeps)
     nufft1_workspace* nufftWorkspace;
-    uint32_t activePlanIndex;
     uint32_t activeGridLen;
     uint32_t activeOutputLen;
 
@@ -329,10 +319,9 @@ typedef struct {
     double maxTimeSpan;
     nufft1_mode gridMode;
     nufft1_external_sizes nufftExternalSizes;
-    nufft_plan_cache_entry_t* nufftPlanCache;
+    nufft1_plan* nufftPlan;
     float* nufftTwiddleReal;
     float* nufftTwiddleImag;
-    uint32_t nufftPlanCount;
 
     kvec_target_t targets;
 

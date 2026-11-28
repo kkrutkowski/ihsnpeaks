@@ -4,6 +4,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <klib/kvec.h>
+#include <limits.h>
 #include <math.h>
 #include <qfits/qfits.h>
 #include <stdbool.h>
@@ -159,26 +160,32 @@ static uint32_t nufft_output_len_for_grid(uint32_t grid_len, nufft1_mode mode) {
     return mode == NUFFT1_PSWF43 ? (uint32_t)nufft1_pswf43_output_len_for_plan((int)grid_len) : grid_len;
 }
 
-static void free_nufft_plan_cache(parameters *params) {
-    if (!params || !params->nufftPlanCache) return;
-    for (uint32_t i = 0; i < params->nufftPlanCount; ++i) {
-        nufft1_free_plan(params->nufftPlanCache[i].plan);
+static void free_nufft_plan(parameters *params) {
+    if (!params) return;
+    if (params->nufftPlan) {
+        nufft1_free_plan(params->nufftPlan);
+        params->nufftPlan = NULL;
     }
-    free(params->nufftPlanCache);
     free(params->nufftTwiddleReal);
     free(params->nufftTwiddleImag);
-    params->nufftPlanCache = NULL;
     params->nufftTwiddleReal = NULL;
     params->nufftTwiddleImag = NULL;
-    params->nufftPlanCount = 0;
     params->nufftExternalSizes = (nufft1_external_sizes){0};
+    params->gridLen = 0;
+    params->outputLen = 0;
 }
 
 static void initialize_nufft_plan(parameters *params) {
     double beta = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_BETA : F_PSWF43_BETA;
     double gamma = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_GAMMA : F_PSWF43_GAMMA;
     int plan_degree = periodogram_uses_aov(params->periodogramMethod) ? params->nterms : 0;
-    int base_len = nufft1_optimize_plan_size((int)params->maxFreqCount, (int)params->maxLen, plan_degree, F_ALPHA, beta, gamma, pswf_backend(params->gridMode));
+
+    uint64_t opt_len = params->avgLen > 0U ? params->avgLen : (uint64_t)params->maxLen;
+    if (params->maxLen > 0U && opt_len > (uint64_t)params->maxLen) opt_len = (uint64_t)params->maxLen;
+    if (opt_len == 0U) opt_len = 1U;
+    if (opt_len > (uint64_t)INT_MAX) opt_len = (uint64_t)INT_MAX;
+
+    int base_len = nufft1_optimize_plan_size((int)params->maxFreqCount, (int)opt_len, plan_degree, F_ALPHA, beta, gamma, pswf_backend(params->gridMode));
     if (params->gridMode == NUFFT1_PSWF43) {
         base_len = nufft1_pswf43_plan_len_from_base(base_len);
     }
@@ -191,58 +198,20 @@ static void initialize_nufft_plan(parameters *params) {
     params->nufftExternalSizes = nufft1_external_sizes_for_plan((int)params->gridLen, params->gridMode);
     int nufft_factors = periodogram_uses_aov(params->periodogramMethod) ? 2 * params->nterms : params->nterms;
 
-    uint32_t plan_count = 0;
-    for (uint32_t len = 1U << 8; len < params->gridLen; len <<= 1U) ++plan_count;
-    ++plan_count;
-
-    params->nufftPlanCache = calloc(plan_count, sizeof(*params->nufftPlanCache));
-    if (!params->nufftPlanCache) {
-        fprintf(stderr, "Failed to allocate shared NuFFT plan cache\n");
-        exit(EXIT_FAILURE);
-    }
-
-    uint32_t idx = 0;
-    for (uint32_t len = 1U << 8; len < params->gridLen; len <<= 1U) {
-        params->nufftPlanCache[idx++].gridLen = len;
-    }
-    params->nufftPlanCache[idx++].gridLen = params->gridLen;
-    params->nufftPlanCount = idx;
-
-    /* The fused-Radix-2 twiddle layout is not a suffix of the next-larger
-     * plan's layout, so every cached plan needs its own region inside the
-     * shared allocation.  The total is dominated by the largest plan and is
-     * roughly twice the old suffix-shared size. */
-    size_t total_twiddle_len = 0;
-    for (uint32_t i = 0; i < params->nufftPlanCount; ++i) {
-        nufft_plan_cache_entry_t *entry = &params->nufftPlanCache[i];
-        if (params->gridMode == NUFFT1_PSWF43) entry->gridLen = (uint32_t)nufft1_pswf43_plan_len_from_base((int)entry->gridLen);
-        entry->externalSizes = nufft1_external_sizes_for_plan((int)entry->gridLen, params->gridMode);
-        total_twiddle_len += entry->externalSizes.twiddle_len;
-    }
-    params->nufftTwiddleReal = aligned_alloc(64, round_metadata_alloc(total_twiddle_len * sizeof(float)));
-    params->nufftTwiddleImag = aligned_alloc(64, round_metadata_alloc(total_twiddle_len * sizeof(float)));
+    params->nufftTwiddleReal = aligned_alloc(64, round_metadata_alloc(params->nufftExternalSizes.twiddle_len * sizeof(float)));
+    params->nufftTwiddleImag = aligned_alloc(64, round_metadata_alloc(params->nufftExternalSizes.twiddle_len * sizeof(float)));
     if (!params->nufftTwiddleReal || !params->nufftTwiddleImag) {
         fprintf(stderr, "Failed to allocate shared NuFFT twiddles\n");
-        free_nufft_plan_cache(params);
+        free_nufft_plan(params);
         exit(EXIT_FAILURE);
     }
 
-    size_t twiddle_offset = 0;
-    for (uint32_t i = 0; i < params->nufftPlanCount; ++i) {
-        nufft_plan_cache_entry_t *entry = &params->nufftPlanCache[i];
-        entry->outputLen = nufft_output_len_for_grid(entry->gridLen, params->gridMode);
-        entry->twiddleReal = params->nufftTwiddleReal + twiddle_offset;
-        entry->twiddleImag = params->nufftTwiddleImag + twiddle_offset;
-        twiddle_offset += entry->externalSizes.twiddle_len;
-        /* nufft1_initialize_shared generates the fused layout into this
-         * plan's own region; the old suffix-sharing path is invalid. */
-        entry->plan =
-            nufft1_initialize_shared((int)params->maxLen, (int)entry->gridLen, nufft_factors, params->gridMode, entry->twiddleReal, entry->twiddleImag);
-        if (!entry->plan) {
-            fprintf(stderr, "Failed to initialize shared NuFFT plan\n");
-            free_nufft_plan_cache(params);
-            exit(EXIT_FAILURE);
-        }
+    params->nufftPlan = nufft1_initialize_shared((int)params->maxLen, (int)params->gridLen, nufft_factors, params->gridMode, params->nufftTwiddleReal,
+                                                 params->nufftTwiddleImag);
+    if (!params->nufftPlan) {
+        fprintf(stderr, "Failed to initialize shared NuFFT plan\n");
+        free_nufft_plan(params);
+        exit(EXIT_FAILURE);
     }
 }
 
@@ -589,6 +558,7 @@ static bool process_target_single(parameters *params, char *resolved) {
     }
 
     params->maxLen = line_count;
+    params->avgLen = line_count;
     params->maxTimeSpan = time_span;
     params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan);
     initialize_nufft_plan(params);

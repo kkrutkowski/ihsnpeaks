@@ -340,14 +340,6 @@ static void lc_ihs_slice_worker(void *data, long i, int tid) {
     double *own_x = buf->x; float *own_y = buf->y; float *own_dy = buf->dy; float *own_wy = buf->wy;
     buf->n = primary->n; buf->paddedLen = primary->paddedLen; buf->terms = primary->terms;
     buf->x = primary->x; buf->y = primary->y; buf->dy = primary->dy; buf->wy = primary->wy;
-
-    const nufft_plan_cache_entry_t *entry = &ctx->params->nufftPlanCache[primary->activePlanIndex];
-    if (nufft1_workspace_set_plan(buf->nufftWorkspace, entry->plan) != NUFFT1_UTIL_OK) {
-        work->status = -1;
-        buf->x = own_x; buf->y = own_y; buf->dy = own_dy; buf->wy = own_wy;
-        return;
-    }
-    buf->activePlanIndex = primary->activePlanIndex;
     buf->activeGridLen = primary->activeGridLen;
     buf->activeOutputLen = primary->activeOutputLen;
 
@@ -522,15 +514,6 @@ static void lc_aov_slice_worker(void *data, long i, int tid) {
     buf->n = primary->n; buf->paddedLen = primary->paddedLen; buf->terms = primary->terms;
     buf->neff = primary->neff; buf->amp_neff = primary->amp_neff;
     buf->x = primary->x; buf->y = primary->y; buf->dy = primary->dy; buf->wy = primary->wy;
-
-    const nufft_plan_cache_entry_t *entry = &params->nufftPlanCache[primary->activePlanIndex];
-    if (nufft1_workspace_set_plan(buf->nufftWorkspace, entry->plan) != NUFFT1_UTIL_OK) {
-        work->status = -1;
-        buf->x = own_x; buf->y = own_y; buf->dy = own_dy; buf->wy = own_wy;
-        buf->power = own_power; buf->powerCap = own_powerCap;
-        return;
-    }
-    buf->activePlanIndex = primary->activePlanIndex;
     buf->activeGridLen = primary->activeGridLen;
     buf->activeOutputLen = primary->activeOutputLen;
 
@@ -982,7 +965,7 @@ LC_API void lc_compute_ctx_destroy(lc_compute_ctx_t *ctx) {
         ctx->params.nbuffers = 0;
     }
     if (ctx->primary_allocated) free_buffer(&ctx->primary);
-    free_nufft_plan_cache(&ctx->params);
+    free_nufft_plan(&ctx->params);
     free(ctx->params.target);
     free_targets(&ctx->params.targets);
     free(ctx);
@@ -1025,7 +1008,7 @@ static int ctx_ensure_resources(lc_compute_ctx_t *ctx, uint32_t n, double time_s
         free_buffer(&ctx->primary);
         ctx->primary_allocated = 0;
     }
-    free_nufft_plan_cache(&ctx->params);
+    free_nufft_plan(&ctx->params);
     free(ctx->params.target);
     ctx->params.target = NULL;
     free_targets(&ctx->params.targets);
@@ -1052,6 +1035,7 @@ static int ctx_ensure_resources(lc_compute_ctx_t *ctx, uint32_t n, double time_s
     if (cfg->method == LC_SPEC_BLS) ctx->params.gbEvalMode = GB_EVAL_BLS;
 
     ctx->params.maxLen = n;
+    ctx->params.avgLen = n;
     ctx->params.maxTimeSpan = time_span;
     ctx->params.maxSize = 4096U;
     ctx->params.maxFreqCount = estimate_frequency_count(&ctx->params, time_span);
@@ -1147,8 +1131,6 @@ LC_API int lc_compute_periodogram_ctx(lc_compute_ctx_t *ctx, const lc_data_t *da
         if (rc == 1) { result_code = 1; goto done; }
         if (rc < 0) goto done;
     } else {
-        if (!activate_target_nufft_plan(buf, params, nfreq)) goto done;
-
         bool ok;
         if (use_aov) {
             ok = lc_execute_aov_sweep_parallel(buf, params, pool, fmin, fstep, nfreq, progress, ctx->physical_cores);

@@ -186,12 +186,8 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     buffer->terms = params->nterms;
     buffer->maxFreqCount = params->maxFreqCount;
     buffer->paddedLen = (uint32_t)(((size_t)params->maxLen + (size_t)VEC_LEN - 1U) & ~((size_t)VEC_LEN - 1U));
-    uint32_t max_plan_idx = params->nufftPlanCount > 0U ? params->nufftPlanCount - 1U : 0U;
-    if (params->nufftPlanCount > 0U) {
-        buffer->activePlanIndex = max_plan_idx;
-        buffer->activeGridLen = params->nufftPlanCache[max_plan_idx].gridLen;
-        buffer->activeOutputLen = params->nufftPlanCache[max_plan_idx].outputLen;
-    }
+    buffer->activeGridLen = params->gridLen;
+    buffer->activeOutputLen = params->outputLen;
     buffer->spectrum = sdsempty();
     buffer->outBuf = sdsempty();
     if (!buffer->x) {
@@ -256,9 +252,8 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     }
     if (!buffer->cobraImag) goto error;
     if (!buffer->nufftWorkspace) {
-        if (params->nufftPlanCount == 0U) goto error;
-        buffer->nufftWorkspace =
-            nufft1_create_workspace(params->nufftPlanCache[max_plan_idx].plan, buffer->fftReal, buffer->fftImag, buffer->cobraReal, buffer->cobraImag);
+        if (!params->nufftPlan) goto error;
+        buffer->nufftWorkspace = nufft1_create_workspace(params->nufftPlan, buffer->fftReal, buffer->fftImag, buffer->cobraReal, buffer->cobraImag);
     }
     if (!buffer->nufftWorkspace) goto error;
     if (periodogram_uses_aov(params->periodogramMethod) && !buffer->aovScratch) {
