@@ -196,7 +196,7 @@ void print_peaks(buffer_t *buffer, parameters *params, int n, char *stringBuff, 
     if (mode > 1) {
         n += 1;
     }
-    bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    bool use_aov = target_uses_aov(buffer, params);
     bool print_amp = mode > 0;
     const eval_method_t *method = eval_method_for_mode(evalMode);
     bool print_width = print_amp && method->width_label;
@@ -323,8 +323,9 @@ void fprint_buffer(buffer_t *buffer, parameters *params) {
 void append_peaks(buffer_t *buffer, parameters *params, int n, char *stringBuff, const char *label, int mode, gb_eval_mode evalMode) {
     const eval_method_t *method = eval_method_for_mode(evalMode);
     bool print_width = mode > 0 && method->width_label;
-    bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    bool use_aov = target_uses_aov(buffer, params);
     bool print_amp = mode > 0;
+    bool batch_has_r2 = !print_amp && (use_aov || params_may_use_aov(params));
     int i = 0;
     int max_cols = (params->columns > 0 && params->columns < (int)buffer->nPeaks) ? params->columns : (int)buffer->nPeaks;
     if (buffer->nPeaks > 0) {
@@ -340,7 +341,7 @@ void append_peaks(buffer_t *buffer, parameters *params, int n, char *stringBuff,
         // buffer->outBuf = sdscatlen(buffer->outBuf, "\n", 1);
 
         // Append each peak's information to the output buffer
-        if (use_aov && !print_amp) {
+        if (batch_has_r2) {
             while (i < max_cols && buffer->peaks[i].p > 0) {
                 buffer->outBuf = sdscatlen(buffer->outBuf, "\t[", 2);
                 custom_coordinate_dtoa(buffer->peaks[i].freq, params->outputPeriod, n + (mode > 1 ? 1 : 0), stringBuff);

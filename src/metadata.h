@@ -14,6 +14,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "utils/readout.h"
+
 #include "scaling.h"
 #include "utils/common.h"
 #include "utils/convolution.h"
@@ -175,10 +177,59 @@ static void free_nufft_plan(parameters *params) {
     params->outputLen = 0;
 }
 
+static double threshold_d4(int nterms) {
+    double d = nterms > 0 ? (double)nterms : 1.0;
+    return d * d * d * d;
+}
+
+static bool inspect_file_neff(const char *path, uint32_t row_cap, off_t file_size, const parameters *params, double *ihs_neff, double *aov_neff) {
+    if (ihs_neff) *ihs_neff = 0.0;
+    if (aov_neff) *aov_neff = 0.0;
+    if (!path || row_cap == 0U) return false;
+
+    bool is_fits = has_fits_suffix(path);
+    buffer_t tmp = {0};
+    tmp.len = row_cap;
+    tmp.x = aligned_alloc(64, round_metadata_alloc((size_t)row_cap * sizeof(double)));
+    tmp.y = aligned_alloc(64, round_metadata_alloc((size_t)row_cap * sizeof(float)));
+    tmp.dy = aligned_alloc(64, round_metadata_alloc((size_t)row_cap * sizeof(float)));
+    tmp.wy = aligned_alloc(64, round_metadata_alloc((size_t)row_cap * sizeof(float)));
+    if (!is_fits) {
+        size_t read_cap = file_size > 0 ? (size_t)file_size + 1U : 1U;
+        tmp.readBuf = aligned_alloc(64, round_metadata_alloc(read_cap));
+    }
+    if (!tmp.x || !tmp.y || !tmp.dy || !tmp.wy || (!is_fits && !tmp.readBuf)) {
+        free(tmp.x);
+        free(tmp.y);
+        free(tmp.dy);
+        free(tmp.wy);
+        free(tmp.readBuf);
+        return false;
+    }
+
+    if (is_fits) {
+        read_fits(path, &tmp);
+    } else {
+        read_dat(path, &tmp);
+    }
+    bool ok = tmp.n > 0U;
+    if (ok) {
+        preprocess_buffer(&tmp, params->epsilon, params->detrend_degree, params->detrend_norm);
+        if (ihs_neff) *ihs_neff = tmp.amp_neff;
+        if (aov_neff) *aov_neff = tmp.neff;
+    }
+    free(tmp.x);
+    free(tmp.y);
+    free(tmp.dy);
+    free(tmp.wy);
+    free(tmp.readBuf);
+    return ok;
+}
+
 static void initialize_nufft_plan(parameters *params) {
     double beta = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_BETA : F_PSWF43_BETA;
     double gamma = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_GAMMA : F_PSWF43_GAMMA;
-    int plan_degree = periodogram_uses_aov(params->periodogramMethod) ? params->nterms : 0;
+    int plan_degree = params_may_use_aov(params) ? params->nterms : 0;
 
     uint64_t opt_len = params->avgLen > 0U ? params->avgLen : (uint64_t)params->maxLen;
     if (params->maxLen > 0U && opt_len > (uint64_t)params->maxLen) opt_len = (uint64_t)params->maxLen;
@@ -196,7 +247,7 @@ static void initialize_nufft_plan(parameters *params) {
     params->gridLen = (uint32_t)base_len;
     params->outputLen = nufft_output_len_for_grid(params->gridLen, params->gridMode);
     params->nufftExternalSizes = nufft1_external_sizes_for_plan((int)params->gridLen, params->gridMode);
-    int nufft_factors = periodogram_uses_aov(params->periodogramMethod) ? 2 * params->nterms : params->nterms;
+    int nufft_factors = params_may_use_aov(params) ? 2 * params->nterms : params->nterms;
 
     params->nufftTwiddleReal = aligned_alloc(64, round_metadata_alloc(params->nufftExternalSizes.twiddle_len * sizeof(float)));
     params->nufftTwiddleImag = aligned_alloc(64, round_metadata_alloc(params->nufftExternalSizes.twiddle_len * sizeof(float)));
@@ -258,23 +309,39 @@ static char *join_directory_entry(const char *dir, const char *name) {
     return joined;
 }
 
-/* Batch sizing accumulators. Only the largest file per format is inspected. */
+/* Batch sizing accumulators. Inspects at most the largest file(s) and shortest file. */
 typedef struct {
     off_t largest_size;
     off_t largest_dat_size;
     off_t largest_fits_size;
+    off_t smallest_size;
     size_t file_count;
     uint64_t total_bytes;
     char *largest_dat_path;
     char *largest_fits_path;
+    char *smallest_path;
 } batch_meta_t;
 
-static void batch_meta_init(batch_meta_t *meta) { memset(meta, 0, sizeof(*meta)); }
+static void batch_meta_init(batch_meta_t *meta) {
+    memset(meta, 0, sizeof(*meta));
+    meta->smallest_size = -1;
+}
 
 static void batch_meta_add(batch_meta_t *meta, const char *path, const struct stat *file_stat) {
     meta->file_count++;
     meta->total_bytes += (uint64_t)file_stat->st_size;
     if (file_stat->st_size > meta->largest_size) meta->largest_size = file_stat->st_size;
+
+    if (file_stat->st_size > 0 && (!meta->smallest_path || file_stat->st_size < meta->smallest_size)) {
+        char *copy = strdup(path);
+        if (!copy) {
+            fprintf(stderr, "Out of memory while tracking the smallest file\n");
+            exit(EXIT_FAILURE);
+        }
+        free(meta->smallest_path);
+        meta->smallest_path = copy;
+        meta->smallest_size = file_stat->st_size;
+    }
 
     if (has_dat_suffix(path) && file_stat->st_size > meta->largest_dat_size) {
         char *copy = strdup(path);
@@ -298,24 +365,24 @@ static void batch_meta_add(batch_meta_t *meta, const char *path, const struct st
     }
 }
 
-/* Size the NuFFT plan from at most one file per format: the largest .dat and the
- * largest .fits. Never inspect every file of a large batch - see AGENTS.md. */
+/* Size the NuFFT plan from the largest file(s) and probe the shortest file
+ * for AoV buffer allocation when method is auto. Never inspect every file. */
 static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
     uint32_t max_newline_count = 0;
+    uint32_t largest_dat_count = 0;
+    uint32_t largest_fits_count = 0;
     double max_time_span = 0.0;
 
     if (meta->largest_dat_path) {
-        uint32_t count = 0;
         double span = 0.0;
-        inspect_dat_file(meta->largest_dat_path, &count, &span);
-        if (count > max_newline_count) max_newline_count = count;
+        inspect_dat_file(meta->largest_dat_path, &largest_dat_count, &span);
+        if (largest_dat_count > max_newline_count) max_newline_count = largest_dat_count;
         if (span > max_time_span) max_time_span = span;
     }
     if (meta->largest_fits_path) {
-        uint32_t count = 0;
         double span = 0.0;
-        inspect_fits_file(meta->largest_fits_path, &count, &span);
-        if (count > max_newline_count) max_newline_count = count;
+        inspect_fits_file(meta->largest_fits_path, &largest_fits_count, &span);
+        if (largest_fits_count > max_newline_count) max_newline_count = largest_fits_count;
         if (span > max_time_span) max_time_span = span;
     }
 
@@ -323,9 +390,36 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
         fprintf(stderr, "No data rows found in the largest inspected .dat/.fits file of '%s'\n", params->target);
         free(meta->largest_dat_path);
         free(meta->largest_fits_path);
+        free(meta->smallest_path);
         meta->largest_dat_path = NULL;
         meta->largest_fits_path = NULL;
+        meta->smallest_path = NULL;
         exit(EXIT_FAILURE);
+    }
+
+    if (params->periodogramMethod == PERIODOGRAM_AUTO) {
+        if (meta->smallest_path) {
+            uint32_t smallest_count = 0;
+            if (meta->largest_dat_path && strcmp(meta->smallest_path, meta->largest_dat_path) == 0) {
+                smallest_count = largest_dat_count;
+            } else if (meta->largest_fits_path && strcmp(meta->smallest_path, meta->largest_fits_path) == 0) {
+                smallest_count = largest_fits_count;
+            } else {
+                double ignored_span = 0.0;
+                if (has_fits_suffix(meta->smallest_path)) {
+                    inspect_fits_file(meta->smallest_path, &smallest_count, &ignored_span);
+                } else {
+                    inspect_dat_file(meta->smallest_path, &smallest_count, &ignored_span);
+                }
+            }
+            double ihs_neff = 0.0;
+            bool ok = inspect_file_neff(meta->smallest_path, smallest_count, meta->smallest_size, params, &ihs_neff, NULL);
+            params->autoAllowAov = !ok || !(ihs_neff > threshold_d4(params->nterms));
+        } else {
+            params->autoAllowAov = true;
+        }
+    } else {
+        params->autoAllowAov = periodogram_uses_aov(params->periodogramMethod);
     }
 
     params->maxSize = (uint32_t)(meta->largest_size + 1);
@@ -339,8 +433,10 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
 
     free(meta->largest_dat_path);
     free(meta->largest_fits_path);
+    free(meta->smallest_path);
     meta->largest_dat_path = NULL;
     meta->largest_fits_path = NULL;
+    meta->smallest_path = NULL;
 }
 
 static void list_entry_skip_warning(size_t skipped, const char *entry, const char *reason) {
@@ -353,6 +449,7 @@ static void exit_with_list_cleanup(FILE *list, char *line, batch_meta_t *meta, c
     fclose(list);
     free(meta->largest_dat_path);
     free(meta->largest_fits_path);
+    free(meta->smallest_path);
     exit(EXIT_FAILURE);
 }
 
@@ -450,6 +547,7 @@ static void process_target_list(parameters *params) {
     if (meta.file_count == 0U) {
         free(meta.largest_dat_path);
         free(meta.largest_fits_path);
+        free(meta.smallest_path);
         fprintf(stderr, "No usable photometry files listed in '%s'\n", params->target);
         exit(EXIT_FAILURE);
     }
@@ -514,6 +612,7 @@ static void process_target_directory(parameters *params, char *resolved_dir) {
     if (meta.file_count == 0U) {
         free(meta.largest_dat_path);
         free(meta.largest_fits_path);
+        free(meta.smallest_path);
         fprintf(stderr, "No regular .dat or .fits files found in '%s'\n", params->target);
         exit(EXIT_FAILURE);
     }
@@ -561,6 +660,33 @@ static bool process_target_single(parameters *params, char *resolved) {
     params->avgLen = line_count;
     params->maxTimeSpan = time_span;
     params->maxFreqCount = estimate_frequency_count(params, params->maxTimeSpan);
+
+    if (params->periodogramMethod == PERIODOGRAM_AUTO ||
+        (params->statistic == STATISTIC_AUTO && periodogram_uses_aov(params->periodogramMethod) && params->debug)) {
+        double ihs_neff = 0.0;
+        double aov_neff = 0.0;
+        bool ok = inspect_file_neff(resolved, line_count, file_stat.st_size, params, &ihs_neff, &aov_neff);
+        double d4 = threshold_d4(params->nterms);
+        bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+        if (params->periodogramMethod == PERIODOGRAM_AUTO) {
+            use_aov = !ok || !(ihs_neff > d4);
+        }
+        params->autoAllowAov = use_aov;
+        statistic_type_t resolved_stat = params->statistic;
+        if (resolved_stat == STATISTIC_AUTO) {
+            resolved_stat = use_aov ? ((!ok || (10.0 * aov_neff < d4)) ? STATISTIC_BAYES : STATISTIC_RAW) : STATISTIC_RAW;
+        }
+        params->hasSingleResolved = true;
+        params->singleResolvedUseAov = use_aov;
+        params->singleResolvedStatistic = resolved_stat;
+    } else {
+        bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+        params->autoAllowAov = use_aov;
+        params->hasSingleResolved = true;
+        params->singleResolvedUseAov = use_aov;
+        params->singleResolvedStatistic = (params->statistic == STATISTIC_AUTO) ? STATISTIC_RAW : params->statistic;
+    }
+
     initialize_nufft_plan(params);
 
     kv_push(target_t, params->targets, target);

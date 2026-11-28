@@ -207,6 +207,9 @@ typedef struct {
     nufft1_workspace* nufftWorkspace;
     uint32_t activeGridLen;
     uint32_t activeOutputLen;
+    bool hasResolvedTargetConfig;
+    bool resolvedUseAov;
+    statistic_type_t resolvedStatistic;
 
     sds spectrum;
     sds outBuf;
@@ -301,6 +304,10 @@ typedef struct {
     bool prewhiten;
     bool outputPeriod;
     bool generate;
+    bool autoAllowAov;
+    bool hasSingleResolved;
+    bool singleResolvedUseAov;
+    statistic_type_t singleResolvedStatistic;
     int bind_mode;
     pthread_mutex_t mutex;
     pthread_mutex_t counter_mutex;
@@ -352,6 +359,27 @@ static inline void format_time_remaining(double remaining_sec, char* buf, size_t
     } else {
         snprintf(buf, bufsize, "%.2fs left", remaining_sec);
     }
+}
+
+static inline bool params_may_use_aov(const parameters* params) {
+    if (!params) return false;
+    if (periodogram_uses_aov(params->periodogramMethod)) return true;
+    return params->periodogramMethod == PERIODOGRAM_AUTO && params->autoAllowAov;
+}
+
+static inline bool params_may_use_ihs(const parameters* params) {
+    if (!params) return false;
+    return params->periodogramMethod == PERIODOGRAM_IHS || params->periodogramMethod == PERIODOGRAM_AUTO;
+}
+
+static inline bool target_uses_aov(const buffer_t* buffer, const parameters* params) {
+    if (buffer && buffer->hasResolvedTargetConfig) return buffer->resolvedUseAov;
+    return params ? periodogram_uses_aov(params->periodogramMethod) : false;
+}
+
+static inline statistic_type_t target_statistic(const buffer_t* buffer, const parameters* params) {
+    if (buffer && buffer->hasResolvedTargetConfig) return buffer->resolvedStatistic;
+    return params ? params->statistic : STATISTIC_RAW;
 }
 
 #endif  // COMMON_H

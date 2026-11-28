@@ -67,7 +67,7 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
     if (!buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
     memset(buffer->power, 0, ((size_t)nfreq + 1U) * sizeof(float));
 
-    const bool corrected = (params->statistic == STATISTIC_CORRECTED);
+    const bool corrected = (target_statistic(buffer, params) == STATISTIC_CORRECTED);
     const double n_eff = periodogram_wilkie_n_eff(buffer);
     float n_inv = (n_eff > 0.0 && double_is_finite_bits(n_eff)) ? (float)(1.0 / n_eff) : 0.0f;
     if (!(n_inv > 0.0f) || !float_is_finite_bits(n_inv)) n_inv = 0.0f;
@@ -254,6 +254,9 @@ static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
     buf->wy = primary->wy;
     buf->activeGridLen = primary->activeGridLen;
     buf->activeOutputLen = primary->activeOutputLen;
+    buf->hasResolvedTargetConfig = primary->hasResolvedTargetConfig;
+    buf->resolvedUseAov = primary->resolvedUseAov;
+    buf->resolvedStatistic = primary->resolvedStatistic;
 
     // Run serial IHS sweep on this worker's frequency sub-range
     double slice_fmin = ctx->fmin + (double)work->freq_start * ctx->fstep;
@@ -440,6 +443,9 @@ static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
     buf->wy = primary->wy;
     buf->activeGridLen = primary->activeGridLen;
     buf->activeOutputLen = primary->activeOutputLen;
+    buf->hasResolvedTargetConfig = primary->hasResolvedTargetConfig;
+    buf->resolvedUseAov = primary->resolvedUseAov;
+    buf->resolvedStatistic = primary->resolvedStatistic;
 
     // Copy precomputed spreading indices/weights from primary (hoisted nufft1_precompute)
     nufft1_workspace_copy_precomputed(buf->nufftWorkspace, primary->nufftWorkspace);
@@ -620,13 +626,13 @@ static inline void capture_spectrum_column(buffer_t *buffer, const parameters *p
                 magnitude = buffer->power ? buffer->power[i] : get_eval_likelihood(buffer, &grid_params, eval_method, freq, NULL, NULL);
             } else if (use_aov) {
                 float r2 = buffer->power ? buffer->power[i] : aov_get_stat(buffer, params, freq);
-                magnitude = (params->statistic == STATISTIC_BAYES) ? r2 : aov_likelihood_from_r2(r2, nterms, aov_n_eff);
+                magnitude = (target_statistic(buffer, params) == STATISTIC_BAYES) ? r2 : aov_likelihood_from_r2(r2, nterms, aov_n_eff);
             } else {
                 magnitude = buffer->power ? buffer->power[i] : get_eval_likelihood(buffer, &grid_params, eval_method, freq, NULL, NULL);
             }
         } else if (use_aov) {
             float r2 = buffer->power[i];
-            magnitude = (params->statistic == STATISTIC_BAYES) ? r2 : aov_likelihood_from_r2(r2, nterms, aov_n_eff);
+            magnitude = (target_statistic(buffer, params) == STATISTIC_BAYES) ? r2 : aov_likelihood_from_r2(r2, nterms, aov_n_eff);
         } else {
             magnitude = correct_ihs_res(buffer->power[i], nterms);
         }
@@ -693,6 +699,9 @@ static inline int alloc_direct_scratch(buffer_t *scratch, const buffer_t *source
     scratch->terms = source->terms;
     scratch->neff = source->neff;
     scratch->amp_neff = source->amp_neff;
+    scratch->hasResolvedTargetConfig = source->hasResolvedTargetConfig;
+    scratch->resolvedUseAov = source->resolvedUseAov;
+    scratch->resolvedStatistic = source->resolvedStatistic;
     scratch->magnitude = source->magnitude;
     scratch->maxFreqCount = source->maxFreqCount;
     scratch->x = source->x;
@@ -879,6 +888,21 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
     return ok;
 }
 
+static inline void resolve_target_method_and_statistic(buffer_t *buffer, const parameters *params) {
+    double d4 = threshold_d4(params->nterms);
+    bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    if (params->periodogramMethod == PERIODOGRAM_AUTO) {
+        use_aov = params->autoAllowAov && !(buffer->amp_neff > d4);
+    }
+    statistic_type_t stat = params->statistic;
+    if (stat == STATISTIC_AUTO) {
+        stat = use_aov ? ((10.0 * buffer->neff < d4) ? STATISTIC_BAYES : STATISTIC_RAW) : STATISTIC_RAW;
+    }
+    buffer->hasResolvedTargetConfig = true;
+    buffer->resolvedUseAov = use_aov;
+    buffer->resolvedStatistic = stat;
+}
+
 void process_target(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch, kt_forpool_t *direct_pool) {
     const char *label = out_label ? out_label : in_file;
     if (has_fits_suffix(in_file)) {
@@ -891,6 +915,7 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
         return;
     }
     preprocess_buffer(buffer, params->epsilon, params->detrend_degree, params->detrend_norm);
+    resolve_target_method_and_statistic(buffer, params);
 
     peak_t *peak_base = buffer->peaks;
     peak_t *selected_peaks = peak_base;
@@ -899,7 +924,7 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
 
     const int n = 1 + (int)(log10(buffer->x[buffer->n - 1] * (double)(params->oversamplingFactor * params->nterms)));
     double fmin = effective_grid_fmin(params, buffer->x[buffer->n - 1]);
-    const bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    const bool use_aov = target_uses_aov(buffer, params);
     const eval_method_t *eval_method = eval_method_for_params(params);
     const bool direct_eval_grid = mode_uses_direct_eval_grid(params->mode);
     const int aov_n_eff = periodogram_effective_n(buffer);

@@ -217,7 +217,7 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     if (!buffer->power) {
         // Power grid: full frequency grid only when spectrum mode needs it;
         // otherwise lazily grown per slice by buffer_ensure_power() at sweep time.
-        bool needs_power_grid = mode_uses_direct_eval_grid(params->mode) || !periodogram_uses_aov(params->periodogramMethod) || params->spectrum;
+        bool needs_power_grid = mode_uses_direct_eval_grid(params->mode) || params_may_use_ihs(params) || params->spectrum;
         if (needs_power_grid) {
             size_t power_entries = params->spectrum ? ((size_t)params->maxFreqCount + 2U) : ((size_t)params->outputLen + 2U);
             buffer->power = aligned_alloc(64, round_buffer(power_entries * sizeof(float)));
@@ -226,7 +226,7 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     }
     if (params->spectrum && !buffer->power) goto error;
     if (mode_uses_direct_eval_grid(params->mode) && !buffer->power) goto error;
-    if (!periodogram_uses_aov(params->periodogramMethod) && !buffer->power) goto error;
+    if (params_may_use_ihs(params) && !buffer->power) goto error;
     if (!buffer->blockReal) {
         buffer->blockReal = aligned_alloc(64, round_buffer((size_t)params->outputLen * sizeof(float)));
     }
@@ -256,7 +256,7 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
         buffer->nufftWorkspace = nufft1_create_workspace(params->nufftPlan, buffer->fftReal, buffer->fftImag, buffer->cobraReal, buffer->cobraImag);
     }
     if (!buffer->nufftWorkspace) goto error;
-    if (periodogram_uses_aov(params->periodogramMethod) && !buffer->aovScratch) {
+    if (params_may_use_aov(params) && !buffer->aovScratch) {
         buffer->aovScratchLen = params->nterms > 0 ? (size_t)(26 * params->nterms + 16) : 0U;
         if (buffer->aovScratchLen > 0U) {
             buffer->aovScratch = aligned_alloc(64, round_buffer(buffer->aovScratchLen * sizeof(float)));

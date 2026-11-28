@@ -490,7 +490,8 @@ static inline void aov_stream_peak_value(aov_peak_stream_t *stream, buffer_t *bu
                                          uint32_t idx, uint32_t nfreq, float threshold, double fstep, double df, char *stringBuff, int precision,
                                          bool write_spectrum, bool scan_peaks) {
     if (write_spectrum) {
-        float magnitude = (params->statistic == STATISTIC_BAYES) ? value : aov_likelihood_from_r2(value, params->nterms, periodogram_effective_n(buffer));
+        float magnitude =
+            (target_statistic(buffer, params) == STATISTIC_BAYES) ? value : aov_likelihood_from_r2(value, params->nterms, periodogram_effective_n(buffer));
         if (!float_is_finite_bits(magnitude) || magnitude < 0.0f) magnitude = 0.0f;
         appendFreq(freq, magnitude, precision, params->outputPeriod, &buffer->spectrum, stringBuff);
     }
@@ -502,7 +503,7 @@ static inline void aov_stream_peak_value(aov_peak_stream_t *stream, buffer_t *bu
                                         &peak_magnitude) &&
             stream->center_value > stream->left_value && stream->center_value > value &&
             (stream->center_value > threshold || mode_evaluates_all_local_peaks(params->mode))) {
-            float peak_r2 = (params->statistic == STATISTIC_BAYES) ? stream->center_r2 : peak_magnitude;
+            float peak_r2 = (target_statistic(buffer, params) == STATISTIC_BAYES) ? stream->center_r2 : peak_magnitude;
             aov_append_peak(buffer, params, peak_freq, peak_magnitude, peak_r2, df);
         }
     }
@@ -579,7 +580,7 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
     int status = 0;
     aov_peak_stream_t stream = {0};
     int n_eff = periodogram_effective_n(buffer);
-    bool is_bayes = (params->statistic == STATISTIC_BAYES);
+    bool is_bayes = (target_statistic(buffer, params) == STATISTIC_BAYES);
 
     // Two-level twiddle ladder shared by both sum sets: harmonic q holds
     // weight * exp(2*pi*i*x*q*(fmin + fstep*block_len*block)). The unweighted
@@ -776,7 +777,7 @@ static inline void aov_sort_peaks(peak_t *peaks, int length, buffer_t *buffer, c
     const eval_method_t *method = eval_method_for_params(params);
     int n_eff = periodogram_effective_n(buffer);
     if (params->mode == 0) {
-        if (params->statistic != STATISTIC_BAYES) {
+        if (target_statistic(buffer, params) != STATISTIC_BAYES) {
             for (int i = 0; i < length; ++i) peaks[i].p = aov_likelihood_from_r2(peaks[i].r2, params->nterms, n_eff);
         }
         return;

@@ -232,7 +232,7 @@ int main(int argc, char *argv[]) {
         const char *bestFitLabel = params.outputPeriod ? "best_fit_period" : "best_fit_frequency";
         const eval_method_t *evalMethod = eval_method_for_params(&params);
         const char *powerLabel = evalMethod->peak_power_label;
-        if (periodogram_uses_aov(params.periodogramMethod) && params.mode < 1) {
+        if (params_may_use_aov(&params) && params.mode < 1) {
             fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s, R2]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);
         } else if (params.mode < 1) {
             fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);

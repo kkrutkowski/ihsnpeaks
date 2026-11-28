@@ -61,8 +61,24 @@ void print_parameters(parameters *params) {
     printf("\tOversampling Factor: %.2f\n", params->oversamplingFactor);
     printf("\tDetection threshold: %.2f\n", params->threshold * M_LOG10E);
     printf("\tExpected systemic variation: %.1e\n", params->epsilon);
-    printf("\tPeriodogram method: %s\n", periodogram_method_name(params->periodogramMethod));
-    printf("\tStatistic: %s\n", statistic_name(params->statistic));
+    if (params->periodogramMethod == PERIODOGRAM_AUTO) {
+        if (params->isFile && params->hasSingleResolved) {
+            printf("\tPeriodogram method: %s (auto)\n", params->singleResolvedUseAov ? "aov" : "ihs");
+        } else {
+            printf("\tPeriodogram method: auto (%s)\n", params->autoAllowAov ? "AoV enabled" : "IHS only");
+        }
+    } else {
+        printf("\tPeriodogram method: %s\n", periodogram_method_name(params->periodogramMethod));
+    }
+    if (params->statistic == STATISTIC_AUTO) {
+        if (params->isFile && params->hasSingleResolved) {
+            printf("\tStatistic: %s (auto)\n", statistic_name(params->singleResolvedStatistic));
+        } else {
+            printf("\tStatistic: auto\n");
+        }
+    } else {
+        printf("\tStatistic: %s\n", statistic_name(params->statistic));
+    }
     printf("\tNorm: %s\n", norm_name(params->norm));
     const eval_method_t *method = eval_method_for_params(params);
     printf("\tPeak evaluation: %s\n", method->name);
@@ -156,7 +172,7 @@ void print_help(char **argv) {
     printf("  -e, --eval, --evaluate    Peak evaluation: gbls|gbl, gbaw|gba, or bls; gbls/gbaw accept [alpha], bls accepts [a,b,count]\n");
     printf("                            \t(default: gbls[0.125]; bls default: bls[0.01,0.5,10])\n");
     printf("  -f, --fmin                Lower bound of the frequency grid (default: 0.0)\n");
-    printf("  -g, --g, --grid           Periodogram method: ihs (default for -d <= 4) or aov/aovmh/aobmhw/chi/chi2/fastchi2 (default for -d >= 5)\n");
+    printf("  -g, --g, --grid           Periodogram method: auto (IHS if N_eff > d^4, else AoV; default) or explicit ihs/aov/aovmh/aobmhw/chi/chi2/fastchi2\n");
     printf("  -s, --save, --spectrum    Print generated spectra into .tsv files (default: false)\n");
     printf("  -i, --idle                Use idle-type compute threads (default: false)\n");
     printf("  -o, --oversampling        Set expected number of frequencies per main lobe (default: 5.0)\n");
@@ -174,7 +190,7 @@ void print_help(char **argv) {
     printf("                            Relative list entries resolve against the current directory (default: none)\n");
     printf("      --epsilon             Set expected systemic variation (default: 0.001)\n");
     printf("      --statistic           Statistic type: bayes (Relative Evidence Ratio), raw (Classical NLL), or corrected (IHS-only Wilkie correction;\n");
-    printf("                            default: raw for IHS and AoV with -d <= 7, bayes for AoV with -d >= 8)\n");
+    printf("                            default: raw for IHS and AoV with 10*N_eff >= d^4, bayes for AoV with 10*N_eff < d^4)\n");
     printf("      --norm                Fitting norm: l2 (standard least-squares, default) or l1 (IRLS L1 fitting for gbls)\n");
     printf("      --ddet, --detrending-degree\n");
     printf("                            Trigonometric polynomial detrending degree (default: 3, 0 = constant only)\n");
@@ -563,10 +579,11 @@ static parameters read_parameters(int argc, char *argv[]) {
         params.norm = NORM_L2;
     }
     if (params.periodogramMethod == PERIODOGRAM_AUTO) {
-        params.periodogramMethod = (params.nterms >= 5) ? PERIODOGRAM_AOV : PERIODOGRAM_IHS;
-    }
-    if (params.statistic == STATISTIC_AUTO) {
-        params.statistic = (periodogram_uses_aov(params.periodogramMethod) && params.nterms >= 8) ? STATISTIC_BAYES : STATISTIC_RAW;
+        if (params.statistic == STATISTIC_BAYES) {
+            params.periodogramMethod = PERIODOGRAM_AOV;
+        } else if (params.statistic == STATISTIC_CORRECTED) {
+            params.periodogramMethod = PERIODOGRAM_IHS;
+        }
     }
     if (params.statistic == STATISTIC_CORRECTED && periodogram_uses_aov(params.periodogramMethod)) {
         fprintf(stderr, "--statistic corrected is only supported for the IHS periodogram.\n");
@@ -576,7 +593,7 @@ static parameters read_parameters(int argc, char *argv[]) {
         fprintf(stderr, "--statistic corrected is not supported with direct-evaluation modes (-m >= 5).\n");
         exit(EXIT_FAILURE);
     }
-    if (params.statistic == STATISTIC_BAYES && !periodogram_uses_aov(params.periodogramMethod)) {
+    if (params.statistic == STATISTIC_BAYES && params.periodogramMethod == PERIODOGRAM_IHS) {
         fprintf(stderr, "--statistic bayes is only supported for the AoV periodogram.\n");
         exit(EXIT_FAILURE);
     }
@@ -621,12 +638,12 @@ static inline double correct_aov_threshold(const double threshold, const int deg
 }
 
 static inline double correct_threshold(const parameters *params, const buffer_t *buffer) {
-    const bool use_aov = periodogram_uses_aov(params->periodogramMethod);
+    const bool use_aov = target_uses_aov(buffer, params);
     const eval_method_t *method = eval_method_for_params(params);
     if (mode_uses_direct_eval_grid(params->mode)) return params->threshold;
     if (eval_method_uses_direct_grid(method, use_aov, params->mode)) return params->threshold;
-    if (periodogram_uses_aov(params->periodogramMethod)) {
-        if (params->statistic == STATISTIC_BAYES) return params->threshold;
+    if (use_aov) {
+        if (target_statistic(buffer, params) == STATISTIC_BAYES) return params->threshold;
         return correct_aov_threshold(params->threshold, params->nterms, periodogram_effective_n(buffer));
     }
     if (mode_uses_direct_gb_grid(params->mode)) return params->threshold;
