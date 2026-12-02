@@ -2,6 +2,7 @@
 #define HWLOC_TOPO_H
 
 #include <hwloc.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +10,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifndef PATH_MAX
+#    define PATH_MAX 4096
+#endif
 
 #ifndef MAX_L3_POOLS
 #    define MAX_L3_POOLS 16
@@ -54,7 +59,7 @@ typedef struct topo_config {
 
 static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
     int l3_depth = hwloc_get_type_depth(topology, HWLOC_OBJ_L3CACHE);
-    int num_l3 = (l3_depth != HWLOC_TYPE_DEPTH_UNKNOWN) ? hwloc_get_nbobjs_by_depth(topology, l3_depth) : 0;
+    int num_l3 = (l3_depth >= 0) ? hwloc_get_nbobjs_by_depth(topology, l3_depth) : 0;
     bool synthetic_single = (num_l3 <= 0);
     if (synthetic_single) num_l3 = 1;
 
@@ -65,24 +70,34 @@ static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
     cfg->l3_depth = l3_depth;
 
     int numa_depth = hwloc_get_type_depth(topology, HWLOC_OBJ_NUMANODE);
-    cfg->num_numa_nodes = (numa_depth != HWLOC_TYPE_DEPTH_UNKNOWN) ? hwloc_get_nbobjs_by_depth(topology, numa_depth) : 1;
+    cfg->num_numa_nodes = (numa_depth >= 0) ? hwloc_get_nbobjs_by_depth(topology, numa_depth) : 1;
     if (cfg->num_numa_nodes < 1) cfg->num_numa_nodes = 1;
 
     for (int d = 0; d < cfg->num_pools; d++) {
         l3_domain_t* dom = &cfg->domains[d];
         dom->domain_idx = d;
 
-        hwloc_cpuset_t search_set;
+        hwloc_cpuset_t search_set = NULL;
         if (!synthetic_single) {
-            hwloc_obj_t l3_obj = hwloc_get_obj_by_depth(topology, l3_depth, d);
-            search_set = l3_obj->cpuset;
+            hwloc_obj_t l3_obj = hwloc_get_obj_by_depth(topology, l3_depth, (unsigned)d);
+            if (l3_obj) search_set = l3_obj->cpuset;
         } else {
             hwloc_obj_t machine = hwloc_get_obj_by_type(topology, HWLOC_OBJ_MACHINE, 0);
-            search_set = machine->cpuset;
+            if (machine) search_set = machine->cpuset;
+        }
+        if (!search_set) {
+            dom->num_cores = 0;
+            dom->num_pus = 0;
+            dom->smt_per_core = 1;
+            dom->phase1_count = 0;
+            dom->phase2_count = 0;
+            continue;
         }
 
         dom->num_cores = hwloc_get_nbobjs_inside_cpuset_by_type(topology, search_set, HWLOC_OBJ_CORE);
         dom->num_pus = hwloc_get_nbobjs_inside_cpuset_by_type(topology, search_set, HWLOC_OBJ_PU);
+        if (dom->num_cores < 0) dom->num_cores = 0;
+        if (dom->num_pus < 0) dom->num_pus = 0;
         dom->smt_per_core = (dom->num_cores > 0) ? (dom->num_pus / dom->num_cores) : 1;
         if (dom->smt_per_core < 1) dom->smt_per_core = 1;
         if (dom->smt_per_core > cfg->smt_per_core) cfg->smt_per_core = dom->smt_per_core;
@@ -126,6 +141,22 @@ static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
                 pu_rank++;
             }
             core_idx++;
+        }
+
+        // Fallback for VMs/containers where hwloc exposes PUs without CORE objects
+        if (dom->phase1_count == 0 && dom->num_pus > 0) {
+            hwloc_obj_t pu = NULL;
+            while ((pu = hwloc_get_next_obj_inside_cpuset_by_type(topology, search_set, HWLOC_OBJ_PU, pu)) != NULL) {
+                if (dom->phase1_count < MAX_CORES_PER_POOL) {
+                    pu_binding_t* b = &dom->phase1[dom->phase1_count];
+                    b->pool_idx = d;
+                    b->worker_idx = dom->phase1_count;
+                    b->core_idx = dom->phase1_count;
+                    b->pu_idx = 0;
+                    b->os_pu_index = (int)pu->os_index;
+                    dom->phase1_count++;
+                }
+            }
         }
     }
 
@@ -173,9 +204,15 @@ static void topo_assign_workers(topo_config_t* cfg, int max_total_threads) {
     cfg->total_workers = 0;
     for (int d = 0; d < cfg->num_pools; d++) {
         l3_domain_t* dom = &cfg->domains[d];
+        int avail = dom->phase1_count + dom->phase2_count;
         int n = cfg->threads_per_pool[d];
+        if (n > avail) n = avail;
         cfg->all_bindings[d] = (pu_binding_t*)calloc(n > 0 ? (size_t)n : 1U, sizeof(pu_binding_t));
-        cfg->all_bindings_count[d] = n;
+        if (!cfg->all_bindings[d]) {
+            cfg->threads_per_pool[d] = 0;
+            cfg->all_bindings_count[d] = 0;
+            continue;
+        }
 
         int filled = 0;
         for (int i = 0; i < dom->phase1_count && filled < n; i++) {
@@ -188,8 +225,10 @@ static void topo_assign_workers(topo_config_t* cfg, int max_total_threads) {
             cfg->all_bindings[d][filled].worker_idx = filled;
             filled++;
         }
-        cfg->total_workers += n;
-        if (n > 0 && n < min_threads) min_threads = n;
+        cfg->threads_per_pool[d] = filled;
+        cfg->all_bindings_count[d] = filled;
+        cfg->total_workers += filled;
+        if (filled > 0 && filled < min_threads) min_threads = filled;
     }
 
     // chunk_size: smallest multiple of min_threads_per_pool that is strictly greater than the number of active pools
@@ -252,14 +291,25 @@ static void print_topology_summary(const topo_config_t* cfg) {
 
 static int save_topology_config(const topo_config_t* cfg) {
     const char* home = getenv("HOME");
-    if (!home) home = "/tmp";
+    if (!home || home[0] == '\0') {
+        fprintf(stderr, "HOME is unset; skipping hwloc topology export\n");
+        return -1;
+    }
 
-    char dirpath[512];
-    snprintf(dirpath, sizeof(dirpath), "%s/.ihsnpeaks", home);
+    char dirpath[PATH_MAX];
+    int n = snprintf(dirpath, sizeof(dirpath), "%s/.ihsnpeaks", home);
+    if (n < 0 || (size_t)n >= sizeof(dirpath)) {
+        fprintf(stderr, "Topology config directory path is too long\n");
+        return -1;
+    }
     (void)mkdir(dirpath, 0755);
 
-    char xmlpath[512];
-    snprintf(xmlpath, sizeof(xmlpath), "%s/hwloc_config", dirpath);
+    char xmlpath[PATH_MAX];
+    n = snprintf(xmlpath, sizeof(xmlpath), "%s/hwloc_config", dirpath);
+    if (n < 0 || (size_t)n >= sizeof(xmlpath)) {
+        fprintf(stderr, "Topology config file path is too long\n");
+        return -1;
+    }
 
     if (hwloc_topology_export_xml(cfg->topo, xmlpath, 0) != 0) {
         fprintf(stderr, "Failed to export hwloc topology to %s\n", xmlpath);
@@ -281,11 +331,11 @@ static topo_config_t* load_or_probe_topology(bool do_generate, int max_total_thr
 
     // If no cached config exists yet, auto-save one
     const char* home = getenv("HOME");
-    if (home) {
-        char xmlpath[512];
-        snprintf(xmlpath, sizeof(xmlpath), "%s/.ihsnpeaks/hwloc_config", home);
+    if (home && home[0] != '\0') {
+        char xmlpath[PATH_MAX];
+        int n = snprintf(xmlpath, sizeof(xmlpath), "%s/.ihsnpeaks/hwloc_config", home);
         struct stat st;
-        if (stat(xmlpath, &st) != 0) {
+        if (n >= 0 && (size_t)n < sizeof(xmlpath) && stat(xmlpath, &st) != 0) {
             save_topology_config(cfg);
         }
     }
@@ -294,10 +344,11 @@ static topo_config_t* load_or_probe_topology(bool do_generate, int max_total_thr
 
 static void bind_thread_pu(const topo_config_t* cfg, int pool_idx, int worker_idx) {
     if (pool_idx < 0 || pool_idx >= cfg->num_pools) return;
-    if (worker_idx < 0 || worker_idx >= cfg->all_bindings_count[pool_idx]) return;
+    if (worker_idx < 0 || worker_idx >= cfg->all_bindings_count[pool_idx] || !cfg->all_bindings[pool_idx]) return;
 
     const pu_binding_t* b = &cfg->all_bindings[pool_idx][worker_idx];
     hwloc_cpuset_t cpuset = hwloc_bitmap_alloc();
+    if (!cpuset) return;
     hwloc_bitmap_only(cpuset, (unsigned)b->os_pu_index);
 
     if (hwloc_set_cpubind(cfg->topo, cpuset, HWLOC_CPUBIND_THREAD) != 0) {
@@ -310,7 +361,7 @@ static void bind_thread_l3_domain(const topo_config_t* cfg, int pool_idx) {
     if (pool_idx < 0 || pool_idx >= cfg->num_pools) return;
 
     hwloc_cpuset_t cpuset = NULL;
-    if (cfg->l3_depth != HWLOC_TYPE_DEPTH_UNKNOWN) {
+    if (cfg->l3_depth >= 0) {
         hwloc_obj_t l3_obj = hwloc_get_obj_by_depth(cfg->topo, cfg->l3_depth, (unsigned)pool_idx);
         if (l3_obj) cpuset = l3_obj->cpuset;
     }

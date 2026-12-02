@@ -13,8 +13,6 @@ from variants import VARIANTS, Variant, host_supported_variants, repo_root
 from hwloc_build import ensure_hwloc
 
 
-MAX_TWIDDLE_REUSE = "8"
-
 
 def run(cmd: list[str], cwd: Path) -> None:
     print("+ " + " ".join(cmd), flush=True)
@@ -71,7 +69,7 @@ def try_generate_proxy_scaling(root: Path, build_root: Path, host_cc: str, stdfl
     proxy_dir.mkdir(parents=True, exist_ok=True)
     scaling_gen = proxy_dir / "scaling_gen"
     scaling_header = proxy_dir / "scaling.h"
-    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", f"-DMAX_TWIDDLE_REUSE={MAX_TWIDDLE_REUSE}", "-pthread"]
+    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", "-pthread"]
     include_flags = [f"-I{root / 'include'}", f"-I{root / 'src/nufft'}", f"-I{proxy_dir}", f"-I{root}"]
 
     try:
@@ -339,7 +337,7 @@ def compile_variant(
     wrapper_c = variant_dir / "ihsnpeaks_variant.c"
     variant_obj = variant_dir / "ihsnpeaks_variant.o"
 
-    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", f"-DMAX_TWIDDLE_REUSE={MAX_TWIDDLE_REUSE}", "-pthread"]
+    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", "-pthread"]
     include_flags = [f"-I{root / 'include'}", f"-I{root / 'src/nufft'}", f"-I{variant_dir}", f"-I{root}"]
     variant_flags = list(variant.cflags)
 
@@ -424,7 +422,6 @@ def main(argv: list[str]) -> int:
         stdflag,
         "-D_GNU_SOURCE",
         "-DHAS_MIMALLOC=0",
-        f"-DMAX_TWIDDLE_REUSE={MAX_TWIDDLE_REUSE}",
         "-Ofast",
         "-fno-sanitize=all",
         "-ffunction-sections",

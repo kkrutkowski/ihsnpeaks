@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -35,8 +36,11 @@ typedef struct kt_forpool_t {
 static inline long kt_fp_steal_work(kt_forpool_t *t) {
     int i, min_i = -1;
     long k, min = LONG_MAX;
-    for (i = 0; i < t->n_threads; ++i)
-        if (min > t->w[i].i) min = t->w[i].i, min_i = i;
+    for (i = 0; i < t->n_threads; ++i) {
+        long cur = __atomic_load_n(&t->w[i].i, __ATOMIC_RELAXED);
+        if (min > cur) min = cur, min_i = i;
+    }
+    if (min_i < 0) return -1;
     k = __sync_fetch_and_add(&t->w[min_i].i, t->n_threads);
     return k >= t->n ? -1 : k;
 }
@@ -65,28 +69,45 @@ static void *kt_fp_worker(void *data) {
     pthread_exit(0);
 }
 
+static void kt_forpool_abort_partial(kt_forpool_t *fp, int created) {
+    if (created > 0) {
+        pthread_mutex_lock(&fp->mutex);
+        fp->n_pending -= (fp->n_threads - created);
+        while (fp->n_pending > 0) pthread_cond_wait(&fp->cv_m, &fp->mutex);
+        for (int j = 0; j < created; ++j) fp->w[j].action = -1;
+        pthread_cond_broadcast(&fp->cv_s);
+        pthread_mutex_unlock(&fp->mutex);
+        for (int j = 0; j < created; ++j) pthread_join(fp->tid[j], 0);
+    }
+    pthread_cond_destroy(&fp->cv_s);
+    pthread_cond_destroy(&fp->cv_m);
+    pthread_mutex_destroy(&fp->mutex);
+    free(fp->w);
+    free(fp->tid);
+    free(fp);
+}
+
 #if defined(__GLIBC__) || defined(__APPLE__)
 void *kt_forpool_init(int n_threads, bool idle) {
     kt_forpool_t *fp;
-    int i;
+    int i, rc;
+    if (n_threads <= 0) return NULL;
 
 #    if defined(__linux__)
-    // Set the scheduling policy for the entire process
+    // Set the scheduling policy for the entire process (advisory)
     struct sched_param param;
     param.sched_priority = 0;
 #        ifdef SCHED_IDLE
     if (idle) {
         if (sched_setscheduler(getpid(), SCHED_IDLE, &param) != 0) {
-            perror("sched_setscheduler (SCHED_IDLE)");
-            exit(EXIT_FAILURE);
+            perror("Warning: sched_setscheduler (SCHED_IDLE)");
         }
     }
 #        endif
 #        ifdef SCHED_BATCH
     if (!idle) {
         if (sched_setscheduler(getpid(), SCHED_BATCH, &param) != 0) {
-            perror("sched_setscheduler (SCHED_BATCH)");
-            exit(EXIT_FAILURE);
+            perror("Warning: sched_setscheduler (SCHED_BATCH)");
         }
     }
 #        endif
@@ -96,19 +117,48 @@ void *kt_forpool_init(int n_threads, bool idle) {
 
     // Initialize the thread pool
     fp = (kt_forpool_t *)calloc(1, sizeof(kt_forpool_t));
+    if (!fp) return NULL;
     fp->n_threads = fp->n_pending = n_threads;
-    fp->tid = (pthread_t *)calloc(fp->n_threads, sizeof(pthread_t));
-    fp->w = (kto_worker_t *)calloc(fp->n_threads, sizeof(kto_worker_t));
+    fp->tid = (pthread_t *)calloc((size_t)fp->n_threads, sizeof(pthread_t));
+    fp->w = (kto_worker_t *)calloc((size_t)fp->n_threads, sizeof(kto_worker_t));
+    if (!fp->tid || !fp->w) {
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
     for (i = 0; i < fp->n_threads; ++i) fp->w[i].t = fp;
-    pthread_mutex_init(&fp->mutex, NULL);
-    pthread_cond_init(&fp->cv_m, NULL);
-    pthread_cond_init(&fp->cv_s, NULL);
+    if ((rc = pthread_mutex_init(&fp->mutex, NULL)) != 0) {
+        fprintf(stderr, "pthread_mutex_init: %s\n", strerror(rc));
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
+    if ((rc = pthread_cond_init(&fp->cv_m, NULL)) != 0) {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        pthread_mutex_destroy(&fp->mutex);
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
+    if ((rc = pthread_cond_init(&fp->cv_s, NULL)) != 0) {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        pthread_cond_destroy(&fp->cv_m);
+        pthread_mutex_destroy(&fp->mutex);
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
 
     // Create threads
     for (i = 0; i < fp->n_threads; ++i) {
-        if (pthread_create(&fp->tid[i], NULL, kt_fp_worker, &fp->w[i]) != 0) {
-            perror("pthread_create");
-            exit(EXIT_FAILURE);
+        if ((rc = pthread_create(&fp->tid[i], NULL, kt_fp_worker, &fp->w[i])) != 0) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+            kt_forpool_abort_partial(fp, i);
+            return NULL;
         }
     }
 
@@ -120,71 +170,104 @@ void *kt_forpool_init(int n_threads, bool idle) {
 #else  // Linux non-glibc
 void *kt_forpool_init(int n_threads, bool idle) {
     kt_forpool_t *fp;
-    int i;
+    int i, rc;
+    if (n_threads <= 0) return NULL;
     fp = (kt_forpool_t *)calloc(1, sizeof(kt_forpool_t));
+    if (!fp) return NULL;
     fp->n_threads = fp->n_pending = n_threads;
-    fp->tid = (pthread_t *)calloc(fp->n_threads, sizeof(pthread_t));
-    fp->w = (kto_worker_t *)calloc(fp->n_threads, sizeof(kto_worker_t));
+    fp->tid = (pthread_t *)calloc((size_t)fp->n_threads, sizeof(pthread_t));
+    fp->w = (kto_worker_t *)calloc((size_t)fp->n_threads, sizeof(kto_worker_t));
+    if (!fp->tid || !fp->w) {
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
     for (i = 0; i < fp->n_threads; ++i) fp->w[i].t = fp;
-    pthread_mutex_init(&fp->mutex, 0);
-    pthread_cond_init(&fp->cv_m, 0);
-    pthread_cond_init(&fp->cv_s, 0);
+    if ((rc = pthread_mutex_init(&fp->mutex, 0)) != 0) {
+        fprintf(stderr, "pthread_mutex_init: %s\n", strerror(rc));
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
+    if ((rc = pthread_cond_init(&fp->cv_m, 0)) != 0) {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        pthread_mutex_destroy(&fp->mutex);
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
+    if ((rc = pthread_cond_init(&fp->cv_s, 0)) != 0) {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        pthread_cond_destroy(&fp->cv_m);
+        pthread_mutex_destroy(&fp->mutex);
+        free(fp->w);
+        free(fp->tid);
+        free(fp);
+        return NULL;
+    }
 
-    // Create threads with the appropriate scheduling policy
+    // Create threads with the appropriate scheduling policy (advisory)
     for (i = 0; i < fp->n_threads; ++i) {
         pthread_attr_t attr;
-        pthread_attr_init(&attr);
+        bool use_attr = (pthread_attr_init(&attr) == 0);
+        bool explicit_sched_ok = false;
 
+        if (use_attr) {
 #    ifdef SCHED_IDLE
-        // Set the scheduling policy based on the `idle` flag
-        if (idle) {
-            // Use SCHED_IDLE if the `idle` flag is true
-            struct sched_param param;
-            param.sched_priority = 0;  // Priority must be 0 for SCHED_IDLE
-            if (pthread_attr_setschedpolicy(&attr, SCHED_IDLE) != 0) {
-                perror("pthread_attr_setschedpolicy (SCHED_IDLE)");
-                exit(EXIT_FAILURE);
+            if (idle) {
+                struct sched_param param;
+                param.sched_priority = 0;
+                if ((rc = pthread_attr_setschedpolicy(&attr, SCHED_IDLE)) != 0) {
+                    fprintf(stderr, "Warning: pthread_attr_setschedpolicy (SCHED_IDLE): %s\n", strerror(rc));
+                } else if ((rc = pthread_attr_setschedparam(&attr, &param)) != 0) {
+                    fprintf(stderr, "Warning: pthread_attr_setschedparam (SCHED_IDLE): %s\n", strerror(rc));
+                } else {
+                    explicit_sched_ok = true;
+                }
             }
-            if (pthread_attr_setschedparam(&attr, &param) != 0) {
-                perror("pthread_attr_setschedparam (SCHED_IDLE)");
-                exit(EXIT_FAILURE);
-            }
-        }
 #    else
-        (void)idle;
+            (void)idle;
 #    endif
 #    ifdef SCHED_BATCH
 #        ifdef SCHED_IDLE
-        else {
+            else {
 #        else
-        if (!idle) {
+            if (!idle) {
 #        endif
-            // Use SCHED_BATCH if the `idle` flag is false and SCHED_BATCH is defined
-            struct sched_param param;
-            param.sched_priority = 0;  // Priority for SCHED_BATCH
-            if (pthread_attr_setschedpolicy(&attr, SCHED_BATCH) != 0) {
-                perror("pthread_attr_setschedpolicy (SCHED_BATCH)");
-                exit(EXIT_FAILURE);
+                struct sched_param param;
+                param.sched_priority = 0;
+                if ((rc = pthread_attr_setschedpolicy(&attr, SCHED_BATCH)) != 0) {
+                    fprintf(stderr, "Warning: pthread_attr_setschedpolicy (SCHED_BATCH): %s\n", strerror(rc));
+                } else if ((rc = pthread_attr_setschedparam(&attr, &param)) != 0) {
+                    fprintf(stderr, "Warning: pthread_attr_setschedparam (SCHED_BATCH): %s\n", strerror(rc));
+                } else {
+                    explicit_sched_ok = true;
+                }
             }
-            if (pthread_attr_setschedparam(&attr, &param) != 0) {
-                perror("pthread_attr_setschedparam (SCHED_BATCH)");
-                exit(EXIT_FAILURE);
-            }
-        }
 #    endif
-
-        // Ensure the thread inherits the scheduling attributes explicitly
-        if (pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED) != 0) {
-            perror("pthread_attr_setinheritsched");
-            exit(EXIT_FAILURE);
+            if (explicit_sched_ok) {
+                if ((rc = pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED)) != 0) {
+                    fprintf(stderr, "Warning: pthread_attr_setinheritsched: %s\n", strerror(rc));
+                    explicit_sched_ok = false;
+                }
+            }
         }
 
-        // Create the thread
-        if (pthread_create(&fp->tid[i], &attr, kt_fp_worker, &fp->w[i]) != 0) {
-            perror("pthread_create");
-            exit(EXIT_FAILURE);
+        // Create the thread; fall back to default attributes if explicit scheduling is rejected
+        rc = pthread_create(&fp->tid[i], (use_attr && explicit_sched_ok) ? &attr : NULL, kt_fp_worker, &fp->w[i]);
+        if (rc != 0 && use_attr && explicit_sched_ok) {
+            fprintf(stderr, "Warning: pthread_create with explicit sched failed (%s), retrying with default attributes\n", strerror(rc));
+            rc = pthread_create(&fp->tid[i], NULL, kt_fp_worker, &fp->w[i]);
         }
-        pthread_attr_destroy(&attr);
+        if (use_attr) pthread_attr_destroy(&attr);
+        if (rc != 0) {
+            fprintf(stderr, "pthread_create: %s\n", strerror(rc));
+            kt_forpool_abort_partial(fp, i);
+            return NULL;
+        }
     }
 
     pthread_mutex_lock(&fp->mutex);
@@ -197,8 +280,11 @@ void *kt_forpool_init(int n_threads, bool idle) {
 void kt_forpool_destroy(void *_fp) {
     kt_forpool_t *fp = (kt_forpool_t *)_fp;
     int i;
+    if (!fp) return;
+    pthread_mutex_lock(&fp->mutex);
     for (i = 0; i < fp->n_threads; ++i) fp->w[i].action = -1;
     pthread_cond_broadcast(&fp->cv_s);
+    pthread_mutex_unlock(&fp->mutex);
     for (i = 0; i < fp->n_threads; ++i) pthread_join(fp->tid[i], 0);
     pthread_cond_destroy(&fp->cv_s);
     pthread_cond_destroy(&fp->cv_m);
@@ -212,9 +298,9 @@ void kt_forpool(void *_fp, void (*func)(void *, long, int), void *data, long n) 
     kt_forpool_t *fp = (kt_forpool_t *)_fp;
     long i;
     if (fp && fp->n_threads > 1) {
+        pthread_mutex_lock(&fp->mutex);
         fp->n = n, fp->func = func, fp->data = data, fp->n_pending = fp->n_threads;
         for (i = 0; i < fp->n_threads; ++i) fp->w[i].i = i, fp->w[i].action = 1;
-        pthread_mutex_lock(&fp->mutex);
         pthread_cond_broadcast(&fp->cv_s);
         while (fp->n_pending) {
             pthread_cond_wait(&fp->cv_m, &fp->mutex);

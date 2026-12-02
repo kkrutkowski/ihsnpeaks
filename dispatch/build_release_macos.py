@@ -12,7 +12,6 @@ from variants import repo_root
 from hwloc_build import ensure_hwloc
 
 
-MAX_TWIDDLE_REUSE = "8"
 MACOS_ARCHES = (("x86_64", "x86_64-macos"), ("arm64", "aarch64-macos"))
 
 
@@ -61,7 +60,7 @@ def try_generate_proxy_scaling(root: Path, build_root: Path, host_cc: str, stdfl
     proxy_dir.mkdir(parents=True, exist_ok=True)
     scaling_gen = proxy_dir / "scaling_gen"
     scaling_header = proxy_dir / "scaling.h"
-    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", f"-DMAX_TWIDDLE_REUSE={MAX_TWIDDLE_REUSE}", "-pthread"]
+    common_flags = [stdflag, "-D_GNU_SOURCE", "-DHAS_MIMALLOC=0", "-pthread"]
     include_flags = [f"-I{root / 'include'}", f"-I{root / 'src/nufft'}", f"-I{proxy_dir}", f"-I{root}"]
 
     try:
@@ -159,7 +158,6 @@ def build_slice(
         "-D_DARWIN_C_SOURCE",
         "-DHAS_MIMALLOC=0",
         "-Dconstexpr=const",
-        f"-DMAX_TWIDDLE_REUSE={MAX_TWIDDLE_REUSE}",
         "-O3",
         "-ffast-math",
         "-fno-sanitize=all",

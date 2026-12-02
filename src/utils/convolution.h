@@ -67,18 +67,25 @@ static inline int32_t wrapidx(int32_t idx, int32_t n) {
     return idx;
 }
 
-// Extract key from the 64-bit value (16-bit key at the lower 16 bits)
-static inline uint16_t extract_key(uint64_t value) { return (uint16_t)value; }  // Assuming lowest 16 bits only on little endian
+// Extract 10-bit phase key from the 64-bit value (lower 10 bits)
+static inline uint16_t extract_key(uint64_t value) { return (uint16_t)(value & 1023U); }
 
-static inline uint16_t phase_key_10(double phase) { return (uint16_t)(((uint16_t)(phase * 1024.0)) & 1023U); }
+static inline uint16_t phase_key_10(double phase) {
+    double frac = phase - floor(phase);
+    return (uint16_t)((unsigned int)(frac * 1024.0) & 1023U);
+}
 
-static inline void csort64_10(uint64_t** array, size_t n, uint64_t** aux_buffer, size_t* indices) {
+static inline uint64_t bls_pack_phase_index(uint16_t key, uint32_t idx) { return (((uint64_t)idx) << 16U) | (uint64_t)(key & 1023U); }
+
+static inline uint32_t bls_unpack_index(uint64_t value) { return (uint32_t)(value >> 16U); }
+
+static inline void csort64_10(const uint64_t* array, size_t n, uint64_t* aux_buffer, size_t* indices) {
     // Clear the indices array (initialized to 0)
     memset(indices, 0, 1024 * sizeof(size_t));
 
     // Compute the bin sizes (counting phase)
     for (size_t i = 0; i < n; i++) {
-        size_t index_tmp = extract_key((*array)[i]);
+        size_t index_tmp = extract_key(array[i]);
         indices[index_tmp] += 1;
     }
 
@@ -89,13 +96,14 @@ static inline void csort64_10(uint64_t** array, size_t n, uint64_t** aux_buffer,
 
     // Rearrange elements into the aux_buffer based on indices (placement phase)
     for (size_t i = 0; i < n; i++) {
-        uint16_t index_tmp = extract_key((*array)[i]);
+        uint16_t index_tmp = extract_key(array[i]);
         size_t pos = --indices[index_tmp];  // Decrease the position before placing the element
-        (*aux_buffer)[pos] = (*array)[i];
+        aux_buffer[pos] = array[i];
     }
 }
 
 static inline void convolve_array(const double* in, double* temp, double* out, int r, int n) {
+    if (n <= 0) return;
     if (out != in) {
         for (int j = 0; j < n; j++) {
             out[j] = in[j];
@@ -108,17 +116,17 @@ static inline void convolve_array(const double* in, double* temp, double* out, i
 
     for (int i = 0; i <= 3; i++) {
         double val = 0.0;
-        int idx_hi = r;
-        int idx_lo = n - r;
+        int idx_hi = wrapidx(r, n);
+        int idx_lo = wrapidx(n - r, n);
         if (i % 2 == 0) {
             for (int j = n - (r); j < n + (r); j++) {
                 val += out[wrapidx(j, n)];
             }
             for (int j = 0; j < n; j++) {
-                if (idx_hi >= n) {
+                if (idx_hi >= n || idx_hi < 0) {
                     idx_hi = wrapidx(idx_hi, n);
                 }
-                if (idx_lo >= n) {
+                if (idx_lo >= n || idx_lo < 0) {
                     idx_lo = wrapidx(idx_lo, n);
                 }
                 val += out[idx_hi];
@@ -132,10 +140,10 @@ static inline void convolve_array(const double* in, double* temp, double* out, i
                 val += temp[wrapidx(j, n)];
             }
             for (int j = 0; j < n; j++) {
-                if (idx_hi >= n) {
+                if (idx_hi >= n || idx_hi < 0) {
                     idx_hi = wrapidx(idx_hi, n);
                 }
-                if (idx_lo >= n) {
+                if (idx_lo >= n || idx_lo < 0) {
                     idx_lo = wrapidx(idx_lo, n);
                 }
                 val += temp[idx_hi];
@@ -172,29 +180,35 @@ typedef struct {
     int n;
 } gb_projection_t;
 
+static inline float gb_sorted_y(const buffer_t* buffer, const kvpair* sorted, bool keep_indices, int i) {
+    return keep_indices ? buffer->y[bls_unpack_index(((const uint64_t*)sorted)[i])] : sorted[i].parts.val;
+}
+
 static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool keep_indices, float gbAlpha, double model_multiplier, double gbClamp,
                                          norm_type norm, gb_projection_t* projection) {
     if (!buffer || !projection || !buffer->buf || !buffer->buf[0] || !buffer->buf[1] || !buffer->buf[2] || !buffer->pidx || buffer->n == 0) return false;
 
     kvpair* input = (kvpair*)(buffer->buf[0]);
     kvpair* sorted = (kvpair*)(buffer->buf[1]);
-    uint64_t** sort_in = (uint64_t**)(&buffer->buf[0]);
-    uint64_t** sort_out = (uint64_t**)(&buffer->buf[1]);
+    uint64_t* sort_in = (uint64_t*)(buffer->buf[0]);
+    uint64_t* sort_out = (uint64_t*)(buffer->buf[1]);
 
-    if (norm == NORM_L1 && !keep_indices) {
+    if (keep_indices) {
+        // Prewhitening path: pack full 32-bit index so n > 65535 never truncates
+        for (uint32_t i = 0; i < buffer->n; i++) {
+            sort_in[i] = bls_pack_phase_index(phase_key_10(buffer->x[i] * freq), i);
+        }
+    } else if (norm == NORM_L1) {
         uint16_t w_one = float_to_bf16(1.0f);
-        for (int i = 0; i < buffer->n; i++) {
+        for (uint32_t i = 0; i < buffer->n; i++) {
             input[i].packed.key = phase_key_10(buffer->x[i] * freq);
             input[i].packed.weight = w_one;
             input[i].packed.val = buffer->y[i];
         }
     } else {
-        for (int i = 0; i < buffer->n; i++) {
+        for (uint32_t i = 0; i < buffer->n; i++) {
             input[i].parts.key = phase_key_10(buffer->x[i] * freq);
             input[i].parts.val = buffer->y[i];
-            if (keep_indices) {
-                input[i].parts.idx = i;
-            }
         }
     }
 
@@ -214,10 +228,15 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
         double Sxx = 0.0, Syy = 0.0, Sxy = 0.0;
 
         // Iteration 0: uniform weights (Cw == 1), convolve y once
-        convolve(sorted, tmp, model, r, n);
+        if (keep_indices) {
+            for (int i = 0; i < n; i++) model[i] = (double)gb_sorted_y(buffer, sorted, true, i);
+            convolve_array(model, tmp, model, r, n);
+        } else {
+            convolve(sorted, tmp, model, r, n);
+        }
 
         for (int i = 0; i < n; i++) {
-            double y_val = (double)(sorted[i].parts.val);
+            double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
             double smooth_val = (model[i] - (correction * y_val)) * model_multiplier;
             model[i] = smooth_val;
             if (i == 0 || smooth_val < min_model) min_model = smooth_val;
@@ -237,7 +256,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
 
         double sum_abs_y = 0.0;
         for (int i = 0; i < n; i++) {
-            sum_abs_y += fabs((double)sorted[i].parts.val);
+            sum_abs_y += fabs((double)gb_sorted_y(buffer, sorted, keep_indices, i));
         }
         double mean_abs_y = n > 0 ? (sum_abs_y / (double)n) : 0.0;
         double delta = 1e-4 * mean_abs_y;
@@ -252,7 +271,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
             }
         } else {
             for (int i = 0; i < n; i++) {
-                double y_val = (double)(sorted[i].parts.val);
+                double y_val = (double)gb_sorted_y(buffer, sorted, true, i);
                 double res = fabs(y_val - scale * model[i]);
                 w[i] = 1.0 / (res > delta ? res : delta);
             }
@@ -272,7 +291,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
 
             // 2. Prepare weighted flux w * y in model (buf[2]), then convolve in-place
             for (int i = 0; i < n; i++) {
-                model[i] = w[i] * (double)sorted[i].parts.val;
+                model[i] = w[i] * (double)gb_sorted_y(buffer, sorted, keep_indices, i);
             }
             convolve_array(model, tmp, model, r, n);
 
@@ -285,7 +304,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
             Sxy = 0.0;
 
             for (int i = 0; i < n; i++) {
-                double y_val = (double)(sorted[i].parts.val);
+                double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
                 double denom = conv_w[i] - (correction * w[i]);
                 if (fabs(denom) < 1e-12) {
                     denom = (denom >= 0.0) ? 1e-12 : -1e-12;
@@ -330,7 +349,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
                     }
                 } else {
                     for (int i = 0; i < n; i++) {
-                        double y_val = (double)(sorted[i].parts.val);
+                        double y_val = (double)gb_sorted_y(buffer, sorted, true, i);
                         double res = fabs(y_val - scale * model[i]);
                         w[i] = 1.0 / (res > delta ? res : delta);
                     }
@@ -341,7 +360,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
         double sae1 = 0.0;
         double sae0 = 0.0;
         for (int i = 0; i < n; i++) {
-            double y_val = (double)(sorted[i].parts.val);
+            double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
             sae1 += fabs(y_val - scale * model[i]);
             sae0 += fabs(y_val);
         }
@@ -367,7 +386,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
                 } else {
                     double sae_neg = 0.0;
                     for (int i = 0; i < n; i++) {
-                        double y_val = (double)(sorted[i].parts.val);
+                        double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
                         sae_neg += fabs(y_val - raw_scale * model[i]);
                     }
                     double r1_neg = 0.0;
@@ -410,7 +429,12 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
     // NORM_L2 unweighted fast path
     double* tmp = (double*)(buffer->buf[0]);
     double* output = (double*)(buffer->buf[2]);
-    convolve(sorted, tmp, output, r, n);
+    if (keep_indices) {
+        for (int i = 0; i < n; i++) output[i] = (double)gb_sorted_y(buffer, sorted, true, i);
+        convolve_array(output, tmp, output, r, n);
+    } else {
+        convolve(sorted, tmp, output, r, n);
+    }
 
     double min_model = 0.0;
     double max_model = 0.0;
@@ -419,7 +443,7 @@ static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool kee
     double Sxy = 0.0;
     double correction = corr(r);
     for (int i = 0; i < n; i++) {
-        double y_val = (double)(sorted[i].parts.val);
+        double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
         double smooth_val = (output[i] - (correction * y_val)) * model_multiplier;
         output[i] = smooth_val;
         if (i == 0 || smooth_val < min_model) min_model = smooth_val;
@@ -483,8 +507,9 @@ static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewh
         *amp = (float)(fabs(projection.scale) * (projection.max_model - projection.min_model));
     }
     if (prewhiten) {
+        const uint64_t* sorted_u64 = (const uint64_t*)projection.sorted;
         for (int i = 0; i < projection.n; i++) {
-            buffer->y[projection.sorted[i].parts.idx] -= (float)(projection.scale * projection.model[i]);
+            buffer->y[bls_unpack_index(sorted_u64[i])] -= (float)(projection.scale * projection.model[i]);
         }
     }
 
@@ -543,10 +568,6 @@ static inline double bls_relative_width_at(const parameters* params, int idx) {
     return exp(log(min_width) + (log(max_width) - log(min_width)) * t);
 }
 
-static inline uint64_t bls_pack_phase_index(uint16_t key, uint32_t idx) { return (((uint64_t)idx) << 16U) | (uint64_t)(key & 1023U); }
-
-static inline uint32_t bls_unpack_index(uint64_t value) { return (uint32_t)(value >> 16U); }
-
 static inline void bls_add_index(const buffer_t* buffer, uint32_t idx, double sign, bls_sums_t* sums) {
     double y = (double)buffer->y[idx];
     sums->y += sign * y;
@@ -573,15 +594,13 @@ static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* p
     int n = (int)buffer->n;
     uint64_t* input = (uint64_t*)buffer->buf[0];
     uint64_t* sorted = (uint64_t*)buffer->buf[1];
-    uint64_t** sort_in = (uint64_t**)(&buffer->buf[0]);
-    uint64_t** sort_out = (uint64_t**)(&buffer->buf[1]);
     bls_sums_t total = {0};
     for (int i = 0; i < n; ++i) {
         uint16_t key = phase_key_10(buffer->x[i] * freq);
         input[i] = bls_pack_phase_index(key, (uint32_t)i);
         bls_add_index(buffer, (uint32_t)i, 1.0, &total);
     }
-    csort64_10(sort_in, buffer->n, sort_out, buffer->pidx);
+    csort64_10(input, buffer->n, sorted, buffer->pidx);
 
     double ref_sse = total.y2 - ((total.y * total.y) / (double)n);
     if (!(ref_sse > 0.0) || !double_is_finite_bits(ref_sse)) return result;
@@ -718,7 +737,7 @@ static inline eval_result_t eval_score_gbaw(buffer_t* buffer, const parameters* 
                            : get_gbaw_t(buffer, freq, &result.amp, params->gbAlpha, params->gbClamp);
     if (!float_is_finite_bits(stat)) return result;
     result.stat = stat;
-    result.likelihood = prewhiten ? stat : (float)get_z(stat, buffer->n);
+    result.likelihood = prewhiten ? likelihood : (float)get_z(stat, buffer->n);
     result.valid = float_is_finite_bits(result.likelihood);
     return result;
 }

@@ -22,7 +22,7 @@ endif()
 # Generate scaling.h
 set(SCALING_GEN "${CMAKE_BINARY_DIR}/scaling_gen")
 set(SCALING_HEADER "${CMAKE_BINARY_DIR}/scaling.h")
-set(SCALING_FLAGS -std=gnu23 -D_GNU_SOURCE -DHAS_MIMALLOC=0 -DMAX_TWIDDLE_REUSE=8 -O3 -ffast-math -fno-sanitize=all)
+set(SCALING_FLAGS -std=gnu23 -D_GNU_SOURCE -DHAS_MIMALLOC=0 -O3 -ffast-math -fno-sanitize=all)
 
 add_custom_command(
     OUTPUT "${SCALING_HEADER}"
@@ -42,7 +42,7 @@ add_library(lc_backend OBJECT
     ${UPSTREAM_SRC_DIR}/nufft/nufft1.c
 )
 add_dependencies(lc_backend scaling_header)
-target_compile_definitions(lc_backend PRIVATE _GNU_SOURCE HAS_MIMALLOC=0 MAX_TWIDDLE_REUSE=8)
+target_compile_definitions(lc_backend PRIVATE _GNU_SOURCE HAS_MIMALLOC=0)
 target_compile_options(lc_backend PRIVATE -fno-sanitize=all -pthread)
 target_include_directories(lc_backend PRIVATE
     ${LCQT_DIR}/src

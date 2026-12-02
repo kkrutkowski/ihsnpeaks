@@ -47,6 +47,7 @@ static inline void free_buffer(buffer_t* buffer) {
         free(buffer->readBuf);
         buffer->readBuf = NULL;
     }
+    buffer->readBufCap = 0;
     nufft1_free_workspace(buffer->nufftWorkspace);
     buffer->nufftWorkspace = NULL;
     free(buffer->power);
@@ -217,6 +218,7 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     buffer->activeOutputLen = params->outputLen;
     buffer->spectrum = sdsempty();
     buffer->outBuf = sdsempty();
+    if (!buffer->spectrum || !buffer->outBuf) goto error;
     if (!buffer->x) {
         buffer->x = aligned_alloc(64, round_buffer(params->maxLen * sizeof(double)));
     }
@@ -238,7 +240,9 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     }
     if (!buffer->pidx) goto error;
     if (!buffer->readBuf) {
-        buffer->readBuf = aligned_alloc(64, round_buffer(params->maxSize));
+        size_t alloc_cap = round_buffer(params->maxSize > 0U ? params->maxSize : 1U);
+        buffer->readBuf = aligned_alloc(64, alloc_cap);
+        if (buffer->readBuf) buffer->readBufCap = alloc_cap;
     }
     if (!buffer->readBuf) goto error;
     if (!buffer->power) {
@@ -309,14 +313,17 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     }
     if (!buffer->peaks) {
         size_t peak_count = params->prewhiten ? (size_t)2 * (size_t)params->npeaks : (size_t)params->npeaks;
+        if (peak_count == 0U) peak_count = 1U;
         buffer->peaks = calloc(peak_count, sizeof(peak_t));
     }
     buffer->nPeaks = 0;
     if (!buffer->peaks) goto error;
     if ((params->mode > 0 || params->prewhiten) && !buffer->buf) {
         buffer->buf = calloc(GB_SCRATCH_BUF_COUNT, sizeof(void*));
+        if (!buffer->buf) goto error;
         for (int i = 0; i < GB_SCRATCH_BUF_COUNT; i++) {
             buffer->buf[i] = aligned_alloc(64, round_buffer(params->maxLen * sizeof(uint64_t)));
+            if (!buffer->buf[i]) goto error;
         }
     }
     return 0;
@@ -759,6 +766,15 @@ static inline void preprocess_buffer(buffer_t* buffer, double epsilon, int detre
     compute_buffer_effective_spans(buffer, epsilon);
 }
 
+static inline void fits_classify_column(const char* tlabel, int idx, int* col_time, int* col_flux, int* col_fluxerr) {
+    if (strcmp(tlabel, "TIME") == 0)
+        *col_time = idx;
+    else if (strstr(tlabel, "PDCSAP_FLUX_ERR") != NULL || strcmp(tlabel, "SAP_FLUX_ERR") == 0 || strcmp(tlabel, "FLUX_ERR") == 0)
+        *col_fluxerr = idx;
+    else if (strstr(tlabel, "PDCSAP_FLUX") != NULL || strcmp(tlabel, "SAP_FLUX") == 0 || strcmp(tlabel, "FLUX") == 0)
+        *col_flux = idx;
+}
+
 static inline void read_fits(const char* in_file, buffer_t* buffer) {
     qfits_table* table = qfits_table_open(in_file, 1);
     if (!table) {
@@ -767,20 +783,31 @@ static inline void read_fits(const char* in_file, buffer_t* buffer) {
         return;
     }
 
+    if (table->nr <= 0) {
+        fprintf(stderr, "Empty FITS table in %s\n", in_file);
+        qfits_table_close(table);
+        buffer->n = 0;
+        return;
+    }
+
     int col_time = -1, col_flux = -1, col_fluxerr = -1;
     for (int i = 0; i < table->nc; i++) {
-        if (strcmp(table->col[i].tlabel, "TIME") == 0)
-            col_time = i;
-        else if (strstr(table->col[i].tlabel, "PDCSAP_FLUX") != NULL || strcmp(table->col[i].tlabel, "SAP_FLUX") == 0 ||
-                 strcmp(table->col[i].tlabel, "FLUX") == 0)
-            col_flux = i;
-        else if (strstr(table->col[i].tlabel, "PDCSAP_FLUX_ERR") != NULL || strcmp(table->col[i].tlabel, "SAP_FLUX_ERR") == 0 ||
-                 strcmp(table->col[i].tlabel, "FLUX_ERR") == 0)
-            col_fluxerr = i;
+        fits_classify_column(table->col[i].tlabel, i, &col_time, &col_flux, &col_fluxerr);
     }
 
     if (col_time < 0 || col_flux < 0 || col_fluxerr < 0) {
         fprintf(stderr, "Failed to find required columns (TIME, FLUX, FLUX_ERR) in %s\n", in_file);
+        qfits_table_close(table);
+        buffer->n = 0;
+        return;
+    }
+
+    tfits_type t_type = table->col[col_time].atom_type;
+    tfits_type f_type = table->col[col_flux].atom_type;
+    tfits_type fe_type = table->col[col_fluxerr].atom_type;
+    if ((t_type != TFITS_BIN_TYPE_D && t_type != TFITS_BIN_TYPE_E) || (f_type != TFITS_BIN_TYPE_D && f_type != TFITS_BIN_TYPE_E) ||
+        (fe_type != TFITS_BIN_TYPE_D && fe_type != TFITS_BIN_TYPE_E)) {
+        fprintf(stderr, "Unsupported FITS column data type in %s (expected float32 or float64)\n", in_file);
         qfits_table_close(table);
         buffer->n = 0;
         return;
@@ -800,10 +827,6 @@ static inline void read_fits(const char* in_file, buffer_t* buffer) {
         buffer->n = 0;
         return;
     }
-
-    tfits_type t_type = table->col[col_time].atom_type;
-    tfits_type f_type = table->col[col_flux].atom_type;
-    tfits_type fe_type = table->col[col_fluxerr].atom_type;
 
     size_t idx = 0;
     for (int i = 0; i < table->nr && idx < buffer->len; i++) {
@@ -870,16 +893,35 @@ static inline void read_dat(const char* in_file, buffer_t* buffer) {
     posix_fadvise(fd, 0, file_size, POSIX_FADV_SEQUENTIAL);
 #endif
 
-    // Use existing buffer to avoid reallocation
+    // Use existing buffer to avoid reallocation; grow on the cold path if file grew since metadata stat()
+    if (!buffer->readBuf || file_size + 1U > buffer->readBufCap) {
+        size_t new_cap = round_buffer(file_size + 1U);
+        char* grown = (char*)aligned_alloc(64, new_cap);
+        if (!grown) {
+            fprintf(stderr, "Failed to grow read buffer for %s (%zu bytes)\n", in_file, new_cap);
+            close(fd);
+            return;
+        }
+        free(buffer->readBuf);
+        buffer->readBuf = grown;
+        buffer->readBufCap = new_cap;
+    }
     char* dataBuffer = buffer->readBuf;
 
-    // Read the file in one go
-    ssize_t bytes_read = read(fd, dataBuffer, file_size);
-    if (bytes_read == -1) {
-        perror("Failed to read file");
-        close(fd);
-        return;
-    } else if (bytes_read == 0) {
+    // Read the complete file, retrying EINTR and handling short reads
+    size_t total_read = 0;
+    while (total_read < file_size) {
+        ssize_t nread = read(fd, dataBuffer + total_read, file_size - total_read);
+        if (nread < 0) {
+            if (errno == EINTR) continue;
+            perror("Failed to read file");
+            close(fd);
+            return;
+        }
+        if (nread == 0) break;
+        total_read += (size_t)nread;
+    }
+    if (total_read == 0) {
         fprintf(stderr, "No data read from file\n");
         close(fd);
         return;
@@ -887,11 +929,11 @@ static inline void read_dat(const char* in_file, buffer_t* buffer) {
 
     // Null-terminate the buffer and close the file
     close(fd);
-    dataBuffer[bytes_read] = '\0';
+    dataBuffer[total_read] = '\0';
 
     // Parse the data line-by-line so an optional 3rd column (dy) never crosses into the next row.
     char* it = dataBuffer;
-    char* end = dataBuffer + bytes_read;
+    char* end = dataBuffer + total_read;
     size_t idx = 0;
 
     while (it < end && idx < buffer->len) {

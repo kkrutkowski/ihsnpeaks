@@ -1,12 +1,9 @@
 #define DEFAULT_MEASUREMENT_SIZE 24
-#define IHSNPEAKS_VERSION "v1.1.1"
+#define IHSNPEAKS_VERSION "v1.2.0-preview"
 
 #if __STDC_VERSION__ < 202311L  // If C23 is not available
 #    define constexpr const
 #endif
-#if (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L)
-#    define aligned_alloc aligned_alloc_fallback
-#endif /* aligned_alloc */
 
 #include <klib/kthread.h>
 #include <libgen.h>
@@ -68,13 +65,13 @@ int main(int argc, char *argv[]) {
             if (nThreads < 1) nThreads = 1;
             topo_config_t *topo = probe_topology(nThreads);
             if (topo) {
-                save_topology_config(topo);  // prints summary internally
+                int saved = save_topology_config(topo);  // prints summary internally
                 free_topology(topo);
+                return saved == 0 ? 0 : 1;
             } else {
                 fprintf(stderr, "Failed to probe hardware topology\n");
                 return 1;
             }
-            return 0;
         }
     }
     if (argc < 3) {
@@ -82,6 +79,13 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     parameters params = read_parameters(argc, argv);
+    int mutex_rc = pthread_mutex_init(&params.mutex, NULL);
+    if (mutex_rc != 0) {
+        fprintf(stderr, "Failed to initialize output mutex: %s\n", strerror(mutex_rc));
+        free_parameters(&params);
+        return 1;
+    }
+    params.mutex_initialized = true;
     // A list target is always batch, even when it holds a single file: its
     // results must go to <list>.out.tsv rather than the terminal.
     const bool single_target = (kv_size(params.targets) == 1U && !params.isList);
@@ -102,6 +106,7 @@ int main(int argc, char *argv[]) {
         topo = load_or_probe_topology(params.generate, nThreads);
         if (!topo) {
             fprintf(stderr, "Failed to probe hardware topology via hwloc\n");
+            free_parameters(&params);
             return 1;
         }
         topology_probed = true;
@@ -122,6 +127,7 @@ int main(int argc, char *argv[]) {
             topo = load_or_probe_topology(false, nThreads);
             if (!topo) {
                 fprintf(stderr, "Failed to probe hardware topology via hwloc\n");
+                free_parameters(&params);
                 return 1;
             }
             topology_probed = true;
@@ -235,22 +241,34 @@ int main(int argc, char *argv[]) {
         const char *bestFitLabel = params.outputPeriod ? "best_fit_period" : "best_fit_frequency";
         const eval_method_t *evalMethod = eval_method_for_params(&params);
         const char *powerLabel = evalMethod->peak_power_label;
+        int hdr_rc = 0;
         if (params_may_use_aov(&params) && params.mode < 1) {
-            fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s, R2]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);
+            hdr_rc = fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s, R2]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);
         } else if (params.mode < 1) {
-            fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);
+            hdr_rc = fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, %s]\n", bestFitLabel, powerLabel, coordinateLabel, powerLabel);
         } else {
             if (evalMethod->width_label) {
-                fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, amp, %s, %s]\n", bestFitLabel, powerLabel, coordinateLabel, evalMethod->stat_label,
-                        evalMethod->width_label);
+                hdr_rc = fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, amp, %s, %s]\n", bestFitLabel, powerLabel, coordinateLabel, evalMethod->stat_label,
+                                 evalMethod->width_label);
             } else {
-                fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, amp, %s]\n", bestFitLabel, powerLabel, coordinateLabel, evalMethod->stat_label);
+                hdr_rc = fprintf(outputFile, "Input_file\t%s\t%s\t\t[%s, amp, %s]\n", bestFitLabel, powerLabel, coordinateLabel, evalMethod->stat_label);
             }
         }
-        fclose(outputFile);
+        if (hdr_rc < 0 || ferror(outputFile) || fclose(outputFile) != 0) {
+            perror("Failed to write header to output file");
+            if (topo) free_topology(topo);
+            free_parameters(&params);
+            return 1;
+        }
 
         // Set the params.outFile pointer to the full path
         params.outFile = strdup(outputFilePath);
+        if (!params.outFile) {
+            fprintf(stderr, "Failed to allocate output file path\n");
+            if (topo) free_topology(topo);
+            free_parameters(&params);
+            return 1;
+        }
         printf("Output file's path: %s\n", outputFilePath);
         fflush(stdout);
 
@@ -273,10 +291,11 @@ int main(int argc, char *argv[]) {
             for (int i = 0; i < params.nbuffers; i++) {
                 fprint_buffer(params.buffers[i], &params);
             }
+            int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
             if (batchPool) kt_forpool_destroy(batchPool);
             if (topo) free_topology(topo);
             free_parameters(&params);
-            return 0;
+            return io_failed ? 1 : 0;
         }
 
         bool splitDirectBatch = false;
@@ -324,10 +343,11 @@ int main(int argc, char *argv[]) {
                     fflush(stdout);
                 }
             }
+            int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
             if (directPool) kt_forpool_destroy(directPool);
             free_topology(topo);
             free_parameters(&params);
-            return 0;
+            return io_failed ? 1 : 0;
         }
 
         if (targetCount < (size_t)topo->total_workers) {
@@ -337,6 +357,7 @@ int main(int argc, char *argv[]) {
             topo = probe_topology((int)(targetCount > INT32_MAX ? INT32_MAX : (long)targetCount));
             if (!topo) {
                 fprintf(stderr, "Failed to re-probe topology for small batch\n");
+                free_parameters(&params);
                 return 1;
             }
             nThreads = topo->total_workers;
@@ -355,16 +376,17 @@ int main(int argc, char *argv[]) {
         }
 
         // Distribute processing of all targets across L3-local pools
-        l3_dispatcher_run(disp);
+        bool dispatch_ok = l3_dispatcher_run(disp);
 
         for (int i = 0; i < params.nbuffers; i++) {
             fprint_buffer(params.buffers[i], &params);
         }
 
+        int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
         l3_dispatcher_destroy(disp);
         free_topology(topo);
         free_parameters(&params);
 
-        return 0;
+        return (!dispatch_ok || io_failed) ? 1 : 0;
     }
 }

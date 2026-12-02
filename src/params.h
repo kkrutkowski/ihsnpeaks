@@ -22,9 +22,13 @@ static parameters init_parameters(int argc, char *argv[]) {
     parameters params = {0};
 
     params.target = (char *)malloc((strlen(argv[1]) + 1) * sizeof(char));  // +1 for the null terminator
-    strcpy(params.target, argv[1]);                                        // Copy the string
+    if (!params.target) {
+        fprintf(stderr, "Failed to allocate target path\n");
+        exit(EXIT_FAILURE);
+    }
+    strcpy(params.target, argv[1]);  // Copy the string
 
-    params.fmax = atof(argv[2]);
+    params.fmax = 0.0f;
     params.threshold = 10.0 * M_LN10;
     params.oversamplingFactor = 5.0;
     params.epsilon = 0.001;
@@ -152,6 +156,11 @@ void free_parameters(parameters *params) {
     params->nbuffers = 0;
     if (params->outFile) {
         free(params->outFile);
+        params->outFile = NULL;
+    }
+    if (params->mutex_initialized) {
+        pthread_mutex_destroy(&params->mutex);
+        params->mutex_initialized = false;
     }
 }
 
@@ -471,6 +480,14 @@ static parameters read_parameters(int argc, char *argv[]) {
                                       {"prefix", ko_required_argument, OPT_PREFIX},
                                       {NULL, 0, 0}};
 
+    // Validate positional fmax (argv[2])
+    double parsed_fmax = 0.0;
+    if (!parse_strict_double_arg(argv[2], &parsed_fmax) || !(parsed_fmax > 0.0) || !float_is_finite_bits((float)parsed_fmax) || !((float)parsed_fmax > 0.0f)) {
+        fprintf(stderr, "Invalid fmax '%s'. Expected a positive finite number.\n", argv[2]);
+        exit(EXIT_FAILURE);
+    }
+    params.fmax = (float)parsed_fmax;
+
     // Initialize ketopt, skipping the first two positional arguments
     ketopt_t opt = KETOPT_INIT;
     opt.ind = 2;  // Start parsing options from argv[2]
@@ -481,8 +498,8 @@ static parameters read_parameters(int argc, char *argv[]) {
         switch (c) {
             case 'o': {
                 double val = 0.0;
-                if (!parse_strict_double_arg(opt.arg, &val) || !(val > 0.0)) {
-                    fail_numeric_option("-o", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a positive number", longopts);
+                if (!parse_strict_double_arg(opt.arg, &val) || !(val > 0.0) || !float_is_finite_bits((float)val) || !((float)val > 0.0f)) {
+                    fail_numeric_option("-o", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a positive finite number", longopts);
                 }
                 params.oversamplingFactor = (float)val;
                 break;
@@ -513,7 +530,7 @@ static parameters read_parameters(int argc, char *argv[]) {
             }
             case 't': {
                 double val = 0.0;
-                if (!parse_strict_double_arg(opt.arg, &val)) {
+                if (!parse_strict_double_arg(opt.arg, &val) || !float_is_finite_bits((float)(val * M_LN10))) {
                     fail_numeric_option("-t", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a finite number", longopts);
                 }
                 params.threshold = (float)(val * M_LN10);
@@ -521,8 +538,8 @@ static parameters read_parameters(int argc, char *argv[]) {
             }
             case 'f': {
                 double val = 0.0;
-                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0) {
-                    fail_numeric_option("-f", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative number", longopts);
+                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0 || !float_is_finite_bits((float)val)) {
+                    fail_numeric_option("-f", opt.arg, find_opt_token_for_arg(argc, argv, &opt), "a non-negative finite number", longopts);
                 }
                 params.fmin = (float)val;
                 break;
@@ -591,14 +608,12 @@ static parameters read_parameters(int argc, char *argv[]) {
                 }
                 break;
             case OPT_DDET: {
-                errno = 0;
-                char *det_end = NULL;
-                long parsed_ddet = strtol(opt.arg, &det_end, 10);
-                if (errno != 0 || det_end == opt.arg || *det_end != '\0' || parsed_ddet < 0) {
+                int parsed_ddet = 0;
+                if (!parse_strict_int_arg(opt.arg, 0, INT_MAX, &parsed_ddet)) {
                     fprintf(stderr, "Invalid detrending degree '%s'. Expected non-negative integer.\n", opt.arg);
                     exit(EXIT_FAILURE);
                 }
-                params.detrend_degree = (int)parsed_ddet;
+                params.detrend_degree = parsed_ddet;
                 break;
             }
             case OPT_DETREND_NORM:
@@ -631,8 +646,8 @@ static parameters read_parameters(int argc, char *argv[]) {
             }
             case OPT_EPSILON: {
                 double val = 0.0;
-                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0) {
-                    fail_numeric_option("--epsilon", opt.arg, NULL, "a non-negative number", longopts);
+                if (!parse_strict_double_arg(opt.arg, &val) || val < 0.0 || !float_is_finite_bits((float)val)) {
+                    fail_numeric_option("--epsilon", opt.arg, NULL, "a non-negative finite number", longopts);
                 }
                 params.epsilon = (float)val;
                 break;
@@ -676,7 +691,15 @@ static parameters read_parameters(int argc, char *argv[]) {
                 break;
             case OPT_PREFIX:
                 free(params.prefix);
-                params.prefix = (opt.arg && opt.arg[0] != '\0') ? strdup(opt.arg) : NULL;
+                if (opt.arg && opt.arg[0] != '\0') {
+                    params.prefix = strdup(opt.arg);
+                    if (!params.prefix) {
+                        fprintf(stderr, "Failed to allocate prefix string\n");
+                        exit(EXIT_FAILURE);
+                    }
+                } else {
+                    params.prefix = NULL;
+                }
                 break;
             case '?': {
                 const char *bad = NULL;
@@ -713,6 +736,10 @@ static parameters read_parameters(int argc, char *argv[]) {
             }
         }
     }
+    if (params.fmax <= params.fmin) {
+        fprintf(stderr, "Invalid frequency range: fmax (%.6g) must be greater than fmin (%.6g).\n", (double)params.fmax, (double)params.fmin);
+        exit(EXIT_FAILURE);
+    }
     if (params.mode == 0 && params.columns > 0 && params.npeaks > params.columns) {
         params.npeaks = params.columns;
     }
@@ -748,17 +775,25 @@ static parameters read_parameters(int argc, char *argv[]) {
 
 // Invert correct_ihs_res using the false position (regula falsi) method.
 static inline double correct_ihs_threshold(const double threshold, const int n) {
+    if (!double_is_finite_bits(threshold) || threshold <= 0.0) return 0.0;
     const double tol = 1e-5;
     const int max_iter = 10;
-    double low = 0, high = (threshold > 1.0 ? threshold : 1.0), x;
-    while (correct_ihs_res(high, n) - threshold < 0) high *= 2;
+    double low = 0.0, high = (threshold > 1.0 ? threshold : 1.0);
+    for (int expand = 0; expand < 1024 && correct_ihs_res(high, n) - threshold < 0.0; ++expand) {
+        double next_high = high * 2.0;
+        if (!double_is_finite_bits(next_high)) return high;
+        high = next_high;
+    }
+    double x = high;
     for (int i = 0; i < max_iter; i++) {
         double f_low = correct_ihs_res(low, n) - threshold;
         double f_high = correct_ihs_res(high, n) - threshold;
-        x = low - f_low * (high - low) / (f_high - f_low);
+        double denom = f_high - f_low;
+        if (!double_is_finite_bits(denom) || denom == 0.0) break;
+        x = low - f_low * (high - low) / denom;
         double f_x = correct_ihs_res(x, n) - threshold;
         if (fabs(f_x) < tol) break;
-        if (f_x * f_low < 0)
+        if (f_x * f_low < 0.0)
             high = x;
         else
             low = x;

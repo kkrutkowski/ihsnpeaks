@@ -29,22 +29,6 @@
 #include "utils/convolution.h"
 
 static inline uint32_t intmax(int32_t a, int32_t b) { return (a > b) ? a : b; }
-uint32_t bitCeil(uint32_t n) {
-    int exp;
-    double mantissa = frexp((double)n, &exp);
-
-    // If the number is a power of two, return it as is
-    if (mantissa == 0.5) {
-        return n;
-    }
-    // Otherwise, return 2^exp
-    return 1 << exp;
-}
-
-void generate_plans(char *argv[]) {
-    (void)argv;
-    printf("FFTW runtime plan generation is obsolete: ihsnpeaks now uses the built-in PSWF NuFFT backend.\n");
-}
 
 static inline size_t round_metadata_alloc(size_t size) { return (size + 63U) & ~(size_t)63U; }
 
@@ -134,13 +118,25 @@ static void inspect_fits_file(const char *path, uint32_t *line_count, double *ti
         }
     }
 
+    if (table->nr <= 0) {
+        *line_count = 0;
+        *time_span = 0.0;
+        qfits_table_close(table);
+        return;
+    }
+
     *line_count = (uint32_t)table->nr;
 
     if (col_time >= 0) {
+        tfits_type t_type = table->col[col_time].atom_type;
+        if (t_type != TFITS_BIN_TYPE_D && t_type != TFITS_BIN_TYPE_E) {
+            *time_span = 0.0;
+            qfits_table_close(table);
+            return;
+        }
         double null_time = 0.0;
         void *time_data = qfits_query_column_data(table, col_time, NULL, &null_time);
         if (time_data) {
-            tfits_type t_type = table->col[col_time].atom_type;
             double first_x = 0.0, last_x = 0.0;
             int valid_count = 0;
             for (int i = 0; i < table->nr; i++) {
@@ -266,8 +262,9 @@ static void initialize_nufft_plan(parameters *params, size_t cache_bytes_per_thr
     if (opt_len == 0U) opt_len = 1U;
     if (opt_len > (uint64_t)INT_MAX) opt_len = (uint64_t)INT_MAX;
 
-    int base_len = nufft1_optimize_plan_size((int)params->maxFreqCount, (int)opt_len, params->nterms, is_aov, F_B_ALPHA, beta_exec, beta_pre, gamma,
-                                             F_B_FFT_RATIO, pswf_backend(params->gridMode));
+    int opt_nfreq = params->maxFreqCount > (uint32_t)INT_MAX ? INT_MAX : (int)params->maxFreqCount;
+    int base_len = nufft1_optimize_plan_size(opt_nfreq, (int)opt_len, params->nterms, is_aov, F_B_ALPHA, beta_exec, beta_pre, gamma, F_B_FFT_RATIO,
+                                             pswf_backend(params->gridMode));
     if (base_len < 16) base_len = 16;
     if (base_len > (1 << 20)) base_len = 1 << 20;
     if (cache_bytes_per_thread > (size_t)(256U * 1024U)) {
@@ -454,7 +451,7 @@ static void finalize_batch_metadata(parameters *params, batch_meta_t *meta) {
         params->autoAllowAov = periodogram_uses_aov(params->periodogramMethod);
     }
 
-    params->maxSize = (uint32_t)(meta->largest_size + 1);
+    params->maxSize = (size_t)meta->largest_size + 1U;
     params->maxLen = max_newline_count;
     params->maxTimeSpan = max_time_span;
 
@@ -670,7 +667,7 @@ static bool process_target_single(parameters *params, char *resolved) {
         free(resolved);
         exit(EXIT_FAILURE);
     }
-    params->maxSize = (uint32_t)(file_stat.st_size + 1);
+    params->maxSize = (size_t)file_stat.st_size + 1U;
 
     uint32_t line_count = 0U;
     double time_span = 0.0;

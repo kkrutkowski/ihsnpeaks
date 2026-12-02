@@ -16,28 +16,70 @@
 #    define IHSNPEAKS_VERSION ""
 #endif
 
-inline unsigned int custom_ftoa(float v, int size, char *line) {
-    int new_size = size + (int)ceil(log10(v));
-    if (new_size < 1) {
+static inline unsigned int custom_ftoa(float v, int size, char *line) {
+    if (!float_is_finite_bits(v)) {
+        int n = snprintf(line, 16, "%s", isnan(v) ? "nan" : (v < 0.0f ? "-inf" : "inf"));
+        return n > 0 ? (unsigned int)n : 0U;
+    }
+    if (v == 0.0f) {
+        if (size <= 0) {
+            line[0] = '0';
+            line[1] = '\0';
+            return 1U;
+        }
         line[0] = '0';
         line[1] = '.';
-        for (int i = 0; i < size; i++) {
-            line[2 + i] = '0';
-        }
-        line[4] = '\0';
-        return 4;  // Return the length of the string
-    } else {
-        return fast_ftoa(v, new_size, line);
+        for (int i = 0; i < size; i++) line[2 + i] = '0';
+        line[2 + size] = '\0';
+        return (unsigned int)(2 + size);
     }
+    int new_size = size + (int)ceil(log10(fabs((double)v)));
+    if (new_size < 1) {
+        if (size <= 0) {
+            line[0] = '0';
+            line[1] = '\0';
+            return 1U;
+        }
+        line[0] = '0';
+        line[1] = '.';
+        for (int i = 0; i < size; i++) line[2 + i] = '0';
+        line[2 + size] = '\0';
+        return (unsigned int)(2 + size);
+    }
+    return fast_ftoa(v, new_size, line);
 }
 
-inline unsigned int custom_dtoa(double v, int size, char *line) {
-    int new_size = size + (int)ceil(log10(v));
-    if (new_size < 1) {
-        return fast_dtoa(0.0, new_size, line);
-    } else {
-        return fast_dtoa(v, new_size, line);
+static inline unsigned int custom_dtoa(double v, int size, char *line) {
+    if (!double_is_finite_bits(v)) {
+        int n = snprintf(line, 16, "%s", isnan(v) ? "nan" : (v < 0.0 ? "-inf" : "inf"));
+        return n > 0 ? (unsigned int)n : 0U;
     }
+    if (v == 0.0) {
+        if (size <= 0) {
+            line[0] = '0';
+            line[1] = '\0';
+            return 1U;
+        }
+        line[0] = '0';
+        line[1] = '.';
+        for (int i = 0; i < size; i++) line[2 + i] = '0';
+        line[2 + size] = '\0';
+        return (unsigned int)(2 + size);
+    }
+    int new_size = size + (int)ceil(log10(fabs(v)));
+    if (new_size < 1) {
+        if (size <= 0) {
+            line[0] = '0';
+            line[1] = '\0';
+            return 1U;
+        }
+        line[0] = '0';
+        line[1] = '.';
+        for (int i = 0; i < size; i++) line[2 + i] = '0';
+        line[2 + size] = '\0';
+        return (unsigned int)(2 + size);
+    }
+    return fast_dtoa(v, new_size, line);
 }
 
 static inline double output_coordinate(double freq, bool outputPeriod) {
@@ -139,8 +181,9 @@ static inline void write_tsv(buffer_t *buffer, const char *in_file) {
         return;
     }
 
-    fprintf(fp, "%s\n", buffer->spectrum);
-    fclose(fp);  // Write the spectrum string to the file
+    if (fprintf(fp, "%s\n", buffer->spectrum) < 0 || ferror(fp) || fclose(fp) != 0) {
+        perror("Failed to write spectrum file");
+    }
     sdsclear(buffer->spectrum);
 };
 
@@ -169,26 +212,34 @@ static inline void write_spectrum_matrix_tsv(const char *in_file, double fmin, d
         fputc('\n', fp);
     }
 
-    fclose(fp);
+    if (ferror(fp) || fclose(fp) != 0) {
+        perror("Failed to write spectrum matrix file");
+    }
 }
 
 static inline void append_spaces(sds *buffer, int count) {
     char spaces[64];
-    while (count > 0) {
+    while (count > 0 && *buffer) {
         int chunk = count > (int)sizeof(spaces) ? (int)sizeof(spaces) : count;
         memset(spaces, ' ', (size_t)chunk);
-        *buffer = sdscatlen(*buffer, spaces, (size_t)chunk);
+        sds next = sdscatlen(*buffer, spaces, (size_t)chunk);
+        if (!next) return;
+        *buffer = next;
         count -= chunk;
     }
 }
 
 static inline void append_center_cell(sds *buffer, const char *str, int width) {
+    if (!*buffer) return;
     int len = (int)strlen(str);
     int pad = width - len;
     int left = pad > 0 ? pad / 2 : 0;
     int right = pad > 0 ? pad - left : 0;
     append_spaces(buffer, left);
-    *buffer = sdscat(*buffer, str);
+    if (*buffer) {
+        sds next = sdscat(*buffer, str);
+        if (next) *buffer = next;
+    }
     append_spaces(buffer, right);
 }
 
@@ -309,13 +360,18 @@ void fprint_buffer(buffer_t *buffer, parameters *params) {
     pthread_mutex_lock(&params->mutex);
     FILE *file = fopen(params->outFile, "a");  // Open the file in append mode
     if (file == NULL) {
+        __atomic_store_n(&params->io_error, 1, __ATOMIC_RELAXED);
         pthread_mutex_unlock(&params->mutex);
         perror("Failed to open file for appending");
         return;
     }
-    fprintf(file, "%s", buffer->outBuf);
-    fflush(stdout);
-    fclose(file);
+    size_t len = sdslen(buffer->outBuf);
+    bool write_ok = (fwrite(buffer->outBuf, 1U, len, file) == len) && !ferror(file);
+    if (fclose(file) != 0) write_ok = false;
+    if (!write_ok) {
+        __atomic_store_n(&params->io_error, 1, __ATOMIC_RELAXED);
+        perror("Failed to write batch output file");
+    }
     sdsclear(buffer->outBuf);
     pthread_mutex_unlock(&params->mutex);
 }

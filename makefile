@@ -124,7 +124,7 @@ else
     ALLOCATOR_CFLAGS := -DHAS_MIMALLOC=0
 endif
 
-CFLAGS_BASE = -D_GNU_SOURCE $(ALLOCATOR_CFLAGS) -DMAX_TWIDDLE_REUSE=16 -march=native $(LTOFLAGS) -fno-sanitize=all -Wno-stringop-overflow -I$(MAKEFILE_DIR)include -I$(MAKEFILE_DIR)src/nufft -I$(BUILD_DIR) -I$(HWLOC_INC)
+CFLAGS_BASE = -D_GNU_SOURCE $(ALLOCATOR_CFLAGS) -march=native $(LTOFLAGS) -fno-sanitize=all -Wno-stringop-overflow -I$(MAKEFILE_DIR)include -I$(MAKEFILE_DIR)src/nufft -I$(BUILD_DIR) -I$(HWLOC_INC)
 LDFLAGS_BASE := -Wl,--gc-sections
 LDLIBS := -lm $(ALLOCATOR_LDLIBS)
 
@@ -260,7 +260,7 @@ $(NUFFT_OBJ): $(NUFFT_SRC) $(NUFFT_HDR) $(TRIG_HDR) $(COMPAT_HDR) $(SCALING_HEAD
 	$(CC) $(CFLAGS) -c $< -o $@
 
 $(SCALING_GEN): $(MAKEFILE_DIR)src/nufft/scaling.c $(NUFFT_SRC) $(NUFFT_HDR) $(TRIG_HDR) $(COMPAT_HDR) $(lastword $(MAKEFILE_LIST)) $(COMPILER_STAMP) | $(BUILD_DIR)
-	$(CC) $(STDFLAG) -O3 -ffast-math -Wall -Wextra $(SCALING_WARNFLAGS) -D_GNU_SOURCE -DNUFFT1_SCALING_BOOTSTRAP -I$(MAKEFILE_DIR)src/nufft -DMAX_TWIDDLE_REUSE=16 -march=native -mtune=native -static $< $(LDLIBS) -o $@
+	$(CC) $(STDFLAG) -O3 -ffast-math -Wall -Wextra $(SCALING_WARNFLAGS) -D_GNU_SOURCE -DNUFFT1_SCALING_BOOTSTRAP -I$(MAKEFILE_DIR)src/nufft -march=native -mtune=native -static $< $(LDLIBS) -o $@
 
 $(SCALING_HEADER): $(SCALING_GEN)
 	$(SCALING_GEN) $@

@@ -113,6 +113,7 @@ static const pswf_ppoly_table_w9 kPswfTable_fp32_w9[2] = {
 };
 
 static void *alloc_aligned_bytes(size_t size) {
+    if (size > SIZE_MAX - 63U) return NULL;
     size_t alloc_size = size < 64 ? 64 : size;
     alloc_size = (alloc_size + 63) & ~(size_t)63;
     void *ptr = aligned_alloc(64, alloc_size);
@@ -121,19 +122,23 @@ static void *alloc_aligned_bytes(size_t size) {
     return ptr;
 }
 
-static float *alloc_aligned_float(size_t n) { return (float *)alloc_aligned_bytes(n * sizeof(float)); }
+static float *alloc_aligned_float(size_t n) {
+    if (n > (SIZE_MAX - 63U) / sizeof(float)) return NULL;
+    return (float *)alloc_aligned_bytes(n * sizeof(float));
+}
 
 static inline size_t sz_max(size_t a, size_t b) { return a > b ? a : b; }
 
 static inline int bitceil_int(unsigned int n) {
-    if (n <= 1) return 1;
+    if (n <= 1U) return 1;
+    if (n > (1U << 30)) return 1 << 30;
     unsigned int v = n - 1U;
     int shift = 0;
     while (v) {
         v >>= 1;
         ++shift;
     }
-    return 1 << shift;
+    return (int)(1U << shift);
 }
 
 static int next_fast_len(int n) { return bitceil_int((unsigned int)n); }
@@ -178,8 +183,330 @@ enum { BCOBRA_LOG_W3 = 3, BCOBRA_LOG_W4 = 4, BCOBRA_MAX_W = 4, BCOBRA_BLOCK_ELEM
 #define BCOBRA_W3_LEN (1u << (2u * BCOBRA_LOG_W3))
 #define BCOBRA_W4_LEN (1u << (2u * BCOBRA_LOG_W4))
 
-static uint16_t bcobra_rev_idx[BCOBRA_W3_LEN + BCOBRA_W4_LEN];
-static bool bcobra_idx_initialized = false;
+static const uint16_t bcobra_rev_idx[BCOBRA_W3_LEN + BCOBRA_W4_LEN] = {
+    /* 6-bit (64 entries) */
+    0U,
+    32U,
+    16U,
+    48U,
+    8U,
+    40U,
+    24U,
+    56U,
+    4U,
+    36U,
+    20U,
+    52U,
+    12U,
+    44U,
+    28U,
+    60U,
+    2U,
+    34U,
+    18U,
+    50U,
+    10U,
+    42U,
+    26U,
+    58U,
+    6U,
+    38U,
+    22U,
+    54U,
+    14U,
+    46U,
+    30U,
+    62U,
+    1U,
+    33U,
+    17U,
+    49U,
+    9U,
+    41U,
+    25U,
+    57U,
+    5U,
+    37U,
+    21U,
+    53U,
+    13U,
+    45U,
+    29U,
+    61U,
+    3U,
+    35U,
+    19U,
+    51U,
+    11U,
+    43U,
+    27U,
+    59U,
+    7U,
+    39U,
+    23U,
+    55U,
+    15U,
+    47U,
+    31U,
+    63U,
+    /* 8-bit (256 entries) */
+    0U,
+    128U,
+    64U,
+    192U,
+    32U,
+    160U,
+    96U,
+    224U,
+    16U,
+    144U,
+    80U,
+    208U,
+    48U,
+    176U,
+    112U,
+    240U,
+    8U,
+    136U,
+    72U,
+    200U,
+    40U,
+    168U,
+    104U,
+    232U,
+    24U,
+    152U,
+    88U,
+    216U,
+    56U,
+    184U,
+    120U,
+    248U,
+    4U,
+    132U,
+    68U,
+    196U,
+    36U,
+    164U,
+    100U,
+    228U,
+    20U,
+    148U,
+    84U,
+    212U,
+    52U,
+    180U,
+    116U,
+    244U,
+    12U,
+    140U,
+    76U,
+    204U,
+    44U,
+    172U,
+    108U,
+    236U,
+    28U,
+    156U,
+    92U,
+    220U,
+    60U,
+    188U,
+    124U,
+    252U,
+    2U,
+    130U,
+    66U,
+    194U,
+    34U,
+    162U,
+    98U,
+    226U,
+    18U,
+    146U,
+    82U,
+    210U,
+    50U,
+    178U,
+    114U,
+    242U,
+    10U,
+    138U,
+    74U,
+    202U,
+    42U,
+    170U,
+    106U,
+    234U,
+    26U,
+    154U,
+    90U,
+    218U,
+    58U,
+    186U,
+    122U,
+    250U,
+    6U,
+    134U,
+    70U,
+    198U,
+    38U,
+    166U,
+    102U,
+    230U,
+    22U,
+    150U,
+    86U,
+    214U,
+    54U,
+    182U,
+    118U,
+    246U,
+    14U,
+    142U,
+    78U,
+    206U,
+    46U,
+    174U,
+    110U,
+    238U,
+    30U,
+    158U,
+    94U,
+    222U,
+    62U,
+    190U,
+    126U,
+    254U,
+    1U,
+    129U,
+    65U,
+    193U,
+    33U,
+    161U,
+    97U,
+    225U,
+    17U,
+    145U,
+    81U,
+    209U,
+    49U,
+    177U,
+    113U,
+    241U,
+    9U,
+    137U,
+    73U,
+    201U,
+    41U,
+    169U,
+    105U,
+    233U,
+    25U,
+    153U,
+    89U,
+    217U,
+    57U,
+    185U,
+    121U,
+    249U,
+    5U,
+    133U,
+    69U,
+    197U,
+    37U,
+    165U,
+    101U,
+    229U,
+    21U,
+    149U,
+    85U,
+    213U,
+    53U,
+    181U,
+    117U,
+    245U,
+    13U,
+    141U,
+    77U,
+    205U,
+    45U,
+    173U,
+    109U,
+    237U,
+    29U,
+    157U,
+    93U,
+    221U,
+    61U,
+    189U,
+    125U,
+    253U,
+    3U,
+    131U,
+    67U,
+    195U,
+    35U,
+    163U,
+    99U,
+    227U,
+    19U,
+    147U,
+    83U,
+    211U,
+    51U,
+    179U,
+    115U,
+    243U,
+    11U,
+    139U,
+    75U,
+    203U,
+    43U,
+    171U,
+    107U,
+    235U,
+    27U,
+    155U,
+    91U,
+    219U,
+    59U,
+    187U,
+    123U,
+    251U,
+    7U,
+    135U,
+    71U,
+    199U,
+    39U,
+    167U,
+    103U,
+    231U,
+    23U,
+    151U,
+    87U,
+    215U,
+    55U,
+    183U,
+    119U,
+    247U,
+    15U,
+    143U,
+    79U,
+    207U,
+    47U,
+    175U,
+    111U,
+    239U,
+    31U,
+    159U,
+    95U,
+    223U,
+    63U,
+    191U,
+    127U,
+    255U,
+};
 
 static inline uint32_t reverse_bits(uint32_t x, uint32_t bits) {
     uint32_t rev = 0;
@@ -190,12 +517,7 @@ static inline uint32_t reverse_bits(uint32_t x, uint32_t bits) {
     return rev;
 }
 
-static void bcobra_init(void) {
-    if (bcobra_idx_initialized) return;
-    for (uint32_t i = 0; i < BCOBRA_W3_LEN; ++i) bcobra_rev_idx[i] = (uint16_t)reverse_bits(i, 6U);
-    for (uint32_t i = 0; i < BCOBRA_W4_LEN; ++i) bcobra_rev_idx[BCOBRA_W3_LEN + i] = (uint16_t)reverse_bits(i, 8U);
-    bcobra_idx_initialized = true;
-}
+static inline void bcobra_init(void) {}
 
 static inline const uint16_t *bcobra_idx_table(uint32_t w) {
     if (w == 3U) return bcobra_rev_idx;
@@ -348,6 +670,7 @@ typedef struct {
 } fuse_pass_t;
 
 static uint32_t fuse_schedule(uint32_t N, uint32_t stages, uint32_t depth, int order, fuse_pass_t *out) {
+    if (stages == 0U) return 0U;
     if (depth < 1U) depth = 1U;
     if (depth > stages) depth = stages;
     uint32_t step = N, shift = 0, n = 0;
@@ -407,6 +730,7 @@ static void generate_fused_pass(uint32_t step, uint32_t shift, uint32_t layers, 
 }
 
 static void generate_fft_buffer_breadth(uint32_t N, float *real_buffer, float *imag_buffer, int fuse) {
+    if (N <= 1U) return;
     const uint32_t stages = (uint32_t)intlog2(N);
     uint32_t layers = (fuse >= 1) ? (uint32_t)fuse : 1U;
     if (layers > 4U) layers = 4U;
@@ -505,6 +829,7 @@ static void sande_tukey_bstages(VECF *real_signal, VECF *imag_signal, const floa
 }
 
 static void sande_tukey_in_place_breadth_with_fuse(VECF *real_signal, VECF *imag_signal, const float *tw_r, const float *tw_i, uint32_t N, int fuse) {
+    if (N <= 1U) return;
     const uint32_t stages = (uint32_t)intlog2(N);
     uint32_t layers = (fuse >= 1) ? (uint32_t)fuse : 1U;
     if (layers > 4U) layers = 4U;
@@ -883,6 +1208,8 @@ void nufft1_precompute(nufft1_workspace *workspace, const double *x, int Mpoints
 
         for (int m = 0; m < Mpoints; ++m) {
             double x_n = x[m] * factor_df;
+            /* Reduce x_n modulo n_fft in double before int conversion to avoid int32 UB on large timestamps. */
+            x_n -= floor(x_n / n_fft) * n_fft;
             int m_left = (int)ceil(x_n - half_w);
             double u = 2.0 * ((double)m_left - x_n) + w_minus_1;
             if (u < -1.0) u = -1.0;
@@ -1152,9 +1479,10 @@ void nufft1_execute_breadth_pair(nufft1_workspace *workspace, const double *x, c
 }
 
 void nufft1_finish_slots_breadth(nufft1_workspace *workspace, const float *compact_in, float *out, int block, int active_lanes, int total_remaining) {
-    if (!workspace || !workspace->plan || !compact_in || !out || active_lanes <= 0 || total_remaining <= 0) return;
+    if (!workspace || !workspace->plan || !compact_in || !out || active_lanes <= 0 || total_remaining <= 0 || block <= 0) return;
     const nufft1_plan *plan = workspace->plan;
-    if (!plan->slots_ok || plan->slot_period <= 0) return;
+    if (!plan->slots_ok || plan->slot_period <= 0 || block > plan->Nout) return;
+    if (active_lanes > VECF_LEN) active_lanes = VECF_LEN;
 
     const VECF *compact = (const VECF *)compact_in;
     /* fft_real is dead between NuFFT batches and has size >= Nfft * sizeof(VECF). */

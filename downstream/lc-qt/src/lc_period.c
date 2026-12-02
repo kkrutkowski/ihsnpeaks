@@ -22,7 +22,7 @@
 #    define DEFAULT_MEASUREMENT_SIZE 24
 #endif
 #ifndef IHSNPEAKS_VERSION
-#    define IHSNPEAKS_VERSION "v1.1.1"
+#    define IHSNPEAKS_VERSION "v1.2.0-preview"
 #endif
 
 #include <stdatomic.h>
@@ -66,6 +66,7 @@ static buffer_t *alloc_read_buffer(uint32_t maxLen, size_t readBufSize) {
     if (readBufSize > 0) {
         buf->readBuf = malloc(readBufSize);
         if (!buf->readBuf) goto fail;
+        buf->readBufCap = readBufSize;
     }
 
     return buf;

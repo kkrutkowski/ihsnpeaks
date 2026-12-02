@@ -33,7 +33,7 @@ set(LC_BACKEND_MARCH "" CACHE STRING "Backend microarchitecture (e.g. x86-64, x8
 set(SCALING_GEN "${CMAKE_BINARY_DIR}/scaling_gen")
 set(SCALING_HEADER "${CMAKE_BINARY_DIR}/scaling.h")
 
-set(SCALING_FLAGS -std=gnu23 -D_GNU_SOURCE -DHAS_MIMALLOC=0 -DMAX_TWIDDLE_REUSE=8 -O3 -ffast-math -fno-sanitize=all)
+set(SCALING_FLAGS -std=gnu23 -D_GNU_SOURCE -DHAS_MIMALLOC=0 -O3 -ffast-math -fno-sanitize=all)
 if(LC_BACKEND_MARCH)
     list(APPEND SCALING_FLAGS -march=${LC_BACKEND_MARCH} -mtune=generic)
 endif()
@@ -63,7 +63,7 @@ add_library(lc_backend OBJECT
 )
 add_dependencies(lc_backend scaling_header)
 
-target_compile_definitions(lc_backend PRIVATE _GNU_SOURCE HAS_MIMALLOC=0 MAX_TWIDDLE_REUSE=8)
+target_compile_definitions(lc_backend PRIVATE _GNU_SOURCE HAS_MIMALLOC=0)
 target_compile_options(lc_backend PRIVATE -fno-sanitize=all -pthread)
 if(LC_BACKEND_MARCH)
     target_compile_options(lc_backend PRIVATE -march=${LC_BACKEND_MARCH} -mtune=generic)

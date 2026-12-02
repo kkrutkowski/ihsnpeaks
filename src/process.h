@@ -90,10 +90,10 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
                     uint32_t n_vec = count_v - (count_v % (uint32_t)VEC_LEN);
                     if (use_corrected) {
                         for (; k < n_vec; k += (uint32_t)VEC_LEN) {
-                            VEC d = {.data = *(vecf_data *)(deconv + k)};
-                            VEC p = {.data = *(vecf_data *)(dst + k)};
+                            VEC d = load_vecf_u(deconv + k);
+                            VEC p = load_vecf_u(dst + k);
                             VEC q = {.data = p.data * (d.data * d.data)};
-                            *(vecf_data *)(dst + k) = correctPower(q, n_inv).data;
+                            store_vecf_u(dst + k, correctPower(q, n_inv));
                         }
                         for (; k < count_v; ++k) {
                             float d = deconv[k];
@@ -101,9 +101,9 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
                         }
                     } else {
                         for (; k < n_vec; k += (uint32_t)VEC_LEN) {
-                            VEC d = {.data = *(vecf_data *)(deconv + k)};
-                            VEC p = {.data = *(vecf_data *)(dst + k)};
-                            *(vecf_data *)(dst + k) = p.data * (d.data * d.data);
+                            VEC d = load_vecf_u(deconv + k);
+                            VEC p = load_vecf_u(dst + k);
+                            store_vecf_u(dst + k, (VEC){.data = p.data * (d.data * d.data)});
                         }
                         for (; k < count_v; ++k) {
                             float d = deconv[k];
@@ -193,11 +193,13 @@ static inline void direct_merge_peak_stable(peak_t *dst, uint32_t *dst_count, in
 // Minor FP differences vs full serial (lower accumulated ladder error per worker).
 
 typedef struct {
-    uint32_t freq_start;   // global start index
-    uint32_t slice_nfreq;  // frequencies in this slice
-    int buffer_idx;        // index into params->buffers (set by worker; may differ from workset index due to work stealing)
+    uint32_t core_start;   // global disjoint start index owned by this worker
+    uint32_t core_end;     // global disjoint end index (exclusive) owned by this worker
+    uint32_t freq_start;   // global sweep start (core_start - 1 when scan_peaks && core_start > 0)
+    uint32_t slice_nfreq;  // frequencies swept by this worker
+    int buffer_idx;        // index into params->buffers
     int status;
-    bool power_direct;  // worker wrote its slice directly into primary->power (merge must skip)
+    bool power_direct;  // worker wrote its disjoint slice directly into primary->power
 } freq_slice_workset_t;
 
 typedef struct {
@@ -208,14 +210,36 @@ typedef struct {
     uint32_t nfreq;
     freq_slice_workset_t *worksets;
     float threshold;
+    bool threshold_valid;
     double df;
     bool scan_peaks;
     bool write_spectrum;
+    bool store_power;
     int precision;
     float aov_ref_ws, aov_ref_ymean, aov_ref_yws, aov_ref_chi2_ref;
 } freq_slice_context_t;
 
+static inline void init_freq_slice_worksets(freq_slice_workset_t *worksets, uint32_t nworksets, uint32_t nfreq, bool scan_peaks) {
+    for (uint32_t w = 0; w < nworksets; ++w) {
+        uint32_t c_start = (uint32_t)(((uint64_t)w * (uint64_t)nfreq) / (uint64_t)nworksets);
+        uint32_t c_end = (uint32_t)(((uint64_t)(w + 1U) * (uint64_t)nfreq) / (uint64_t)nworksets);
+        uint32_t s_start = c_start;
+        uint32_t s_end = c_end;
+        if (scan_peaks && c_end > c_start) {
+            if (s_start > 0U) s_start -= 1U;
+            if (s_end < nfreq) s_end += 1U;
+        }
+        worksets[w].core_start = c_start;
+        worksets[w].core_end = c_end;
+        worksets[w].freq_start = s_start;
+        worksets[w].slice_nfreq = s_end - s_start;
+        worksets[w].status = -1;
+        worksets[w].power_direct = false;
+    }
+}
+
 static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
+    (void)thread_id;
     freq_slice_context_t *ctx = (freq_slice_context_t *)data;
     freq_slice_workset_t *work = &ctx->worksets[i];
     buffer_t *buf = ctx->params->buffers[i];
@@ -264,26 +288,30 @@ static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
     }
     work->status = 0;
 
-    // Per-slice peak finding (on-the-fly, no full power array merge needed)
+    // Per-slice peak finding (2-freq overlap guarantees every interior index in [1, nfreq-2] is checked once)
     if (ctx->scan_peaks) {
         buf->nPeaks = 0;
-        for (uint32_t i = 1; i + 1 < work->slice_nfreq; ++i) {
-            float left = buf->power[i - 1], center = buf->power[i], right = buf->power[i + 1];
-            if (center > left && center > right && center > ctx->threshold) {
-                double freq = slice_fmin + (double)i * ctx->fstep;
+        bool eval_all = ctx->threshold_valid && mode_evaluates_all_local_peaks(ctx->params->mode);
+        for (uint32_t j = 1; j + 1 < work->slice_nfreq; ++j) {
+            float left = buf->power[j - 1], center = buf->power[j], right = buf->power[j + 1];
+            if (center > left && center > right && (center > ctx->threshold || eval_all)) {
+                double freq = slice_fmin + (double)j * ctx->fstep;
                 double peak_freq = freq;
                 float peak_mag = center;
-                quadratic_peak_position(freq, ctx->fstep, left, center, right, ctx->params->oversamplingFactor, &peak_freq, &peak_mag);
+                if (!quadratic_peak_position(freq, ctx->fstep, left, center, right, ctx->params->oversamplingFactor, &peak_freq, &peak_mag)) continue;
                 append_peak(buf, ctx->params, peak_freq, peak_mag, ctx->df);
             }
         }
     }
 
-    // Per-slice spectrum output
+    // Per-slice spectrum output: emit only disjoint [core_start, core_end)
     if (ctx->write_spectrum) {
-        for (uint32_t i = 0; i < work->slice_nfreq; ++i) {
-            double freq = slice_fmin + (double)i * ctx->fstep;
-            float magnitude = correct_ihs_res(buf->power[i], ctx->params->nterms);
+        sdsclear(buf->spectrum);
+        uint32_t emit_begin = work->core_start - work->freq_start;
+        uint32_t emit_end = work->core_end - work->freq_start;
+        for (uint32_t j = emit_begin; j < emit_end; ++j) {
+            double freq = slice_fmin + (double)j * ctx->fstep;
+            float magnitude = correct_ihs_res(buf->power[j], ctx->params->nterms);
             if (!float_is_finite_bits(magnitude)) magnitude = 0.0f;
             char sb[64];
             appendFreq(freq, magnitude, ctx->precision, ctx->params->outputPeriod, &buf->spectrum, sb);
@@ -298,42 +326,47 @@ static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
 }
 
 static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *params, kt_forpool_t *pool, double fmin, double fstep, uint32_t nfreq,
-                                                float threshold, double df, bool scan_peaks, bool write_spectrum, int precision) {
+                                                float threshold, bool threshold_valid, double df, bool scan_peaks, bool write_spectrum, bool store_power,
+                                                int precision) {
     if (nfreq == 0) return true;
-    if (!pool || pool->n_threads < 2 || !params->buffers || params->nbuffers < pool->n_threads) {
-        return execute_nufft_sweep(buffer, params, fmin, fstep, nfreq);
+    int nthreads = (pool && params->buffers && params->nbuffers >= pool->n_threads) ? pool->n_threads : 1;
+    uint32_t nworksets = (nthreads > 1) ? (uint32_t)nthreads : 1U;
+    if (nworksets < 2U || nfreq < 2U * nworksets) {
+        if (!execute_nufft_sweep(buffer, params, fmin, fstep, nfreq)) return false;
+        if (write_spectrum) {
+            sdsclear(buffer->spectrum);
+            char sb[64];
+            for (uint32_t i = 0; i < nfreq; ++i) {
+                double freq = fmin + (double)i * fstep;
+                float magnitude = correct_ihs_res(buffer->power[i], params->nterms);
+                if (!float_is_finite_bits(magnitude)) magnitude = 0.0f;
+                appendFreq(freq, magnitude, precision, params->outputPeriod, &buffer->spectrum, sb);
+            }
+        }
+        if (scan_peaks) {
+            buffer->nPeaks = 0;
+            bool eval_all = threshold_valid && mode_evaluates_all_local_peaks(params->mode);
+            for (uint32_t i = 1; i + 1 < nfreq; ++i) {
+                float left = buffer->power[i - 1], center = buffer->power[i], right = buffer->power[i + 1];
+                if (center > left && center > right && (center > threshold || eval_all)) {
+                    double freq = fmin + (double)i * fstep;
+                    double peak_freq = freq;
+                    float peak_mag = center;
+                    if (!quadratic_peak_position(freq, fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_mag)) continue;
+                    append_peak(buffer, params, peak_freq, peak_mag, df);
+                }
+            }
+        }
+        return true;
     }
-
-    int nthreads = pool->n_threads;
-    uint32_t nworksets = (uint32_t)nthreads;
-    if (nworksets > nfreq) nworksets = nfreq;
-    if (nworksets < 2U) nworksets = 2U;
 
     // Keep the primary's full plan (activated with nfreq before this sweep) instead of
     // re-activating a per-thread plan so parallel == serial.
     nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
-    uint32_t per_thread_nfreq = (nfreq + nworksets - 1U) / nworksets;
-    (void)per_thread_nfreq;
-
-    // Frequency range slicing with 1-frequency overlap at boundaries
-    uint32_t freqs_per_worker = (nfreq + nworksets - 2U) / (nworksets - 1U);
 
     freq_slice_workset_t *worksets = calloc(nworksets, sizeof(*worksets));
     if (!worksets) return false;
-
-    for (uint32_t w = 0; w < nworksets; ++w) {
-        uint32_t start = w * (freqs_per_worker - 1U);
-        uint32_t count = freqs_per_worker;
-        if (start >= nfreq) {
-            start = nfreq;
-            count = 0;
-        } else if (start + count > nfreq) {
-            count = nfreq - start;
-        }
-        worksets[w].freq_start = start;
-        worksets[w].slice_nfreq = count;
-        worksets[w].status = -1;
-    }
+    init_freq_slice_worksets(worksets, nworksets, nfreq, scan_peaks);
 
     freq_slice_context_t ctx = {.primary = buffer,
                                 .params = params,
@@ -342,9 +375,11 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
                                 .nfreq = nfreq,
                                 .worksets = worksets,
                                 .threshold = threshold,
+                                .threshold_valid = threshold_valid,
                                 .df = df,
                                 .scan_peaks = scan_peaks,
                                 .write_spectrum = write_spectrum,
+                                .store_power = store_power,
                                 .precision = precision};
 
     kt_forpool(pool, freq_slice_ihs_worker, &ctx, (long)nworksets);
@@ -357,7 +392,6 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
     // Merge results
     if (ok) {
         if (scan_peaks) {
-            // Pairwise tree merge of peak lists + spectrum concatenation
             const eval_method_t *eval_method = eval_method_for_params(params);
             int max_peaks = params->npeaks > 0 ? params->npeaks : 0;
 
@@ -377,17 +411,23 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
                 for (uint32_t w = 0; w < nworksets; ++w) {
                     if (worksets[w].slice_nfreq == 0) continue;
                     buffer_t *buf = params->buffers[w];
-                    buffer->spectrum = sdscatsds(buffer->spectrum, buf->spectrum);
+                    sds next = sdscatsds(buffer->spectrum, buf->spectrum);
+                    if (!next) {
+                        ok = false;
+                        break;
+                    }
+                    buffer->spectrum = next;
                 }
             }
-        } else {
-            // Fallback: merge power arrays (spectrum_prewhiten case needs full power[])
+        }
+        if (ok && store_power) {
             if (buffer_ensure_power(buffer, (size_t)nfreq + 1U)) {
                 for (uint32_t w = 0; w < nworksets; ++w) {
-                    if (worksets[w].slice_nfreq == 0) continue;
+                    uint32_t core_len = worksets[w].core_end - worksets[w].core_start;
+                    if (core_len == 0U) continue;
                     buffer_t *buf = params->buffers[w];
-                    uint32_t skip = (w == 0) ? 0U : 1U;
-                    memcpy(buffer->power + worksets[w].freq_start + skip, buf->power + skip, (size_t)(worksets[w].slice_nfreq - skip) * sizeof(float));
+                    uint32_t local_off = worksets[w].core_start - worksets[w].freq_start;
+                    memcpy(buffer->power + worksets[w].core_start, buf->power + local_off, (size_t)core_len * sizeof(float));
                 }
             } else {
                 ok = false;
@@ -404,6 +444,7 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
 // ======================== Parallel AoV Sweep (Frequency Range Slicing) ========================
 
 static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
+    (void)thread_id;
     freq_slice_context_t *ctx = (freq_slice_context_t *)data;
     freq_slice_workset_t *work = &ctx->worksets[i];
     buffer_t *buf = ctx->params->buffers[i];
@@ -444,20 +485,18 @@ static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
     // Copy precomputed spreading indices/weights from primary (hoisted nufft1_precompute)
     nufft1_workspace_copy_precomputed(buf->nufftWorkspace, primary->nufftWorkspace);
 
-    // Run serial AoV sweep on this worker's frequency sub-range (on-the-fly peaks, no store_power)
     double slice_fmin = ctx->fmin + (double)work->freq_start * ctx->fstep;
     char stringBuff[64];
     buf->nPeaks = 0;
-    bool store_power = !ctx->scan_peaks;  // store power only when not doing on-the-fly peaks (spectrum_prewhiten case)
-    // Aggressive path: when power must be stored, workers write directly into the
-    // primary's power grid at global offsets (disjoint ranges; the 1-freq overlap at
-    // boundaries gets the same value rewritten by both neighbors). Borrow at freq_start
-    // (NOT freq_start+skip): execute_aov_sweep writes all local indices [0, slice_nfreq)
-    // into buf->power, so local i must map to global freq_start+i. Fall back to
-    // worker-owned power when the primary grid cannot cover the slice.
+    if (ctx->write_spectrum) sdsclear(buf->spectrum);
+
+    // When scan_peaks is true, slices overlap by 1-2 boundary points, so we must NOT borrow
+    // primary->power (which would race) and we emit only [core_start, core_end) for -s spectra.
+    bool defer_spectrum_emit = ctx->write_spectrum && ctx->scan_peaks;
+    bool need_worker_power = ctx->store_power || defer_spectrum_emit;
     bool power_borrowed = false;
-    if (store_power && primary->power) {
-        size_t borrowed = (size_t)work->freq_start;
+    if (need_worker_power && !ctx->scan_peaks && primary->power) {
+        size_t borrowed = (size_t)work->core_start;
         if (primary->powerCap >= borrowed + (size_t)work->slice_nfreq + 1U) {
             buf->power = primary->power + borrowed;
             buf->powerCap = primary->powerCap - borrowed;
@@ -466,8 +505,20 @@ static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
     }
     work->power_direct = power_borrowed;
     aov_reference_t ref = {.ws = ctx->aov_ref_ws, .ymean = ctx->aov_ref_ymean, .yws = ctx->aov_ref_yws, .chi2_ref = ctx->aov_ref_chi2_ref};
-    int status = execute_aov_sweep(buf, params, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->threshold, ctx->df, ctx->write_spectrum, store_power,
-                                   ctx->scan_peaks, ctx->precision, stringBuff, &ref);
+    int status = execute_aov_sweep(buf, params, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->threshold, ctx->df, ctx->write_spectrum && !defer_spectrum_emit,
+                                   need_worker_power, ctx->scan_peaks, ctx->precision, stringBuff, &ref);
+    if (status == 0 && defer_spectrum_emit) {
+        bool is_bayes = (target_statistic(buf, params) == STATISTIC_BAYES);
+        int n_eff = periodogram_effective_n(buf);
+        uint32_t emit_begin = work->core_start - work->freq_start;
+        uint32_t emit_end = work->core_end - work->freq_start;
+        for (uint32_t j = emit_begin; j < emit_end; ++j) {
+            double freq = slice_fmin + (double)j * ctx->fstep;
+            float val = is_bayes ? buf->power[j] : aov_likelihood_from_r2(buf->power[j], params->nterms, n_eff);
+            if (!float_is_finite_bits(val)) val = 0.0f;
+            appendFreq(freq, val, ctx->precision, params->outputPeriod, &buf->spectrum, stringBuff);
+        }
+    }
     work->status = (status == 0) ? 0 : -1;
 
     // Restore worker's own pointers so free_buffer doesn't free primary's data
@@ -482,60 +533,42 @@ static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
 }
 
 static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *params, kt_forpool_t *pool, double fmin, double fstep, uint32_t nfreq,
-                                              float threshold, double df, bool scan_peaks, bool write_spectrum, int precision) {
+                                              float threshold, double df, bool scan_peaks, bool write_spectrum, bool store_power, int precision) {
     if (nfreq == 0) return true;
-    if (!pool || pool->n_threads < 2 || !params->buffers || params->nbuffers < pool->n_threads) {
-        // Fallback to serial
+    int nthreads = (pool && params->buffers && params->nbuffers >= pool->n_threads) ? pool->n_threads : 1;
+    uint32_t nworksets = (nthreads > 1) ? (uint32_t)nthreads : 1U;
+    if (nworksets < 2U || nfreq < 2U * nworksets) {
         char stringBuff[64];
-        return execute_aov_sweep(buffer, params, fmin, fstep, nfreq, threshold, df, write_spectrum, params->spectrum, scan_peaks, precision, stringBuff,
-                                 NULL) == 0;
+        return execute_aov_sweep(buffer, params, fmin, fstep, nfreq, threshold, df, write_spectrum, store_power, scan_peaks, precision, stringBuff, NULL) == 0;
     }
 
-    // Handle edge cases identically to serial version
-    if (!aov_target_has_dof(buffer, params->nterms)) {
-        return true;
-    }
+    // Handle edge cases identically to serial version (including zeroing power / writing zero spectrum)
     aov_reference_t ref;
-    if (!aov_prepare_reference(buffer, params->epsilon, &ref)) {
+    if (!aov_target_has_dof(buffer, params->nterms) || !aov_prepare_reference(buffer, params->epsilon, &ref)) {
+        if (store_power && !buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
+        if (write_spectrum) sdsclear(buffer->spectrum);
+        if (write_spectrum || store_power) {
+            char sb[64];
+            for (uint32_t i = 0; i < nfreq; ++i) {
+                double freq = fmin + ((double)i * fstep);
+                if (store_power) buffer->power[i] = 0.0f;
+                if (write_spectrum) appendFreq(freq, 0.0f, precision, params->outputPeriod, &buffer->spectrum, sb);
+            }
+        }
         return true;
     }
-
-    int nthreads = pool->n_threads;
-    uint32_t nworksets = (uint32_t)nthreads;
-    if (nworksets > nfreq) nworksets = nfreq;
-    if (nworksets < 2U) nworksets = 2U;
-
-    // Keep the primary's full plan (activated with nfreq before this sweep) instead of
-    // re-activating a per-thread plan so parallel == serial.
-    nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
-    uint32_t per_thread_nfreq = (nfreq + nworksets - 1U) / nworksets;
-    (void)per_thread_nfreq;
 
     // Hoist nufft1_precompute: compute once on primary, workers will copy
     nufft1_precompute(buffer->nufftWorkspace, buffer->x, (int)buffer->n, fstep);
 
-    // Frequency range slicing with 1-frequency overlap at boundaries
-    uint32_t freqs_per_worker = (nfreq + nworksets - 2U) / (nworksets - 1U);
-
     freq_slice_workset_t *worksets = calloc(nworksets, sizeof(*worksets));
     if (!worksets) return false;
+    init_freq_slice_worksets(worksets, nworksets, nfreq, scan_peaks);
 
-    for (uint32_t w = 0; w < nworksets; ++w) {
-        uint32_t start = w * (freqs_per_worker - 1U);
-        uint32_t count = freqs_per_worker;
-        if (start >= nfreq) {
-            start = nfreq;
-            count = 0;
-        } else if (start + count > nfreq) {
-            count = nfreq - start;
-        }
-        worksets[w].freq_start = start;
-        worksets[w].slice_nfreq = count;
-        worksets[w].status = -1;
+    if (store_power && !scan_peaks && !buffer_ensure_power(buffer, (size_t)nfreq + 1U)) {
+        free(worksets);
+        return false;
     }
-
-    // AoV arrays are ensured block-sized inside execute_aov_sweep (per-worker,
-    // on demand); allocation failure surfaces via work->status.
 
     freq_slice_context_t ctx = {.primary = buffer,
                                 .params = params,
@@ -544,9 +577,11 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
                                 .nfreq = nfreq,
                                 .worksets = worksets,
                                 .threshold = threshold,
+                                .threshold_valid = true,
                                 .df = df,
                                 .scan_peaks = scan_peaks,
                                 .write_spectrum = write_spectrum,
+                                .store_power = store_power,
                                 .precision = precision,
                                 .aov_ref_ws = ref.ws,
                                 .aov_ref_ymean = ref.ymean,
@@ -563,7 +598,6 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
     // Merge results
     if (ok) {
         if (scan_peaks) {
-            // Pairwise tree merge of peak lists + spectrum concatenation
             const eval_method_t *eval_method = eval_method_for_params(params);
             int max_peaks = params->npeaks > 0 ? params->npeaks : 0;
 
@@ -577,24 +611,28 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
                     }
                 }
             }
-
-            if (write_spectrum) {
-                sdsclear(buffer->spectrum);
-                for (uint32_t w = 0; w < nworksets; ++w) {
-                    if (worksets[w].slice_nfreq == 0) continue;
-                    buffer_t *buf = params->buffers[w];
-                    buffer->spectrum = sdscatsds(buffer->spectrum, buf->spectrum);
+        }
+        if (write_spectrum) {
+            sdsclear(buffer->spectrum);
+            for (uint32_t w = 0; w < nworksets; ++w) {
+                if (worksets[w].slice_nfreq == 0) continue;
+                buffer_t *buf = params->buffers[w];
+                sds next = sdscatsds(buffer->spectrum, buf->spectrum);
+                if (!next) {
+                    ok = false;
+                    break;
                 }
+                buffer->spectrum = next;
             }
-        } else {
-            // Fallback: merge power arrays (spectrum_prewhiten case needs full power[])
-            // Workers that wrote directly into primary->power are already in place.
+        }
+        if (ok && store_power) {
             if (buffer_ensure_power(buffer, (size_t)nfreq + 1U)) {
                 for (uint32_t w = 0; w < nworksets; ++w) {
-                    if (worksets[w].slice_nfreq == 0 || worksets[w].power_direct) continue;
+                    uint32_t core_len = worksets[w].core_end - worksets[w].core_start;
+                    if (core_len == 0U || worksets[w].power_direct) continue;
                     buffer_t *buf = params->buffers[w];
-                    uint32_t skip = (w == 0) ? 0U : 1U;
-                    memcpy(buffer->power + worksets[w].freq_start + skip, buf->power + skip, (size_t)(worksets[w].slice_nfreq - skip) * sizeof(float));
+                    uint32_t local_off = worksets[w].core_start - worksets[w].freq_start;
+                    memcpy(buffer->power + worksets[w].core_start, buf->power + local_off, (size_t)core_len * sizeof(float));
                 }
             } else {
                 ok = false;
@@ -866,7 +904,12 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
         if (write_spectrum) {
             sdsclear(buffer->spectrum);
             for (uint32_t w = 0; w < nworksets; ++w) {
-                buffer->spectrum = sdscatsds(buffer->spectrum, worksets[w].spectrum);
+                sds next = sdscatsds(buffer->spectrum, worksets[w].spectrum);
+                if (!next) {
+                    ok = false;
+                    break;
+                }
+                buffer->spectrum = next;
             }
         }
     }
@@ -972,31 +1015,33 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
             if (!execute_direct_grid(buffer, params, eval_method, direct_pool, fmin, fstep, nfreq, threshold, threshold_valid, df, n, true,
                                      params->spectrum && !spectrum_prewhiten)) {
                 fprintf(stderr, "Direct evaluation grid failed for %s\n", in_file);
+                goto cleanup;
             }
 
         } else if (!mode_uses_direct_gb_grid(params->mode)) {
             if (use_aov) {
                 if (direct_pool && direct_pool->n_threads > 1 && params->buffers && params->nbuffers >= direct_pool->n_threads) {
-                    // Parallel AoV: on-the-fly peaks + spectrum, no power[] merge
                     aov_streamed = true;
                     if (!execute_aov_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, df, true,
-                                                    params->spectrum && !spectrum_prewhiten, n)) {
+                                                    params->spectrum && !spectrum_prewhiten, spectrum_prewhiten, n)) {
                         fprintf(stderr, "AoV periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 } else {
                     aov_streamed = true;
                     if (execute_aov_sweep(buffer, params, fmin, fstep, nfreq, threshold, df, params->spectrum && !spectrum_prewhiten, params->spectrum, true, n,
                                           stringBuff, NULL) != 0) {
                         fprintf(stderr, "AoV periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 }
             } else {
                 if (direct_pool && direct_pool->n_threads > 1 && params->buffers && params->nbuffers >= direct_pool->n_threads) {
-                    // Parallel NuFFT: on-the-fly peaks + spectrum, no power[] merge
                     aov_streamed = true;
-                    if (!execute_nufft_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, df, true,
-                                                      params->spectrum && !spectrum_prewhiten, n)) {
+                    if (!execute_nufft_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, threshold_valid, df, true,
+                                                      params->spectrum && !spectrum_prewhiten, spectrum_prewhiten, n)) {
                         fprintf(stderr, "IHS periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 } else {
                     if (!execute_nufft_sweep(buffer, params, fmin, fstep, nfreq)) {
@@ -1093,23 +1138,27 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
         if (mode_uses_direct_eval_grid(params->mode)) {
             if (!execute_direct_grid(buffer, params, eval_method, direct_pool, fmin, fstep, nfreq, threshold, threshold_valid, df, n, false, false)) {
                 fprintf(stderr, "Direct evaluation grid failed for %s\n", in_file);
+                goto cleanup;
             }
         } else if (!mode_uses_direct_gb_grid(params->mode)) {
             if (use_aov) {
                 if (direct_pool && direct_pool->n_threads > 1 && params->buffers && params->nbuffers >= direct_pool->n_threads) {
-                    if (!execute_aov_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, df, false, false, n)) {
+                    if (!execute_aov_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, df, false, false, true, n)) {
                         fprintf(stderr, "AoV periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 } else {
                     final_aov_streamed = true;
                     if (execute_aov_sweep(buffer, params, fmin, fstep, nfreq, threshold, df, false, true, false, n, stringBuff, NULL) != 0) {
                         fprintf(stderr, "AoV periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 }
             } else {
                 if (direct_pool && direct_pool->n_threads > 1 && params->buffers && params->nbuffers >= direct_pool->n_threads) {
-                    if (!execute_nufft_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, df, false, false, n)) {
+                    if (!execute_nufft_sweep_parallel(buffer, params, direct_pool, fmin, fstep, nfreq, threshold, threshold_valid, df, false, false, true, n)) {
                         fprintf(stderr, "IHS periodogram failed for %s\n", in_file);
+                        goto cleanup;
                     }
                 } else {
                     if (!execute_nufft_sweep(buffer, params, fmin, fstep, nfreq)) {

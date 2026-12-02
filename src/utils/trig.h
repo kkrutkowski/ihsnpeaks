@@ -86,16 +86,16 @@ typedef union {
 static inline DVEC aov_fold_phase_dvec(DVEC phase) {
     DVEC out;
     const DVEC lim = SET_DVEC(4503599627370496.0);
-    vecl_data trunc_int = __builtin_convertvector(phase.data, vecl_data);
-    out.data = phase.data - __builtin_convertvector(trunc_int, vecd_data);
-    vecl_data big = (vecl_data)(phase.data >= lim.data) | (vecl_data)(phase.data <= -lim.data);
+    vecl_data big = (vecl_data)(phase.data >= lim.data) | (vecl_data)(phase.data <= -lim.data) | (vecl_data)(phase.data != phase.data);
     int64_t any = 0;
     LVEC big_u = {.data = big};
     for (int i = 0; i < DVEC_LEN; ++i) any |= big_u.values[i];
     if (__builtin_expect(any != 0, 0)) {
-        for (int i = 0; i < DVEC_LEN; ++i)
-            if (big_u.values[i]) out.values[i] = phase.values[i] - trunc(phase.values[i]);
+        for (int i = 0; i < DVEC_LEN; ++i) out.values[i] = phase.values[i] - trunc(phase.values[i]);
+        return out;
     }
+    vecl_data trunc_int = __builtin_convertvector(phase.data, vecl_data);
+    out.data = phase.data - __builtin_convertvector(trunc_int, vecd_data);
     return out;
 }
 

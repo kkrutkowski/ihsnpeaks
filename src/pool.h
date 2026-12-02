@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "hwloc_topo.h"
 
@@ -35,6 +36,7 @@ struct l3_dispatcher {
     long total_files;
     pthread_t managers[MAX_L3_POOLS];
     topo_config_t* topo;
+    int failed;
 };
 
 static void l3_dispatcher_destroy(l3_dispatcher_t* d);
@@ -42,6 +44,8 @@ static void l3_dispatcher_destroy(l3_dispatcher_t* d);
 // Pool worker callback: lazy-bind to PU, allocate buffer, process file.
 static void pool_process_targets(void* data, long i, int thread_id) {
     pool_context_t* ctx = (pool_context_t*)data;
+
+    if (__atomic_load_n(&ctx->disp->failed, __ATOMIC_RELAXED)) return;
 
     if (!ctx->worker_bound[thread_id]) {
         if (ctx->params->bind_mode == BIND_STRICT) {
@@ -51,7 +55,9 @@ static void pool_process_targets(void* data, long i, int thread_id) {
         }
         if (!ctx->buffers[thread_id]->allocated) {
             if (alloc_buffer(ctx->buffers[thread_id], ctx->params) != 0) {
-                exit(EXIT_FAILURE);
+                fprintf(stderr, "Failed to allocate worker buffer in pool %d thread %d\n", ctx->pool_idx, thread_id);
+                __atomic_store_n(&ctx->disp->failed, 1, __ATOMIC_RELAXED);
+                return;
             }
         }
         ctx->worker_bound[thread_id] = true;
@@ -162,17 +168,22 @@ static l3_dispatcher_t* l3_dispatcher_create(parameters* params, topo_config_t* 
     return d;
 }
 
-static void l3_dispatcher_run(l3_dispatcher_t* d) {
+static bool l3_dispatcher_run(l3_dispatcher_t* d) {
     // Launch one pool manager pthread per L3 domain
+    int created = 0;
     for (int p = 0; p < d->num_pools; p++) {
-        if (pthread_create(&d->managers[p], NULL, pool_manager_thread, &d->pools[p]) != 0) {
-            perror("pthread_create (pool manager)");
-            exit(EXIT_FAILURE);
+        int rc = pthread_create(&d->managers[p], NULL, pool_manager_thread, &d->pools[p]);
+        if (rc != 0) {
+            fprintf(stderr, "pthread_create (pool manager %d): %s\n", p, strerror(rc));
+            __atomic_store_n(&d->failed, 1, __ATOMIC_RELAXED);
+            break;
         }
+        created++;
     }
-    for (int p = 0; p < d->num_pools; p++) {
+    for (int p = 0; p < created; p++) {
         pthread_join(d->managers[p], NULL);
     }
+    return __atomic_load_n(&d->failed, __ATOMIC_RELAXED) == 0;
 }
 
 static void l3_dispatcher_destroy(l3_dispatcher_t* d) {

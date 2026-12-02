@@ -101,7 +101,17 @@ static int bfft_self_test(void) {
         float *tw_i = alloc_aligned_float_local(n);
         float *dft_r = (float *)malloc(n * sizeof(float));
         float *dft_i = (float *)malloc(n * sizeof(float));
-        if (!orig_r || !orig_i || !got_r || !got_i || !tw_r || !tw_i || !dft_r || !dft_i) return 1;
+        if (!orig_r || !orig_i || !got_r || !got_i || !tw_r || !tw_i || !dft_r || !dft_i) {
+            free(orig_r);
+            free(orig_i);
+            free(got_r);
+            free(got_i);
+            free(tw_r);
+            free(tw_i);
+            free(dft_r);
+            free(dft_i);
+            return 1;
+        }
 
         fill_bfft_inputs(orig_r, orig_i, n, 700U + order);
         for (int fuse = 1; fuse <= 4; ++fuse) {
@@ -128,6 +138,14 @@ static int bfft_self_test(void) {
             }
             if (!(max_rel < 2e-4)) {
                 fprintf(stderr, "scaling: breadth FFT N=%u fuse=%d DFT mismatch max_rel=%.3e\n", n, fuse, max_rel);
+                free(orig_r);
+                free(orig_i);
+                free(got_r);
+                free(got_i);
+                free(tw_r);
+                free(tw_i);
+                free(dft_r);
+                free(dft_i);
                 return 1;
             }
         }
@@ -149,8 +167,13 @@ static int bitrev_self_test(void) {
     static const uint32_t orders[] = {8U, 9U, 10U, 12U, 14U};
     VECF *buf_a_r = alloc_aligned_bvec_local(2U * BCOBRA_BLOCK_ELEMS);
     VECF *buf_a_i = alloc_aligned_bvec_local(2U * BCOBRA_BLOCK_ELEMS);
-    if (!buf_a_r || !buf_a_i) return 1;
+    if (!buf_a_r || !buf_a_i) {
+        free(buf_a_r);
+        free(buf_a_i);
+        return 1;
+    }
 
+    int rc = 0;
     for (size_t t = 0; t < sizeof(orders) / sizeof(orders[0]); ++t) {
         uint32_t order = orders[t];
         uint32_t n = 1U << order;
@@ -158,7 +181,14 @@ static int bitrev_self_test(void) {
         VECF *ref_i = alloc_aligned_bvec_local(n);
         VECF *got_r = alloc_aligned_bvec_local(n);
         VECF *got_i = alloc_aligned_bvec_local(n);
-        if (!ref_r || !ref_i || !got_r || !got_i) return 1;
+        if (!ref_r || !ref_i || !got_r || !got_i) {
+            rc = 1;
+            free(ref_r);
+            free(ref_i);
+            free(got_r);
+            free(got_i);
+            break;
+        }
 
         fill_bfft_inputs(ref_r, ref_i, n, 400U + order);
         memcpy(got_r, ref_r, (size_t)n * sizeof(VECF));
@@ -168,7 +198,12 @@ static int bitrev_self_test(void) {
         cobravo_shuffle_breadth(got_r, got_i, order, buf_a_r, buf_a_i, buf_a_r + BCOBRA_BLOCK_ELEMS, buf_a_i + BCOBRA_BLOCK_ELEMS);
         if (memcmp(ref_r, got_r, (size_t)n * sizeof(VECF)) != 0 || memcmp(ref_i, got_i, (size_t)n * sizeof(VECF)) != 0) {
             fprintf(stderr, "scaling: breadth COBRAVO mismatch at N=%u\n", n);
-            return 1;
+            rc = 1;
+            free(ref_r);
+            free(ref_i);
+            free(got_r);
+            free(got_i);
+            break;
         }
 
         fill_bfft_inputs(ref_r, ref_i, n, 500U + order);
@@ -177,7 +212,12 @@ static int bitrev_self_test(void) {
         cobravo_shuffle_1d_breadth(got_r, order, buf_a_r, buf_a_r + BCOBRA_BLOCK_ELEMS);
         if (memcmp(ref_r, got_r, (size_t)n * sizeof(VECF)) != 0) {
             fprintf(stderr, "scaling: breadth 1D COBRAVO mismatch at N=%u\n", n);
-            return 1;
+            rc = 1;
+            free(ref_r);
+            free(ref_i);
+            free(got_r);
+            free(got_i);
+            break;
         }
         free(ref_r);
         free(ref_i);
@@ -186,7 +226,7 @@ static int bitrev_self_test(void) {
     }
     free(buf_a_r);
     free(buf_a_i);
-    return 0;
+    return rc;
 }
 
 /* Measure single breadth FFT execution (over inner iterations scaled to avoid timer quantization) */
@@ -216,14 +256,30 @@ static int pick_breadth_fuse(void) {
         VECF *orig_i = alloc_aligned_bvec_local(n);
         VECF *real = alloc_aligned_bvec_local(n);
         VECF *imag = alloc_aligned_bvec_local(n);
-        float *tw_r[FUSE_CNT], *tw_i[FUSE_CNT];
-        if (!orig_r || !orig_i || !real || !imag) return 2;
+        float *tw_r[FUSE_CNT] = {0}, *tw_i[FUSE_CNT] = {0};
+        if (!orig_r || !orig_i || !real || !imag) {
+            free(orig_r);
+            free(orig_i);
+            free(real);
+            free(imag);
+            return 2;
+        }
         fill_bfft_inputs(orig_r, orig_i, n, 1234U + (uint32_t)ni);
 
         for (int fi = 0; fi < FUSE_CNT; ++fi) {
             tw_r[fi] = alloc_aligned_float_local(n);
             tw_i[fi] = alloc_aligned_float_local(n);
-            if (!tw_r[fi] || !tw_i[fi]) return 2;
+            if (!tw_r[fi] || !tw_i[fi]) {
+                for (int fj = 0; fj <= fi; ++fj) {
+                    free(tw_r[fj]);
+                    free(tw_i[fj]);
+                }
+                free(orig_r);
+                free(orig_i);
+                free(real);
+                free(imag);
+                return 2;
+            }
             generate_fft_buffer_breadth(n, tw_r[fi], tw_i[fi], fi + 1);
             run_bfft_batch(real, imag, orig_r, orig_i, tw_r[fi], tw_i[fi], n, fi + 1, 2);
         }
@@ -265,8 +321,8 @@ static int fit_breadth_alpha(int fuse, double *alpha_out, double *unit_bfft_out)
     static const int inners[] = {32, 24, 16, 8, 6, 4};
     enum { K = 6, TRIALS = 31 };
 
-    VECF *orig_r[K], *orig_i[K], *real[K], *imag[K];
-    float *tw_r[K], *tw_i[K];
+    VECF *orig_r[K] = {0}, *orig_i[K] = {0}, *real[K] = {0}, *imag[K] = {0};
+    float *tw_r[K] = {0}, *tw_i[K] = {0};
     for (int i = 0; i < K; ++i) {
         uint32_t n = ns[i];
         orig_r[i] = alloc_aligned_bvec_local(n);
@@ -275,7 +331,17 @@ static int fit_breadth_alpha(int fuse, double *alpha_out, double *unit_bfft_out)
         imag[i] = alloc_aligned_bvec_local(n);
         tw_r[i] = alloc_aligned_float_local(n);
         tw_i[i] = alloc_aligned_float_local(n);
-        if (!orig_r[i] || !orig_i[i] || !real[i] || !imag[i] || !tw_r[i] || !tw_i[i]) return 1;
+        if (!orig_r[i] || !orig_i[i] || !real[i] || !imag[i] || !tw_r[i] || !tw_i[i]) {
+            for (int j = 0; j <= i; ++j) {
+                free(orig_r[j]);
+                free(orig_i[j]);
+                free(real[j]);
+                free(imag[j]);
+                free(tw_r[j]);
+                free(tw_i[j]);
+            }
+            return 1;
+        }
         fill_bfft_inputs(orig_r[i], orig_i[i], n, 2000U + (uint32_t)i);
         generate_fft_buffer_breadth(n, tw_r[i], tw_i[i], fuse);
         run_bfft_batch(real[i], imag[i], orig_r[i], orig_i[i], tw_r[i], tw_i[i], n, fuse, 4);
@@ -378,11 +444,21 @@ static int calibrate_pswf_and_bitrev_interleaved(int fuse, double b_alpha, doubl
 
     double *x = (double *)malloc((size_t)m_beta * sizeof(double));
     float *val = (float *)malloc((size_t)m_beta * sizeof(float));
-    if (!x || !val) return 1;
+    if (!x || !val) {
+        free(x);
+        free(val);
+        return 1;
+    }
     fill_inputs(x, val, m_beta);
 
-    bench_bundle_t b21, b43;
-    if (alloc_bundle(&b21, NUFFT1_PSWF21, m_beta, n_beta) != 0 || alloc_bundle(&b43, NUFFT1_PSWF43, m_beta, n_beta) != 0) return 1;
+    bench_bundle_t b21 = {0}, b43 = {0};
+    if (alloc_bundle(&b21, NUFFT1_PSWF21, m_beta, n_beta) != 0 || alloc_bundle(&b43, NUFFT1_PSWF43, m_beta, n_beta) != 0) {
+        free_bundle(&b21);
+        free_bundle(&b43);
+        free(x);
+        free(val);
+        return 1;
+    }
 
     VECF *fft_orig_r = alloc_aligned_bvec_local(nfft_beta);
     VECF *fft_orig_i = alloc_aligned_bvec_local(nfft_beta);
@@ -390,7 +466,19 @@ static int calibrate_pswf_and_bitrev_interleaved(int fuse, double b_alpha, doubl
     VECF *fft_i = alloc_aligned_bvec_local(nfft_beta);
     float *fft_tw_r = alloc_aligned_float_local(nfft_beta);
     float *fft_tw_i = alloc_aligned_float_local(nfft_beta);
-    if (!fft_orig_r || !fft_orig_i || !fft_r || !fft_i || !fft_tw_r || !fft_tw_i) return 1;
+    if (!fft_orig_r || !fft_orig_i || !fft_r || !fft_i || !fft_tw_r || !fft_tw_i) {
+        free(fft_orig_r);
+        free(fft_orig_i);
+        free(fft_r);
+        free(fft_i);
+        free(fft_tw_r);
+        free(fft_tw_i);
+        free_bundle(&b21);
+        free_bundle(&b43);
+        free(x);
+        free(val);
+        return 1;
+    }
     fill_bfft_inputs(fft_orig_r, fft_orig_i, nfft_beta, 555U);
     generate_fft_buffer_breadth(nfft_beta, fft_tw_r, fft_tw_i, fuse);
 
@@ -463,7 +551,13 @@ static int calibrate_pswf_and_bitrev_interleaved(int fuse, double b_alpha, doubl
     float *g_tw21_i = alloc_aligned_float_local((size_t)nfft_gamma);
     float *g_tw43_r = alloc_aligned_float_local((size_t)nfft_gamma);
     float *g_tw43_i = alloc_aligned_float_local((size_t)nfft_gamma);
-    if (!g_tw21_r || !g_tw21_i || !g_tw43_r || !g_tw43_i) return 1;
+    if (!g_tw21_r || !g_tw21_i || !g_tw43_r || !g_tw43_i) {
+        free(g_tw21_r);
+        free(g_tw21_i);
+        free(g_tw43_r);
+        free(g_tw43_i);
+        return 1;
+    }
     generate_fft_buffer_breadth((uint32_t)nfft_gamma, g_tw21_r, g_tw21_i, fuse);
     generate_fft_buffer_breadth((uint32_t)nfft_gamma, g_tw43_r, g_tw43_i, fuse);
 
@@ -508,7 +602,13 @@ static int calibrate_pswf_and_bitrev_interleaved(int fuse, double b_alpha, doubl
     VECF *arr_i = alloc_aligned_bvec_local(br_n);
     VECF *buf_a_r = alloc_aligned_bvec_local(2U * BCOBRA_BLOCK_ELEMS);
     VECF *buf_a_i = alloc_aligned_bvec_local(2U * BCOBRA_BLOCK_ELEMS);
-    if (!arr_r || !arr_i || !buf_a_r || !buf_a_i) return 1;
+    if (!arr_r || !arr_i || !buf_a_r || !buf_a_i) {
+        free(arr_r);
+        free(arr_i);
+        free(buf_a_r);
+        free(buf_a_i);
+        return 1;
+    }
     fill_bfft_inputs(arr_r, arr_i, br_n, 333U);
     table_shuffle_breadth(arr_r, arr_i, br_order);
     cobravo_shuffle_breadth(arr_r, arr_i, br_order, buf_a_r, buf_a_i, buf_a_r + BCOBRA_BLOCK_ELEMS, buf_a_i + BCOBRA_BLOCK_ELEMS);

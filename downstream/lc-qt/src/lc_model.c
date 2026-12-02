@@ -516,8 +516,6 @@ static int lc_bls_fit(const double *x, const float *y, const float *dy, uint32_t
     int nn = (int)n;
     uint64_t *input = (uint64_t *)buf0;
     uint64_t *sorted = (uint64_t *)buf1;
-    uint64_t **sort_in = (uint64_t **)(&bufs[0]);
-    uint64_t **sort_out = (uint64_t **)(&bufs[1]);
 
     bls_sums_t total = {0};
     for (int i = 0; i < nn; ++i) {
@@ -525,7 +523,7 @@ static int lc_bls_fit(const double *x, const float *y, const float *dy, uint32_t
         input[i] = bls_pack_phase_index(key, (uint32_t)i);
         bls_add_index(&buf, (uint32_t)i, 1.0, &total);
     }
-    csort64_10(sort_in, buf.n, sort_out, buf.pidx);
+    csort64_10(input, buf.n, sorted, buf.pidx);
 
     double ref_sse = total.y2 - ((total.y * total.y) / (double)nn);
     if (!(ref_sse > 0.0)) {

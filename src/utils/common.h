@@ -174,6 +174,7 @@ typedef struct {
     uint32_t nPeaks;
 
     char* readBuf;
+    size_t readBufCap;
     double* x;
     float* y;
     float* dy;
@@ -318,14 +319,15 @@ typedef struct {
     statistic_type_t singleResolvedStatistic;
     int bind_mode;
     pthread_mutex_t mutex;
-    pthread_mutex_t counter_mutex;
+    bool mutex_initialized;
+    int io_error;
     int iter_count;
     struct timespec batch_start_time;
 
     // Variables used to estimate optimal hyperparameters from metadata
     uint32_t gridRatio;
     uint32_t defaultGridRatio;
-    uint32_t maxSize;  // number of bytes in the longest time series of the processed batch
+    size_t maxSize;    // number of bytes in the longest time series of the processed batch
     uint32_t maxLen;   // number of measurements in the longest time series of the processed batch
     uint32_t gridLen;  // length of the NuFFT block plan
     uint32_t outputLen;

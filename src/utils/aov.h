@@ -114,6 +114,7 @@ static inline VEC aov_solve_levinson_vec(size_t n, const VEC *restrict Rr, const
     vecf_data r2 = (y0r * y0r + y0i * y0i) * inv_E;
     vecf_data cond_num = SET_VEC((float)n).data;
     vecf_data cond_den = one;
+    veci_data singular = (veci_data)(E <= zero);
 
     Ar[0].data = one;
     Ai[0].data = zero;
@@ -155,6 +156,7 @@ static inline VEC aov_solve_levinson_vec(size_t n, const VEC *restrict Rr, const
 
         /* Overlap 1/E and sqrt(|gamma|^2) with the O(k) symmetric update + xi work. */
         vecf_data abs2_gamma = gamma_r * gamma_r + gamma_i * gamma_i;
+        singular |= (veci_data)(abs2_gamma >= one);
         vecf_data abs_gamma = vecf_sqrt((VEC){.data = abs2_gamma}).data;
         E *= one - abs2_gamma;
         inv_E = one / E;
@@ -211,12 +213,24 @@ static inline VEC aov_solve_levinson_vec(size_t n, const VEC *restrict Rr, const
 
     Xr[0].data = r2;
     Xi[0].data = zero;
-    return (VEC){.data = cond_num / cond_den};
+    vecf_data cond = cond_num / cond_den;
+    vecf_data neg_one = SET_VEC(-1.0f).data;
+    veci_data cond_bits, neg_bits;
+    memcpy(&cond_bits, &cond, sizeof(cond_bits));
+    memcpy(&neg_bits, &neg_one, sizeof(neg_bits));
+    cond_bits = (cond_bits & ~singular) | (neg_bits & singular);
+    memcpy(&cond, &cond_bits, sizeof(cond));
+    return (VEC){.data = cond};
 }
 
 static inline float aov_solve_levinson_scalar(size_t n, const float *restrict Rr, const float *restrict Ri, const float *restrict Yr, const float *restrict Yi,
                                               float *restrict Xr, float *restrict Xi, float *restrict Ar, float *restrict Ai) {
     float E = Rr[0];
+    if (!(E > 0.0f)) {
+        Xr[0] = 0.0f;
+        Xi[0] = 0.0f;
+        return -1.0f;
+    }
     float inv_E = 1.0f / E;
     const float y0r = Yr[0];
     const float y0i = Yi[0];
@@ -263,6 +277,11 @@ static inline float aov_solve_levinson_scalar(size_t n, const float *restrict Rr
         float gamma_i = -lambda_i * inv_E;
 
         float abs2_gamma = gamma_r * gamma_r + gamma_i * gamma_i;
+        if (!(abs2_gamma < 1.0f)) {
+            Xr[0] = 0.0f;
+            Xi[0] = 0.0f;
+            return -1.0f;
+        }
         float abs_gamma = sqrtf(abs2_gamma);
         E *= 1.0f - abs2_gamma;
         inv_E = 1.0f / E;
@@ -929,17 +948,18 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
 
 static inline float aov_get_stat(buffer_t *buffer, const parameters *params, double freq) {
     int degree = params->nterms;
-    if (!aov_target_has_dof(buffer, degree)) return aov_invalid_value();
+    if (degree <= 0 || !aov_target_has_dof(buffer, degree)) return aov_invalid_value();
 
     aov_reference_t ref;
     if (!aov_prepare_reference(buffer, params->epsilon, &ref)) return aov_invalid_value();
 
-    size_t scratch_len = aov_single_scratch_len(degree);
-    if (!buffer->aovScratch || buffer->aovScratchLen < scratch_len) return aov_invalid_value();
-    float *scratch = buffer->aovScratch;
-    size_t offset = 0;
     int trig_len = (2 * degree) + 1;
     int ytrig_len = degree + 1;
+    size_t scratch_len = aov_single_scratch_len(degree);
+    size_t required_len = (size_t)(2 * trig_len + 2 * ytrig_len) + scratch_len;
+    if (!buffer->aovScratch || buffer->aovScratchLen < required_len) return aov_invalid_value();
+    float *scratch = buffer->aovScratch;
+    size_t offset = 0;
     float *Sw = scratch + offset;
     offset += (size_t)trig_len;
     float *Cw = scratch + offset;
@@ -969,7 +989,7 @@ static inline float aov_get_stat(buffer_t *buffer, const parameters *params, dou
         /* Fold the phase in double: at high frequency x*freq reaches far past
          * float's integer precision, which used to cost ~1e-2 cycles here. */
         double phase = buffer->x[i] * freq;
-        phase -= (double)(long long)phase;
+        phase -= trunc(phase);
         for (int k = 1; k <= 2 * degree; ++k) {
             float kphase = (float)(phase * (double)k);
             float c, s;

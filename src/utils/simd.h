@@ -113,7 +113,7 @@ static inline bool double_is_finite_bits_simd(double v) {
 /* ========================================================================= */
 
 static inline VEC ln_ps(const VEC x) {
-    const IVEC mant_mask = SET_IVEC(0x807FFFFF);
+    const IVEC mant_mask = SET_IVEC(0x007FFFFF);
     const VEC ln2_vec = SET_VEC(0.69314718f);
     const IVEC exp_bias = SET_IVEC(127);
     const IVEC set_1 = SET_IVEC(0x3F800000);
@@ -842,7 +842,15 @@ static inline DVEC dvec_floor(DVEC x) {
      * |x| < 2^52 and falls back to floor() only on out-of-range lanes. */
     const DVEC one = SET_DVEC(1.0);
     const DVEC lim = SET_DVEC(4503599627370496.0);
+    vecl_data big = (vecl_data)(x.data >= lim.data) | (vecl_data)(x.data <= -lim.data) | (vecl_data)(x.data != x.data);
+    LVEC big_u = {.data = big};
     DVEC k;
+    int64_t any = 0;
+    for (int i = 0; i < DVEC_LEN; ++i) any |= big_u.values[i];
+    if (__builtin_expect(any != 0, 0)) {
+        for (int i = 0; i < DVEC_LEN; ++i) k.values[i] = floor(x.values[i]);
+        return k;
+    }
     for (int i = 0; i < DVEC_LEN; ++i) k.values[i] = (double)(int64_t)x.values[i];
     vecl_data gt = (vecl_data)(k.data > x.data);
     vecl_data one_b;
@@ -851,14 +859,6 @@ static inline DVEC dvec_floor(DVEC x) {
     vecd_data adj;
     memcpy(&adj, &one_b, sizeof(adj));
     k.data -= adj;
-    vecl_data big = (vecl_data)(x.data >= lim.data) | (vecl_data)(x.data <= -lim.data);
-    int64_t any = 0;
-    LVEC big_u = {.data = big};
-    for (int i = 0; i < DVEC_LEN; ++i) any |= big_u.values[i];
-    if (__builtin_expect(any != 0, 0)) {
-        for (int i = 0; i < DVEC_LEN; ++i)
-            if (big_u.values[i]) k.values[i] = floor(x.values[i]);
-    }
     return k;
 #endif
 }
