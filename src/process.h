@@ -940,8 +940,35 @@ static inline void resolve_target_method_and_statistic(buffer_t *buffer, const p
     buffer->resolvedStatistic = stat;
 }
 
-void process_target(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch, kt_forpool_t *direct_pool) {
-    const char *label = out_label ? out_label : in_file;
+typedef struct {
+    double baseline_span;
+    double fmin;
+    double fstep;
+    double df;
+    uint32_t nfreq;
+    float threshold;
+    int precision;
+    int aov_n_eff;
+    bool use_aov;
+    bool direct_eval_grid;
+    bool aov_valid;
+    bool threshold_valid;
+} target_grid_info_t;
+
+typedef struct {
+    void *user_ctx;
+    /* When true (and !params->spectrum), run_sweep populates buffer->peaks and
+     * buffer->nPeaks directly (modeling on-GPU top-K peak scanning) and skips
+     * allocating/transferring/scanning buffer->power[nfreq] on the host. */
+    bool returns_peaks;
+    /* Returns 0 on success, non-zero on failure. When want_grid is true,
+     * buffer->power[0..nfreq-1] is populated; when returns_peaks && !want_grid,
+     * buffer->peaks[0..buffer->nPeaks-1] is populated directly. */
+    int (*run_sweep)(void *user_ctx, int device_id, buffer_t *buffer, const parameters *params, double fmin, double fstep, uint32_t nfreq, double df,
+                     float threshold, bool use_aov, bool want_grid);
+} offload_backend_ops_t;
+
+static inline bool target_prepare_input(const char *in_file, const char *label, buffer_t *buffer, const parameters *params, target_grid_info_t *grid) {
     if (has_fits_suffix(in_file)) {
         read_fits(in_file, buffer);
     } else {
@@ -949,15 +976,10 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
     }
     if (buffer->n == 0U) {
         fprintf(stderr, "No data rows found in '%s', skipping\n", label);
-        return;
+        return false;
     }
     preprocess_buffer(buffer, params->epsilon, params->detrend_degree, params->detrend_norm);
     resolve_target_method_and_statistic(buffer, params);
-
-    peak_t *peak_base = buffer->peaks;
-    peak_t *selected_peaks = peak_base;
-    peak_t *candidate_peaks = params->prewhiten ? peak_base + params->npeaks : peak_base;
-    int selected_count = 0;
 
     const bool use_aov = target_uses_aov(buffer, params);
     const eval_method_t *eval_method = eval_method_for_params(params);
@@ -965,8 +987,8 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
     double baseline_span = buffer_baseline_span(buffer, params, use_aov);
     if (!(baseline_span > 0.0)) baseline_span = buffer->x[buffer->n - 1];
     const double prec_arg = baseline_span * (double)(params->oversamplingFactor * params->nterms);
-    const int n = (prec_arg > 1.0 && double_is_finite_bits(prec_arg)) ? (1 + (int)log10(prec_arg)) : 1;
-    double fmin = effective_grid_fmin(params, baseline_span);
+    const int precision = (prec_arg > 1.0 && double_is_finite_bits(prec_arg)) ? (1 + (int)log10(prec_arg)) : 1;
+    const double fmin = effective_grid_fmin(params, baseline_span);
     const int aov_n_eff = periodogram_effective_n(buffer);
     const bool aov_valid = !use_aov || aov_target_has_dof(buffer, params->nterms);
     const bool threshold_valid = direct_eval_grid || aov_valid;
@@ -977,9 +999,103 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
     } else {
         fstep = 1.0 / ((double)params->nterms * (double)params->oversamplingFactor * baseline_span * 0.5);
     }
-    double df = 1.0 / baseline_span;
+    const double df = 1.0 / baseline_span;
     uint32_t nfreq = target_frequency_count(params, fmin, fstep);
     if (nfreq > buffer->maxFreqCount) nfreq = buffer->maxFreqCount;
+
+    grid->baseline_span = baseline_span;
+    grid->fmin = fmin;
+    grid->fstep = fstep;
+    grid->df = df;
+    grid->nfreq = nfreq;
+    grid->threshold = threshold;
+    grid->precision = precision;
+    grid->aov_n_eff = aov_n_eff;
+    grid->use_aov = use_aov;
+    grid->direct_eval_grid = direct_eval_grid;
+    grid->aov_valid = aov_valid;
+    grid->threshold_valid = threshold_valid;
+    return true;
+}
+
+static inline void target_scan_power_peaks(buffer_t *buffer, const parameters *params, const target_grid_info_t *grid) {
+    const eval_method_t *eval_method = eval_method_for_params(params);
+    for (uint32_t i = 1; i + 1 < grid->nfreq; ++i) {
+        double freq = grid->fmin + ((double)i * grid->fstep);
+        float magnitude = 0.0f;
+        float left = 0.0f;
+        float right = 0.0f;
+        if (!mode_uses_direct_gb_grid(params->mode)) {
+            magnitude = buffer->power[i];
+            left = buffer->power[i - 1];
+            right = buffer->power[i + 1];
+        }
+        if (grid->direct_eval_grid) {
+            magnitude = get_eval_likelihood(buffer, params, eval_method, freq, NULL, NULL);
+            left = get_eval_likelihood(buffer, params, eval_method, freq - grid->fstep, NULL, NULL);
+            right = get_eval_likelihood(buffer, params, eval_method, freq + grid->fstep, NULL, NULL);
+        } else if (grid->use_aov && mode_uses_direct_eval_grid(params->mode)) {
+            magnitude = aov_get_stat(buffer, params, freq);
+            left = aov_get_stat(buffer, params, freq - grid->fstep);
+            right = aov_get_stat(buffer, params, freq + grid->fstep);
+        } else if (mode_uses_direct_eval_grid(params->mode)) {
+            magnitude = get_eval_likelihood(buffer, params, eval_method, freq, NULL, NULL);
+            left = get_eval_likelihood(buffer, params, eval_method, freq - grid->fstep, NULL, NULL);
+            right = get_eval_likelihood(buffer, params, eval_method, freq + grid->fstep, NULL, NULL);
+        }
+        double peak_freq = freq;
+        float peak_magnitude = magnitude;
+        if (!quadratic_peak_position(freq, grid->fstep, left, magnitude, right, params->oversamplingFactor, &peak_freq, &peak_magnitude)) continue;
+        if (magnitude > left && magnitude > right && (magnitude > grid->threshold || (grid->threshold_valid && mode_evaluates_all_local_peaks(params->mode)))) {
+            if (grid->use_aov && !grid->direct_eval_grid) {
+                aov_append_peak(buffer, params, peak_freq, peak_magnitude, peak_magnitude, grid->df);
+            } else {
+                append_peak(buffer, params, peak_freq, peak_magnitude, grid->df);
+            }
+        }
+    }
+}
+
+static inline void target_finalize_output(const char *in_file, const char *label, buffer_t *buffer, parameters *params, const target_grid_info_t *grid,
+                                          bool batch, bool spectrum_prewhiten, const float *spectrum_matrix, uint32_t spectrum_columns, char *stringBuff) {
+    if (!batch) {
+        print_peaks(buffer, params, grid->precision, stringBuff, label, params->mode, params->gbEvalMode);
+    } else {
+        append_peaks(buffer, params, grid->precision, stringBuff, label, params->mode, params->gbEvalMode);
+    }
+    if (params->spectrum) {
+        if (spectrum_prewhiten) {
+            write_spectrum_matrix_tsv(in_file, grid->fmin, grid->fstep, grid->nfreq, spectrum_columns, spectrum_matrix, grid->precision, params->outputPeriod,
+                                      stringBuff);
+        } else {
+            write_tsv(buffer, in_file);
+        }
+    }
+}
+
+void process_target(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch, kt_forpool_t *direct_pool) {
+    const char *label = out_label ? out_label : in_file;
+    target_grid_info_t grid = {0};
+    if (!target_prepare_input(in_file, label, buffer, params, &grid)) {
+        return;
+    }
+
+    peak_t *peak_base = buffer->peaks;
+    peak_t *selected_peaks = peak_base;
+    peak_t *candidate_peaks = params->prewhiten ? peak_base + params->npeaks : peak_base;
+    int selected_count = 0;
+
+    const bool use_aov = grid.use_aov;
+    const eval_method_t *eval_method = eval_method_for_params(params);
+    const bool direct_eval_grid = grid.direct_eval_grid;
+    const int n = grid.precision;
+    const double fmin = grid.fmin;
+    const int aov_n_eff = grid.aov_n_eff;
+    const bool threshold_valid = grid.threshold_valid;
+    const float threshold = grid.threshold;
+    const double fstep = grid.fstep;
+    const double df = grid.df;
+    const uint32_t nfreq = grid.nfreq;
     const bool spectrum_prewhiten = params->spectrum && params->prewhiten;
     float *spectrum_matrix = NULL;
     uint32_t spectrum_columns = 0U;
@@ -1076,40 +1192,7 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
         }
 
         if (!aov_streamed && !direct_grid_evaluated) {
-            for (uint32_t i = 1; i + 1 < nfreq; ++i) {
-                double freq = fmin + ((double)i * fstep);
-                float magnitude = 0.0f;
-                float left = 0.0f;
-                float right = 0.0f;
-                if (!mode_uses_direct_gb_grid(params->mode)) {
-                    magnitude = buffer->power[i];
-                    left = buffer->power[i - 1];
-                    right = buffer->power[i + 1];
-                }
-                if (direct_eval_grid) {
-                    magnitude = get_eval_likelihood(buffer, params, eval_method, freq, NULL, NULL);
-                    left = get_eval_likelihood(buffer, params, eval_method, freq - fstep, NULL, NULL);
-                    right = get_eval_likelihood(buffer, params, eval_method, freq + fstep, NULL, NULL);
-                } else if (use_aov && mode_uses_direct_eval_grid(params->mode)) {
-                    magnitude = aov_get_stat(buffer, params, freq);
-                    left = aov_get_stat(buffer, params, freq - fstep);
-                    right = aov_get_stat(buffer, params, freq + fstep);
-                } else if (mode_uses_direct_eval_grid(params->mode)) {
-                    magnitude = get_eval_likelihood(buffer, params, eval_method, freq, NULL, NULL);
-                    left = get_eval_likelihood(buffer, params, eval_method, freq - fstep, NULL, NULL);
-                    right = get_eval_likelihood(buffer, params, eval_method, freq + fstep, NULL, NULL);
-                }
-                double peak_freq = freq;
-                float peak_magnitude = magnitude;
-                if (!quadratic_peak_position(freq, fstep, left, magnitude, right, params->oversamplingFactor, &peak_freq, &peak_magnitude)) continue;
-                if (magnitude > left && magnitude > right && (magnitude > threshold || (threshold_valid && mode_evaluates_all_local_peaks(params->mode)))) {
-                    if (use_aov && !direct_eval_grid) {
-                        aov_append_peak(buffer, params, peak_freq, peak_magnitude, peak_magnitude, df);
-                    } else {
-                        append_peak(buffer, params, peak_freq, peak_magnitude, df);
-                    }
-                }
-            }
+            target_scan_power_peaks(buffer, params, &grid);
         }
 
         int candidate_count = (int)buffer->nPeaks;
@@ -1178,18 +1261,137 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
         buffer->nPeaks = (uint32_t)selected_count;
     }
 
-    if (!batch) {
-        print_peaks(buffer, params, n, stringBuff, label, params->mode, params->gbEvalMode);
-    } else {
-        append_peaks(buffer, params, n, stringBuff, label, params->mode, params->gbEvalMode);
+    target_finalize_output(in_file, label, buffer, params, &grid, batch, spectrum_prewhiten, spectrum_matrix, spectrum_columns, stringBuff);
+    free(spectrum_matrix);
+    buffer->peaks = peak_base;
+    buffer->nPeaks = 0;
+    return;
+
+cleanup:
+    free(spectrum_matrix);
+    buffer->peaks = peak_base;
+    buffer->nPeaks = 0;
+}
+
+/* Unified offload execution path for modes m0-m2.
+ * Modes m3-m6 never use partial offloading and fall back directly to process_target().
+ * Keeps buffer_t 100% thread-local across parse -> detrend -> offload sweep -> scan -> m1/m2 -> output. */
+static inline void process_target_offload(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch,
+                                          const offload_backend_ops_t *ops, int device_id) {
+    if (!ops || !ops->run_sweep || params->mode < 0 || params->mode > 2) {
+        process_target(in_file, out_label, buffer, params, batch, NULL);
+        return;
     }
-    if (params->spectrum) {
-        if (spectrum_prewhiten) {
-            write_spectrum_matrix_tsv(in_file, fmin, fstep, nfreq, spectrum_columns, spectrum_matrix, n, params->outputPeriod, stringBuff);
-        } else {
-            write_tsv(buffer, in_file);
+
+    const char *label = out_label ? out_label : in_file;
+    target_grid_info_t grid = {0};
+    if (!target_prepare_input(in_file, label, buffer, params, &grid)) {
+        return;
+    }
+
+    peak_t *peak_base = buffer->peaks;
+    peak_t *selected_peaks = peak_base;
+    peak_t *candidate_peaks = params->prewhiten ? peak_base + params->npeaks : peak_base;
+    int selected_count = 0;
+
+    const eval_method_t *eval_method = eval_method_for_params(params);
+    const bool spectrum_prewhiten = params->spectrum && params->prewhiten;
+    const bool want_grid = params->spectrum || !ops->returns_peaks;
+    float *spectrum_matrix = NULL;
+    uint32_t spectrum_columns = 0U;
+    uint32_t spectrum_capacity = 0U;
+    if (spectrum_prewhiten) {
+        int requested_peaks = params->npeaks > 0 ? params->npeaks : 0;
+        spectrum_capacity = (uint32_t)requested_peaks + 1U;
+        if (grid.nfreq == 0U) {
+            spectrum_matrix = malloc(sizeof(float));
+        } else if (spectrum_capacity > 0U && (size_t)grid.nfreq <= SIZE_MAX / (size_t)spectrum_capacity / sizeof(float)) {
+            spectrum_matrix = malloc((size_t)grid.nfreq * (size_t)spectrum_capacity * sizeof(float));
+        }
+        if (!spectrum_matrix) {
+            fprintf(stderr, "Failed to allocate prewhitened spectrum matrix for %s\n", in_file);
+            goto cleanup;
         }
     }
+
+    if (want_grid && !buffer_ensure_power(buffer, (size_t)grid.nfreq + 1U)) {
+        fprintf(stderr, "Failed to allocate power buffer for offloaded target %s\n", in_file);
+        goto cleanup;
+    }
+
+    char stringBuff[64];
+    do {
+        buffer->peaks = candidate_peaks;
+        buffer->nPeaks = 0;
+        if (grid.nfreq > 0U) {
+            if (ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov, want_grid) !=
+                0) {
+                fprintf(stderr, "Offload periodogram failed for %s\n", in_file);
+                goto cleanup;
+            }
+        }
+
+        if (spectrum_prewhiten) {
+            if (spectrum_columns < spectrum_capacity) {
+                capture_spectrum_column(buffer, params, eval_method, grid.use_aov, false, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
+                                        spectrum_matrix, spectrum_columns++);
+            }
+        } else if (params->spectrum) {
+            sdsclear(buffer->spectrum);
+            for (uint32_t i = 0; i < grid.nfreq; ++i) {
+                double freq = grid.fmin + ((double)i * grid.fstep);
+                float magnitude = grid.use_aov ? ((target_statistic(buffer, params) == STATISTIC_BAYES)
+                                                      ? buffer->power[i]
+                                                      : aov_likelihood_from_r2(buffer->power[i], params->nterms, grid.aov_n_eff))
+                                               : correct_ihs_res(buffer->power[i], params->nterms);
+                if (!float_is_finite_bits(magnitude)) magnitude = 0.0f;
+                appendFreq(freq, magnitude, grid.precision, params->outputPeriod, &buffer->spectrum, &stringBuff[0]);
+            }
+        }
+
+        if (!ops->returns_peaks || want_grid) {
+            if (!ops->returns_peaks) {
+                target_scan_power_peaks(buffer, params, &grid);
+            }
+        }
+
+        int candidate_count = (int)buffer->nPeaks;
+        if (grid.use_aov) {
+            aov_sort_peaks(buffer->peaks, candidate_count, buffer, params, grid.df);
+        } else {
+            sortPeaks(buffer->peaks, candidate_count, buffer, params, grid.df);
+        }
+
+        if (!params->prewhiten) break;
+        if (candidate_count <= 0 || selected_count >= params->npeaks) break;
+
+        peak_t selected = buffer->peaks[0];
+        if (selected.p <= 0.0f || !float_is_finite_bits(selected.p)) break;
+
+        eval_result_t prewhiten_result = eval_prewhiten(buffer, params, eval_method, selected.freq);
+        float threshold_stat = prewhiten_result.stat;
+        if (!float_is_finite_bits(threshold_stat) || threshold_stat < params->r2_threshold) break;
+
+        selected_peaks[selected_count++] = selected;
+        refresh_weighted_signal_buffer(buffer, params->epsilon);
+    } while (params->prewhiten && selected_count < params->npeaks);
+
+    if (spectrum_prewhiten && selected_count > 0 && spectrum_columns == (uint32_t)selected_count && spectrum_columns < spectrum_capacity) {
+        if (grid.nfreq > 0U &&
+            ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov, true) != 0) {
+            fprintf(stderr, "Offload final spectrum pass failed for %s\n", in_file);
+            goto cleanup;
+        }
+        capture_spectrum_column(buffer, params, eval_method, grid.use_aov, false, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
+                                spectrum_matrix, spectrum_columns++);
+    }
+
+    if (params->prewhiten) {
+        buffer->peaks = selected_peaks;
+        buffer->nPeaks = (uint32_t)selected_count;
+    }
+
+    target_finalize_output(in_file, label, buffer, params, &grid, batch, spectrum_prewhiten, spectrum_matrix, spectrum_columns, stringBuff);
     free(spectrum_matrix);
     buffer->peaks = peak_base;
     buffer->nPeaks = 0;

@@ -152,19 +152,45 @@ int main(int argc, char *argv[]) {
         if (params.jobs > 0 && nThreads > params.jobs) nThreads = params.jobs;  // keep explicit -j cap
     }
 
-    size_t cache_bytes_per_thread = (nThreads > 1) ? topo_l2_l3_bytes_per_thread(topo, nThreads, use_hwloc_bind) : 0U;
+    int effective_bind_mode = use_hwloc_bind ? params.bind_mode : BIND_FALSE;
+    int planned_workers = nThreads;
+    bool cache_capped = false;
+    if (!single_target && topology_probed && topo) {
+        size_t targetCount = kv_size(params.targets);
+        int cap_jobs = nThreads;
+        if (targetCount > 0U && (size_t)cap_jobs > targetCount) {
+            cap_jobs = (targetCount > INT32_MAX) ? INT32_MAX : (int)targetCount;
+        }
+        batch_role_plan_t preview = batch_plan_roles(topo, &params, NULL, 0, cap_jobs, effective_bind_mode);
+        if (preview.n_workers > 0) {
+            planned_workers = preview.n_workers;
+            cache_capped = preview.cache_capped;
+        }
+        batch_role_plan_free(&preview);
+    }
+
+    size_t cache_bytes_per_thread = (planned_workers > 1) ? topo_l2_l3_bytes_per_thread(topo, planned_workers, use_hwloc_bind) : 0U;
     initialize_nufft_plan(&params, cache_bytes_per_thread);
 
     if (params.debug) {
         if (topology_probed) print_topology_summary(topo);
         print_parameters(&params);
         const char *bind_label = "false (OS scheduling)";
-        if (params.bind_mode == BIND_STRICT) {
+        if (effective_bind_mode == BIND_STRICT) {
             bind_label = "strict (hwloc PU pinning)";
-        } else if (params.bind_mode == BIND_CACHE) {
+        } else if (effective_bind_mode == BIND_CACHE) {
             bind_label = "cache (L3 die affinity)";
         }
         printf("\tEffective bind: %s\n", bind_label);
+        kt_thread_sched_t worker_sched = batch_default_compute_sched(&params);
+        if (worker_sched.policy == KT_POLICY_IDLE) {
+            printf("\tWorker scheduling: SCHED_IDLE\n");
+        } else {
+            printf("\tWorker scheduling: %s (nice %d)\n", kt_sched_policy_name(worker_sched.policy), (int)worker_sched.nice_val);
+        }
+        if (!single_target) {
+            printf("\tBatch workers: %d%s\n", planned_workers, cache_capped ? " (L2+L3 cache-capped)" : "");
+        }
     }
     // Output results
     // for (size_t i = 0; i < kv_size(params.targets); i++) {printf("File: %s\n", kv_A(params.targets, i).path);}
@@ -179,9 +205,10 @@ int main(int argc, char *argv[]) {
             return 1;
         }
         kt_forpool_t *directPool = NULL;
+        kt_thread_sched_t direct_sched = batch_default_compute_sched(&params);
         if (nThreads > 1) {
             if (mode_uses_direct_eval_grid(params.mode)) {
-                directPool = kt_forpool_init(nThreads, params.idle);
+                directPool = kt_forpool_init_ex(nThreads, direct_sched);
             } else if (!mode_uses_direct_gb_grid(params.mode)) {
                 // m0-m4: allocate per-worker buffers for parallel NuFFT/AoV sweep.
                 // Workers only need their frequency slice of the power grid, which is
@@ -206,7 +233,7 @@ int main(int argc, char *argv[]) {
                     }
                 }
                 params.spectrum = saved_spectrum;
-                directPool = kt_forpool_init(nThreads, params.idle);
+                directPool = kt_forpool_init_ex(nThreads, direct_sched);
             }
         }
         process_target(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, directPool);
@@ -276,28 +303,6 @@ int main(int argc, char *argv[]) {
         clock_gettime(CLOCK_MONOTONIC, &params.batch_start_time);
         params.iter_count = 0;
 
-        if (!use_hwloc_bind) {
-            params.nbuffers = nThreads;
-            if (alloc_buffers(&params) != 0) {
-                if (topo) free_topology(topo);
-                free_parameters(&params);
-                return 1;
-            }
-            kt_forpool_t *batchPool = NULL;
-            if (nThreads > 1) {
-                batchPool = kt_forpool_init(nThreads, params.idle);
-            }
-            kt_forpool(batchPool, process_targets, &params, (long)targetCount);
-            for (int i = 0; i < params.nbuffers; i++) {
-                fprint_buffer(params.buffers[i], &params);
-            }
-            int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
-            if (batchPool) kt_forpool_destroy(batchPool);
-            if (topo) free_topology(topo);
-            free_parameters(&params);
-            return io_failed ? 1 : 0;
-        }
-
         bool splitDirectBatch = false;
         if (mode_uses_direct_eval_grid(params.mode) && nThreads > 0) {
             size_t filesPerWorker = (targetCount + (size_t)nThreads - 1U) / (size_t)nThreads;
@@ -313,7 +318,7 @@ int main(int argc, char *argv[]) {
             }
             kt_forpool_t *directPool = NULL;
             if (nThreads > 1) {
-                directPool = kt_forpool_init(nThreads, params.idle);
+                directPool = kt_forpool_init_ex(nThreads, batch_default_compute_sched(&params));
             }
             int permile = (int)targetCount / 1000;
             if (permile == 0) permile = 1;
@@ -345,37 +350,22 @@ int main(int argc, char *argv[]) {
             }
             int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
             if (directPool) kt_forpool_destroy(directPool);
-            free_topology(topo);
+            if (topo) free_topology(topo);
             free_parameters(&params);
             return io_failed ? 1 : 0;
         }
 
-        if (targetCount < (size_t)topo->total_workers) {
-            // Fewer files than total workers: use direct single-pool approach
-            // to avoid empty pools. Re-probe with capped thread count.
-            free_topology(topo);
-            topo = probe_topology((int)(targetCount > INT32_MAX ? INT32_MAX : (long)targetCount));
-            if (!topo) {
-                fprintf(stderr, "Failed to re-probe topology for small batch\n");
-                free_parameters(&params);
-                return 1;
-            }
-            nThreads = topo->total_workers;
-            if (nThreads < 1) nThreads = 1;
-        }
-
-        // L3-aware dispatch: one pool per L3 domain, chunked file distribution
+        // Unified barrier-free persistent worker dispatch (handles both bound and unbound modes)
         clock_gettime(CLOCK_MONOTONIC, &params.batch_start_time);
         params.iter_count = 0;
-        l3_dispatcher_t *disp = l3_dispatcher_create(&params, topo);
+        l3_dispatcher_t *disp = l3_dispatcher_create_ex(&params, topo, effective_bind_mode, nThreads, NULL, 0, NULL);
         if (!disp) {
-            fprintf(stderr, "Failed to create L3 dispatcher\n");
+            fprintf(stderr, "Failed to create batch dispatcher\n");
             if (topo) free_topology(topo);
             free_parameters(&params);
             return 1;
         }
 
-        // Distribute processing of all targets across L3-local pools
         bool dispatch_ok = l3_dispatcher_run(disp);
 
         for (int i = 0; i < params.nbuffers; i++) {
@@ -384,7 +374,7 @@ int main(int argc, char *argv[]) {
 
         int io_failed = __atomic_load_n(&params.io_error, __ATOMIC_RELAXED);
         l3_dispatcher_destroy(disp);
-        free_topology(topo);
+        if (topo) free_topology(topo);
         free_parameters(&params);
 
         return (!dispatch_ok || io_failed) ? 1 : 0;

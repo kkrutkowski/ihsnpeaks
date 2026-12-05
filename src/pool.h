@@ -1,6 +1,7 @@
 #ifndef POOL_H
 #define POOL_H
 
+#include <klib/kthread.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -10,190 +11,669 @@
 
 #include "hwloc_topo.h"
 
-// Forward declarations resolved by inclusion order in main.c:
-//   process_target() is declared before pool.h (via process.h)
+// Forward declarations resolved by inclusion order in main.c / tests:
+//   process_target(), process_target_offload(), offload_backend_ops_t are
+//   declared before pool.h (via process.h).
+
+typedef enum { WORKER_ROLE_COMPUTE = 0, WORKER_ROLE_OFFLOAD = 1, WORKER_ROLE_COMPUTE_SPARE = 2 } worker_role_t;
+
+typedef struct {
+    int device_id;
+    int numa_node_idx;
+    int recommended_streams;
+    bool is_discrete;
+    bool has_fp16;
+    bool supports_gpu_peak_scan;
+} offload_device_desc_t;
+
+typedef struct {
+    worker_role_t role;
+    kt_thread_sched_t sched;
+    int pool_idx;
+    int numa_node_idx;
+    int core_idx;
+    int os_pu_index;
+    int bind_mode;
+    int offload_device_id;
+} worker_plan_t;
+
+typedef struct {
+    worker_plan_t* workers;
+    int n_workers;
+    int n_compute;
+    int n_offload;
+    int n_spare;
+    bool cache_capped;
+} batch_role_plan_t;
+
+static inline const char* worker_role_name(worker_role_t role) {
+    switch (role) {
+        case WORKER_ROLE_COMPUTE:
+            return "COMPUTE";
+        case WORKER_ROLE_OFFLOAD:
+            return "OFFLOAD";
+        case WORKER_ROLE_COMPUTE_SPARE:
+            return "COMPUTE_SPARE";
+    }
+    return "UNKNOWN";
+}
+
+static inline void batch_role_plan_free(batch_role_plan_t* plan) {
+    if (!plan) return;
+    free(plan->workers);
+    plan->workers = NULL;
+    plan->n_workers = 0;
+    plan->n_compute = 0;
+    plan->n_offload = 0;
+    plan->n_spare = 0;
+    plan->cache_capped = false;
+}
+
+/* Estimate L2+L3 cache-safe worker cap for a single L3 domain.
+ * Only applied in auto-jobs mode (params->jobs == 0); explicit -j always wins. */
+static inline int batch_domain_cache_worker_cap(const topo_config_t* topo, int pool_idx, const parameters* params) {
+    if (!topo || !params || pool_idx < 0 || pool_idx >= topo->num_pools) return 1;
+    const l3_domain_t* dom = &topo->domains[pool_idx];
+    int max_pus = dom->num_pus > 0 ? dom->num_pus : 1;
+    if (params->jobs > 0) return max_pus;
+
+    size_t dom_cache = topo_domain_cache_bytes(topo, pool_idx);
+    if (dom_cache == 0U || dom->num_cores <= 0 || params->avgLen == 0U) return max_pus;
+
+    size_t bytes_per_pt = (params->mode > 0) ? 60U : 20U;
+    size_t ws = (size_t)params->avgLen * bytes_per_pt;
+    if (ws == 0U || ws * (size_t)max_pus <= dom_cache) return max_pus;
+
+    int fit = (int)(dom_cache / ws);
+    int floor_cap = dom->num_cores / 2;
+    if (floor_cap < 1) floor_cap = 1;
+    if (fit < floor_cap) fit = floor_cap;
+    if (ws * (size_t)dom->num_cores >= dom_cache && fit > dom->num_cores) {
+        fit = dom->num_cores;
+    }
+    if (fit > max_pus) fit = max_pus;
+    return fit;
+}
+
+/* Workload-adaptive decision for enabling SCHED_IDLE spare CPU workers
+ * alongside discrete GPU offload workers on the same NUMA node. */
+static inline bool batch_workload_wants_spares(const parameters* params, const offload_device_desc_t* dev) {
+    if (!params || !dev || !dev->is_discrete || params->idle) return false;
+    if (params->mode > 0 && params->avgLen >= 20000U) return false;
+    uint64_t terms = (params->nterms > 0) ? (uint64_t)params->nterms : 1ULL;
+    uint64_t grid_work = (uint64_t)params->maxFreqCount * terms;
+    uint64_t heavy_threshold = params_may_use_aov(params) ? 350000ULL : 1000000ULL;
+    return grid_work >= heavy_threshold;
+}
+
+static inline kt_thread_sched_t batch_default_compute_sched(const parameters* params) {
+    return (params && params->idle) ? kt_sched_idle() : kt_sched_batch(KT_NICE_19);
+}
+
+static inline kt_thread_sched_t batch_offload_sched(const parameters* params, int local_ndevs, int local_spares) {
+    if (params && params->idle) return kt_sched_idle();
+    if (local_ndevs > 1) return kt_sched_other(KT_NICE_4);
+    if (local_spares > 0) return kt_sched_other(KT_NICE_9);
+    return kt_sched_other(KT_NICE_14);
+}
+
+static bool batch_plan_append(batch_role_plan_t* plan, int* cap, const worker_plan_t* wp) {
+    if (plan->n_workers >= *cap) {
+        int new_cap = (*cap > 0) ? (*cap * 2) : 16;
+        worker_plan_t* next = (worker_plan_t*)realloc(plan->workers, (size_t)new_cap * sizeof(worker_plan_t));
+        if (!next) return false;
+        plan->workers = next;
+        *cap = new_cap;
+    }
+    plan->workers[plan->n_workers++] = *wp;
+    if (wp->role == WORKER_ROLE_COMPUTE) {
+        plan->n_compute++;
+    } else if (wp->role == WORKER_ROLE_OFFLOAD) {
+        plan->n_offload++;
+    } else if (wp->role == WORKER_ROLE_COMPUTE_SPARE) {
+        plan->n_spare++;
+    }
+    return true;
+}
+
+static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const parameters* params, const offload_device_desc_t* devs, int ndevs, int effective_jobs,
+                                          int bind_mode) {
+    batch_role_plan_t plan;
+    memset(&plan, 0, sizeof(plan));
+    if (!params) return plan;
+
+    // Hard mode gate: m3-m6 never support partial offloading.
+    bool offload_allowed = (devs != NULL && ndevs > 0 && params->mode <= 2);
+    if (!offload_allowed) {
+        devs = NULL;
+        ndevs = 0;
+    }
+
+    int cap = 0;
+
+    // Case 1: No hwloc topology (e.g. -b false).
+    if (!topo || topo->num_pools <= 0) {
+        int total = (effective_jobs > 0) ? effective_jobs : 1;
+        if (ndevs == 0) {
+            kt_thread_sched_t sched = batch_default_compute_sched(params);
+            for (int i = 0; i < total; i++) {
+                worker_plan_t wp = {
+                    .role = WORKER_ROLE_COMPUTE,
+                    .sched = sched,
+                    .pool_idx = 0,
+                    .numa_node_idx = 0,
+                    .core_idx = -1,
+                    .os_pu_index = -1,
+                    .bind_mode = BIND_FALSE,
+                    .offload_device_id = -1,
+                };
+                if (!batch_plan_append(&plan, &cap, &wp)) {
+                    batch_role_plan_free(&plan);
+                    return plan;
+                }
+            }
+            return plan;
+        }
+
+        int total_streams = 0;
+        for (int g = 0; g < ndevs; g++) {
+            total_streams += (devs[g].recommended_streams > 0) ? devs[g].recommended_streams : 8;
+        }
+        int mult = (params->mode == 0) ? 1 : 2;
+        int k_offload = total_streams * mult;
+        if (k_offload > total) k_offload = total;
+        if (k_offload < 1) k_offload = 1;
+        kt_thread_sched_t off_sched = batch_offload_sched(params, ndevs, 0);
+        for (int i = 0; i < k_offload; i++) {
+            const offload_device_desc_t* dev = &devs[i % ndevs];
+            worker_plan_t wp = {
+                .role = WORKER_ROLE_OFFLOAD,
+                .sched = off_sched,
+                .pool_idx = 0,
+                .numa_node_idx = dev->numa_node_idx >= 0 ? dev->numa_node_idx : 0,
+                .core_idx = -1,
+                .os_pu_index = -1,
+                .bind_mode = BIND_FALSE,
+                .offload_device_id = dev->device_id,
+            };
+            if (!batch_plan_append(&plan, &cap, &wp)) {
+                batch_role_plan_free(&plan);
+                return plan;
+            }
+        }
+        return plan;
+    }
+
+    // Case 2: Topology-aware planning (NUMA + L3 + L2 cache cap + SMT isolation).
+    int dom_cap[MAX_L3_POOLS];
+    int total_cap = 0;
+    for (int p = 0; p < topo->num_pools; p++) {
+        int base = topo->threads_per_pool[p];
+        if (base <= 0) base = topo->domains[p].num_pus;
+        if (topo->all_bindings_count[p] > 0 && base > topo->all_bindings_count[p]) {
+            base = topo->all_bindings_count[p];
+        }
+        int ccap = batch_domain_cache_worker_cap(topo, p, params);
+        if (ccap < base) {
+            base = ccap;
+            plan.cache_capped = true;
+        }
+        dom_cap[p] = base > 0 ? base : 0;
+        total_cap += dom_cap[p];
+    }
+
+    // Apply effective_jobs upper bound (e.g. -j or small targetCount).
+    if (effective_jobs > 0 && total_cap > effective_jobs) {
+        while (total_cap > effective_jobs) {
+            int max_p = -1;
+            int max_v = 0;
+            for (int p = 0; p < topo->num_pools; p++) {
+                if (dom_cap[p] > max_v) {
+                    max_v = dom_cap[p];
+                    max_p = p;
+                }
+            }
+            if (max_p < 0 || max_v <= 0) break;
+            dom_cap[max_p]--;
+            total_cap--;
+        }
+    }
+
+    if (total_cap <= 0) {
+        // Fallback: at least 1 worker on domain 0.
+        dom_cap[0] = 1;
+        total_cap = 1;
+    }
+
+    // Pure CPU mode (ndevs == 0 or mode >= 3).
+    if (ndevs == 0) {
+        kt_thread_sched_t sched = batch_default_compute_sched(params);
+        for (int p = 0; p < topo->num_pools; p++) {
+            const l3_domain_t* dom = &topo->domains[p];
+            for (int w = 0; w < dom_cap[p]; w++) {
+                int os_pu = -1;
+                int core_idx = -1;
+                if (topo->all_bindings[p] && w < topo->all_bindings_count[p]) {
+                    os_pu = topo->all_bindings[p][w].os_pu_index;
+                    core_idx = topo->all_bindings[p][w].core_idx;
+                } else if (w < dom->phase1_count) {
+                    os_pu = dom->phase1[w].os_pu_index;
+                    core_idx = dom->phase1[w].core_idx;
+                }
+                worker_plan_t wp = {
+                    .role = WORKER_ROLE_COMPUTE,
+                    .sched = sched,
+                    .pool_idx = p,
+                    .numa_node_idx = dom->numa_node_idx,
+                    .core_idx = core_idx,
+                    .os_pu_index = os_pu,
+                    .bind_mode = bind_mode,
+                    .offload_device_id = -1,
+                };
+                if (!batch_plan_append(&plan, &cap, &wp)) {
+                    batch_role_plan_free(&plan);
+                    return plan;
+                }
+            }
+        }
+        return plan;
+    }
+
+    // Offload-enabled mode (m0-m2): plan per NUMA node.
+    int n_numa = topo->num_numa_nodes > 0 ? topo->num_numa_nodes : 1;
+    if (n_numa > MAX_NUMA_NODES) n_numa = MAX_NUMA_NODES;
+
+    for (int n = 0; n < n_numa; n++) {
+        // Collect local devices on NUMA node n.
+        const offload_device_desc_t* local_devs[32];
+        int local_ndevs = 0;
+        for (int g = 0; g < ndevs && local_ndevs < 32; g++) {
+            int dev_numa = devs[g].numa_node_idx;
+            if (dev_numa < 0 || dev_numa >= n_numa) dev_numa = 0;
+            if (dev_numa == n) {
+                local_devs[local_ndevs++] = &devs[g];
+            }
+        }
+
+        // Collect local L3 domains on NUMA node n.
+        int local_doms[MAX_L3_POOLS];
+        int n_local_doms = 0;
+        int local_budget = 0;
+        int local_phys_budget = 0;
+        for (int p = 0; p < topo->num_pools; p++) {
+            int d_numa = topo->domains[p].numa_node_idx;
+            if (d_numa < 0 || d_numa >= n_numa) d_numa = 0;
+            if (d_numa == n && dom_cap[p] > 0) {
+                local_doms[n_local_doms++] = p;
+                local_budget += dom_cap[p];
+                int p1 = topo->domains[p].phase1_count;
+                local_phys_budget += (dom_cap[p] < p1) ? dom_cap[p] : p1;
+            }
+        }
+        if (n_local_doms == 0 || local_budget <= 0) continue;
+
+        // Remote NUMA node (no local GPU): full CPU compute pool.
+        if (local_ndevs == 0) {
+            kt_thread_sched_t sched = batch_default_compute_sched(params);
+            for (int di = 0; di < n_local_doms; di++) {
+                int p = local_doms[di];
+                const l3_domain_t* dom = &topo->domains[p];
+                for (int w = 0; w < dom_cap[p]; w++) {
+                    int os_pu = -1;
+                    int core_idx = -1;
+                    if (topo->all_bindings[p] && w < topo->all_bindings_count[p]) {
+                        os_pu = topo->all_bindings[p][w].os_pu_index;
+                        core_idx = topo->all_bindings[p][w].core_idx;
+                    } else if (w < dom->phase1_count) {
+                        os_pu = dom->phase1[w].os_pu_index;
+                        core_idx = dom->phase1[w].core_idx;
+                    }
+                    worker_plan_t wp = {
+                        .role = WORKER_ROLE_COMPUTE,
+                        .sched = sched,
+                        .pool_idx = p,
+                        .numa_node_idx = n,
+                        .core_idx = core_idx,
+                        .os_pu_index = os_pu,
+                        .bind_mode = bind_mode,
+                        .offload_device_id = -1,
+                    };
+                    if (!batch_plan_append(&plan, &cap, &wp)) {
+                        batch_role_plan_free(&plan);
+                        return plan;
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Local NUMA node with 1+ GPUs.
+        bool all_discrete = true;
+        bool wants_spares = false;
+        int total_streams = 0;
+        for (int g = 0; g < local_ndevs; g++) {
+            if (!local_devs[g]->is_discrete) all_discrete = false;
+            if (batch_workload_wants_spares(params, local_devs[g])) wants_spares = true;
+            total_streams += (local_devs[g]->recommended_streams > 0) ? local_devs[g]->recommended_streams : 8;
+        }
+        if (!all_discrete) wants_spares = false;
+
+        int k_offload = 0;
+        if (wants_spares) {
+            k_offload = total_streams;
+            if (k_offload > local_budget) k_offload = local_budget;
+            if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
+        } else {
+            int mult = (params->mode == 0) ? 1 : 2;
+            k_offload = total_streams * mult;
+            if (k_offload > local_budget) k_offload = local_budget;
+        }
+        if (k_offload < 1) k_offload = 1;
+
+        // Track phase1 physical core usage per domain to guarantee zero SMT
+        // sibling overlap between WORKER_ROLE_OFFLOAD and WORKER_ROLE_COMPUTE_SPARE.
+        bool core_used_by_offload[MAX_L3_POOLS][MAX_CORES_PER_POOL];
+        memset(core_used_by_offload, 0, sizeof(core_used_by_offload));
+        int dom_used[MAX_L3_POOLS];
+        memset(dom_used, 0, sizeof(dom_used));
+
+        // First determine how many disjoint physical cores remain for spares.
+        // Assign offload workers round-robin across local domains' phase1 cores first.
+        int off_start_idx = plan.n_workers;
+        int placed_offload = 0;
+        int p1_cursor[MAX_L3_POOLS];
+        int p2_cursor[MAX_L3_POOLS];
+        memset(p1_cursor, 0, sizeof(p1_cursor));
+        memset(p2_cursor, 0, sizeof(p2_cursor));
+
+        // Pass 1: place offload workers on phase1 physical cores.
+        bool progress = true;
+        while (placed_offload < k_offload && progress) {
+            progress = false;
+            for (int di = 0; di < n_local_doms && placed_offload < k_offload; di++) {
+                int p = local_doms[di];
+                const l3_domain_t* dom = &topo->domains[p];
+                if (dom_used[p] >= dom_cap[p]) continue;
+                if (p1_cursor[p] < dom->phase1_count) {
+                    const pu_binding_t* b = &dom->phase1[p1_cursor[p]++];
+                    const offload_device_desc_t* dev = local_devs[placed_offload % local_ndevs];
+                    worker_plan_t wp = {
+                        .role = WORKER_ROLE_OFFLOAD,
+                        .sched = kt_sched_other(KT_NICE_14),  // finalized below once local_spares is known
+                        .pool_idx = p,
+                        .numa_node_idx = n,
+                        .core_idx = b->core_idx,
+                        .os_pu_index = b->os_pu_index,
+                        .bind_mode = bind_mode,
+                        .offload_device_id = dev->device_id,
+                    };
+                    if (!batch_plan_append(&plan, &cap, &wp)) {
+                        batch_role_plan_free(&plan);
+                        return plan;
+                    }
+                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL) {
+                        core_used_by_offload[p][b->core_idx] = true;
+                    }
+                    dom_used[p]++;
+                    placed_offload++;
+                    progress = true;
+                }
+            }
+        }
+
+        // Pass 2: if !wants_spares and offload still needs more slots, spill into phase2.
+        progress = true;
+        while (!wants_spares && placed_offload < k_offload && progress) {
+            progress = false;
+            for (int di = 0; di < n_local_doms && placed_offload < k_offload; di++) {
+                int p = local_doms[di];
+                const l3_domain_t* dom = &topo->domains[p];
+                if (dom_used[p] >= dom_cap[p]) continue;
+                if (p2_cursor[p] < dom->phase2_count) {
+                    const pu_binding_t* b = &dom->phase2[p2_cursor[p]++];
+                    const offload_device_desc_t* dev = local_devs[placed_offload % local_ndevs];
+                    worker_plan_t wp = {
+                        .role = WORKER_ROLE_OFFLOAD,
+                        .sched = kt_sched_other(KT_NICE_14),
+                        .pool_idx = p,
+                        .numa_node_idx = n,
+                        .core_idx = b->core_idx,
+                        .os_pu_index = b->os_pu_index,
+                        .bind_mode = bind_mode,
+                        .offload_device_id = dev->device_id,
+                    };
+                    if (!batch_plan_append(&plan, &cap, &wp)) {
+                        batch_role_plan_free(&plan);
+                        return plan;
+                    }
+                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL) {
+                        core_used_by_offload[p][b->core_idx] = true;
+                    }
+                    dom_used[p]++;
+                    placed_offload++;
+                    progress = true;
+                }
+            }
+        }
+
+        // Pass 3: place WORKER_ROLE_COMPUTE_SPARE strictly on disjoint physical cores.
+        int local_spares = 0;
+        if (wants_spares && !params->idle) {
+            for (int di = 0; di < n_local_doms; di++) {
+                int p = local_doms[di];
+                const l3_domain_t* dom = &topo->domains[p];
+                while (p1_cursor[p] < dom->phase1_count && dom_used[p] < dom_cap[p]) {
+                    const pu_binding_t* b = &dom->phase1[p1_cursor[p]++];
+                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
+                        continue;
+                    }
+                    worker_plan_t wp = {
+                        .role = WORKER_ROLE_COMPUTE_SPARE,
+                        .sched = kt_sched_idle(),
+                        .pool_idx = p,
+                        .numa_node_idx = n,
+                        .core_idx = b->core_idx,
+                        .os_pu_index = b->os_pu_index,
+                        .bind_mode = bind_mode,
+                        .offload_device_id = -1,
+                    };
+                    if (!batch_plan_append(&plan, &cap, &wp)) {
+                        batch_role_plan_free(&plan);
+                        return plan;
+                    }
+                    dom_used[p]++;
+                    local_spares++;
+                }
+            }
+        }
+
+        // Finalize offload scheduling policy now that local_spares is known.
+        kt_thread_sched_t final_off_sched = batch_offload_sched(params, local_ndevs, local_spares);
+        for (int i = off_start_idx; i < off_start_idx + placed_offload; i++) {
+            plan.workers[i].sched = final_off_sched;
+        }
+    }
+
+    return plan;
+}
+
+/* ============================================================================
+ * Barrier-free persistent worker dispatcher
+ * ============================================================================ */
 
 typedef struct l3_dispatcher l3_dispatcher_t;
 
 typedef struct {
-    int pool_idx;
-    int n_workers;
-    parameters* params;
-    topo_config_t* topo;
-    kt_forpool_t* pool;
-    buffer_t** buffers;  // points into params->buffers[buffer_offset..]
-    int buffer_offset;
-    bool* worker_bound;  // [n_workers] lazy binding flags
-    long chunk_offset;   // current chunk start (set by pool manager before each kt_forpool call)
+    int worker_idx;
+    worker_plan_t plan;
+    pthread_t thread;
+    buffer_t* buffer;
     l3_dispatcher_t* disp;
-} pool_context_t;
+} l3_worker_t;
 
 struct l3_dispatcher {
-    int num_pools;
-    pool_context_t pools[MAX_L3_POOLS];
-    volatile long next_chunk;
-    long chunk_size;
+    batch_role_plan_t plan;
+    l3_worker_t* workers;
+    int n_workers;
     long total_files;
-    pthread_t managers[MAX_L3_POOLS];
-    topo_config_t* topo;
+    long next_target;
+    parameters* params;
+    const topo_config_t* topo;
+    const offload_backend_ops_t* offload_ops;
     int failed;
+    bool silent_progress;
 };
 
 static void l3_dispatcher_destroy(l3_dispatcher_t* d);
 
-// Pool worker callback: lazy-bind to PU, allocate buffer, process file.
-static void pool_process_targets(void* data, long i, int thread_id) {
-    pool_context_t* ctx = (pool_context_t*)data;
+static void* l3_worker_main(void* arg) {
+    l3_worker_t* w = (l3_worker_t*)arg;
+    l3_dispatcher_t* d = w->disp;
 
-    if (__atomic_load_n(&ctx->disp->failed, __ATOMIC_RELAXED)) return;
+    // 1. Apply per-thread scheduling policy and nice level.
+    kt_apply_thread_sched(w->plan.sched);
 
-    if (!ctx->worker_bound[thread_id]) {
-        if (ctx->params->bind_mode == BIND_STRICT) {
-            bind_thread_pu(ctx->topo, ctx->pool_idx, thread_id);
-        } else {
-            bind_thread_l3_domain(ctx->topo, ctx->pool_idx);
+    // 2. Apply CPU/L3/NUMA affinity before first-touch allocation.
+    if (d->topo != NULL) {
+        if (w->plan.bind_mode == BIND_STRICT && w->plan.os_pu_index >= 0) {
+            bind_thread_os_pu(d->topo, w->plan.os_pu_index);
+        } else if (w->plan.bind_mode == BIND_CACHE && w->plan.pool_idx >= 0) {
+            bind_thread_l3_domain(d->topo, w->plan.pool_idx);
+        } else if (w->plan.role == WORKER_ROLE_OFFLOAD && d->topo->num_numa_nodes > 1 && w->plan.numa_node_idx >= 0) {
+            bind_thread_numa_domain(d->topo, w->plan.numa_node_idx);
         }
-        if (!ctx->buffers[thread_id]->allocated) {
-            if (alloc_buffer(ctx->buffers[thread_id], ctx->params) != 0) {
-                fprintf(stderr, "Failed to allocate worker buffer in pool %d thread %d\n", ctx->pool_idx, thread_id);
-                __atomic_store_n(&ctx->disp->failed, 1, __ATOMIC_RELAXED);
-                return;
-            }
-        }
-        ctx->worker_bound[thread_id] = true;
     }
 
-    long global_i = ctx->chunk_offset + i;
-    process_target(kv_A(ctx->params->targets, global_i).path, kv_A(ctx->params->targets, global_i).label, ctx->buffers[thread_id], ctx->params, true, NULL);
-
-    int total = (int)ctx->disp->total_files;
-    int permile = total / 1000;
-    if (permile == 0) permile = 1;
-    int current = __sync_add_and_fetch(&ctx->params->iter_count, 1);
-    if (current % permile == 0 || current >= total) {
-        float progress = (float)current * 100.0f / (float)total;
-        double elapsed = elapsed_seconds_since(&ctx->params->batch_start_time);
-        char time_buf[64];
-        if (elapsed > 0.001 && current > 0) {
-            double remaining_sec = (double)(total - current) * elapsed / (double)current;
-            format_time_remaining(remaining_sec, time_buf, sizeof(time_buf));
-        } else {
-            snprintf(time_buf, sizeof(time_buf), "calculating...");
-        }
-        printf("\rComputation in progress: %.1f%% complete | %s%s", progress, time_buf, current >= total ? "\n" : "");
-        fflush(stdout);
-    }
-}
-
-static void* pool_manager_thread(void* arg) {
-    pool_context_t* ctx = (pool_context_t*)arg;
-    l3_dispatcher_t* d = ctx->disp;
-
-    for (;;) {
-        long chunk_idx = __sync_fetch_and_add(&d->next_chunk, 1L);
-        long start = chunk_idx * d->chunk_size;
-        if (start >= d->total_files) break;
-
-        long count = d->chunk_size;
-        if (start + count > d->total_files) count = d->total_files - start;
-
-        ctx->chunk_offset = start;
-        kt_forpool(ctx->pool, pool_process_targets, ctx, count);
-    }
-    return NULL;
-}
-
-static l3_dispatcher_t* l3_dispatcher_create(parameters* params, topo_config_t* topo) {
-    l3_dispatcher_t* d = (l3_dispatcher_t*)calloc(1, sizeof(l3_dispatcher_t));
-    if (!d) return NULL;
-    d->total_files = (long)kv_size(params->targets);
-    d->chunk_size = topo->chunk_size;
-    d->next_chunk = 0;
-    d->topo = topo;
-
-    // Allocate a flat buffer array covering all pool workers.
-    // params->buffers is populated so the existing fprint_buffer loop works unchanged.
-    params->nbuffers = topo->total_workers;
-    params->buffers = (buffer_t**)calloc((size_t)topo->total_workers, sizeof(buffer_t*));
-    if (!params->buffers) {
-        free(d);
-        return NULL;
-    }
-    for (int i = 0; i < topo->total_workers; i++) {
-        params->buffers[i] = (buffer_t*)calloc(1, sizeof(buffer_t));
-        if (!params->buffers[i]) {
-            free(d);
+    // 3. First-touch per-worker buffer allocation on local NUMA node.
+    if (!w->buffer->allocated) {
+        if (alloc_buffer(w->buffer, d->params) != 0) {
+            fprintf(stderr, "Failed to allocate worker buffer for worker %d (pool %d)\n", w->worker_idx, w->plan.pool_idx);
+            __atomic_store_n(&d->failed, 1, __ATOMIC_RELAXED);
             return NULL;
         }
     }
 
-    int running_offset = 0;
-    pool_context_t* failed_ctx = NULL;
-    d->num_pools = 0;
-    for (int p = 0; p < topo->num_pools; p++) {
-        if (topo->threads_per_pool[p] == 0) continue;
-        pool_context_t* ctx = &d->pools[d->num_pools];
-        ctx->pool_idx = p;
-        ctx->n_workers = topo->threads_per_pool[p];
-        ctx->params = params;
-        ctx->topo = topo;
-        ctx->disp = d;
-        ctx->buffer_offset = running_offset;
-        ctx->buffers = &params->buffers[running_offset];
-        ctx->worker_bound = (bool*)calloc((size_t)ctx->n_workers, sizeof(bool));
-        ctx->chunk_offset = 0;
-        ctx->pool = NULL;
+    // 4. Barrier-free atomic work pull loop.
+    for (;;) {
+        if (__atomic_load_n(&d->failed, __ATOMIC_RELAXED)) break;
+        long idx = __atomic_fetch_add(&d->next_target, 1L, __ATOMIC_RELAXED);
+        if (idx >= d->total_files) break;
 
-        if (!ctx->worker_bound) {
-            failed_ctx = ctx;
-            break;
+        const char* path = kv_A(d->params->targets, idx).path;
+        const char* label = kv_A(d->params->targets, idx).label;
+        if (w->plan.role == WORKER_ROLE_OFFLOAD && d->offload_ops != NULL) {
+            process_target_offload(path, label, w->buffer, d->params, true, d->offload_ops, w->plan.offload_device_id);
+        } else {
+            process_target(path, label, w->buffer, d->params, true, NULL);
         }
-        if (ctx->n_workers > 1) {
-            ctx->pool = (kt_forpool_t*)kt_forpool_init(ctx->n_workers, params->idle);
-            if (!ctx->pool) {
-                failed_ctx = ctx;
-                break;
+
+        if (!d->silent_progress) {
+            int total = (int)d->total_files;
+            int permile = total / 1000;
+            if (permile == 0) permile = 1;
+            int current = __atomic_add_fetch(&d->params->iter_count, 1, __ATOMIC_RELAXED);
+            if (current % permile == 0 || current >= total) {
+                float progress = (float)current * 100.0f / (float)total;
+                double elapsed = elapsed_seconds_since(&d->params->batch_start_time);
+                char time_buf[64];
+                if (elapsed > 0.001 && current > 0) {
+                    double remaining_sec = (double)(total - current) * elapsed / (double)current;
+                    format_time_remaining(remaining_sec, time_buf, sizeof(time_buf));
+                } else {
+                    snprintf(time_buf, sizeof(time_buf), "calculating...");
+                }
+                printf("\rComputation in progress: %.1f%% complete | %s%s", progress, time_buf, current >= total ? "\n" : "");
+                fflush(stdout);
             }
         }
-        running_offset += ctx->n_workers;
-        d->num_pools++;
     }
+    return NULL;
+}
 
-    if (failed_ctx) {
-        if (failed_ctx->pool) kt_forpool_destroy(failed_ctx->pool);
-        free(failed_ctx->worker_bound);
+static l3_dispatcher_t* l3_dispatcher_create_ex(parameters* params, const topo_config_t* topo, int bind_mode, int effective_jobs,
+                                                const offload_device_desc_t* devs, int ndevs, const offload_backend_ops_t* offload_ops) {
+    if (!params) return NULL;
+    l3_dispatcher_t* d = (l3_dispatcher_t*)calloc(1, sizeof(l3_dispatcher_t));
+    if (!d) return NULL;
+
+    d->total_files = (long)kv_size(params->targets);
+    d->next_target = 0;
+    d->params = params;
+    d->topo = topo;
+    d->offload_ops = offload_ops;
+    d->failed = 0;
+    d->silent_progress = false;
+
+    int job_cap = effective_jobs;
+    if (d->total_files > 0 && (job_cap <= 0 || (long)job_cap > d->total_files)) {
+        job_cap = (d->total_files > INT32_MAX) ? INT32_MAX : (int)d->total_files;
+    }
+    if (job_cap < 1) job_cap = 1;
+
+    d->plan = batch_plan_roles(topo, params, devs, ndevs, job_cap, bind_mode);
+    if (d->plan.n_workers <= 0 || !d->plan.workers) {
         l3_dispatcher_destroy(d);
         return NULL;
     }
+
+    d->n_workers = d->plan.n_workers;
+    d->workers = (l3_worker_t*)calloc((size_t)d->n_workers, sizeof(l3_worker_t));
+    if (!d->workers) {
+        l3_dispatcher_destroy(d);
+        return NULL;
+    }
+
+    // Allocate a flat buffer array covering all persistent workers.
+    // params->buffers is populated so the existing fprint_buffer loop works unchanged.
+    params->nbuffers = d->n_workers;
+    params->buffers = (buffer_t**)calloc((size_t)d->n_workers, sizeof(buffer_t*));
+    if (!params->buffers) {
+        l3_dispatcher_destroy(d);
+        return NULL;
+    }
+    for (int i = 0; i < d->n_workers; i++) {
+        params->buffers[i] = (buffer_t*)calloc(1, sizeof(buffer_t));
+        if (!params->buffers[i]) {
+            l3_dispatcher_destroy(d);
+            return NULL;
+        }
+        d->workers[i].worker_idx = i;
+        d->workers[i].plan = d->plan.workers[i];
+        d->workers[i].buffer = params->buffers[i];
+        d->workers[i].disp = d;
+    }
+
     return d;
 }
 
+static l3_dispatcher_t* l3_dispatcher_create(parameters* params, const topo_config_t* topo) {
+    int eff_jobs = (topo && topo->total_workers > 0) ? topo->total_workers : 1;
+    return l3_dispatcher_create_ex(params, topo, params ? params->bind_mode : BIND_FALSE, eff_jobs, NULL, 0, NULL);
+}
+
 static bool l3_dispatcher_run(l3_dispatcher_t* d) {
-    // Launch one pool manager pthread per L3 domain
+    if (!d) return false;
     int created = 0;
-    for (int p = 0; p < d->num_pools; p++) {
-        int rc = pthread_create(&d->managers[p], NULL, pool_manager_thread, &d->pools[p]);
+    for (int i = 0; i < d->n_workers; i++) {
+        int rc = pthread_create(&d->workers[i].thread, NULL, l3_worker_main, &d->workers[i]);
         if (rc != 0) {
-            fprintf(stderr, "pthread_create (pool manager %d): %s\n", p, strerror(rc));
+            fprintf(stderr, "pthread_create (worker %d): %s\n", i, strerror(rc));
             __atomic_store_n(&d->failed, 1, __ATOMIC_RELAXED);
             break;
         }
         created++;
     }
-    for (int p = 0; p < created; p++) {
-        pthread_join(d->managers[p], NULL);
+    for (int i = 0; i < created; i++) {
+        pthread_join(d->workers[i].thread, NULL);
     }
     return __atomic_load_n(&d->failed, __ATOMIC_RELAXED) == 0;
 }
 
 static void l3_dispatcher_destroy(l3_dispatcher_t* d) {
     if (!d) return;
-    for (int p = 0; p < d->num_pools; p++) {
-        pool_context_t* ctx = &d->pools[p];
-        if (ctx->pool) kt_forpool_destroy(ctx->pool);
-        free(ctx->worker_bound);
-        ctx->worker_bound = NULL;
-    }
+    free(d->workers);
+    d->workers = NULL;
+    batch_role_plan_free(&d->plan);
     free(d);
 }
 

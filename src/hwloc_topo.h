@@ -18,6 +18,9 @@
 #ifndef MAX_L3_POOLS
 #    define MAX_L3_POOLS 16
 #endif
+#ifndef MAX_NUMA_NODES
+#    define MAX_NUMA_NODES 16
+#endif
 #define MAX_CORES_PER_POOL 128
 #define MAX_SMT_PER_CORE 8
 
@@ -31,9 +34,13 @@ typedef struct {
 
 typedef struct {
     int domain_idx;
+    int numa_node_idx;
+    int numa_os_index;
     int num_cores;
     int num_pus;
     int smt_per_core;
+    size_t l3_cache_bytes;
+    size_t l2_cache_bytes_total;
     pu_binding_t phase1[MAX_CORES_PER_POOL];
     int phase1_count;
     pu_binding_t phase2[MAX_CORES_PER_POOL * (MAX_SMT_PER_CORE - 1)];
@@ -52,10 +59,13 @@ typedef struct topo_config {
     int total_cores;
     int total_physical_pus;
     int num_numa_nodes;
+    int numa_os_indices[MAX_NUMA_NODES];
     int l3_depth;
     int chunk_size;
     hwloc_topology_t topo;
 } topo_config_t;
+
+static size_t hwloc_sum_cache_bytes_covering(hwloc_topology_t topo, hwloc_obj_type_t type, hwloc_const_cpuset_t active_set);
 
 static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
     int l3_depth = hwloc_get_type_depth(topology, HWLOC_OBJ_L3CACHE);
@@ -70,17 +80,33 @@ static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
     cfg->l3_depth = l3_depth;
 
     int numa_depth = hwloc_get_type_depth(topology, HWLOC_OBJ_NUMANODE);
-    cfg->num_numa_nodes = (numa_depth >= 0) ? hwloc_get_nbobjs_by_depth(topology, numa_depth) : 1;
-    if (cfg->num_numa_nodes < 1) cfg->num_numa_nodes = 1;
+    int raw_numa = (numa_depth >= 0) ? hwloc_get_nbobjs_by_depth(topology, numa_depth) : 0;
+    cfg->num_numa_nodes = raw_numa > 0 ? (raw_numa > MAX_NUMA_NODES ? MAX_NUMA_NODES : raw_numa) : 1;
+    for (int n = 0; n < cfg->num_numa_nodes; n++) {
+        if (raw_numa > 0 && numa_depth >= 0) {
+            hwloc_obj_t nobj = hwloc_get_obj_by_depth(topology, numa_depth, (unsigned)n);
+            cfg->numa_os_indices[n] = nobj ? (int)nobj->os_index : n;
+        } else {
+            cfg->numa_os_indices[n] = 0;
+        }
+    }
 
     for (int d = 0; d < cfg->num_pools; d++) {
         l3_domain_t* dom = &cfg->domains[d];
         dom->domain_idx = d;
+        dom->numa_node_idx = 0;
+        dom->numa_os_index = cfg->numa_os_indices[0];
+        dom->l3_cache_bytes = 0;
+        dom->l2_cache_bytes_total = 0;
 
         hwloc_cpuset_t search_set = NULL;
+        hwloc_obj_t l3_obj = NULL;
         if (!synthetic_single) {
-            hwloc_obj_t l3_obj = hwloc_get_obj_by_depth(topology, l3_depth, (unsigned)d);
-            if (l3_obj) search_set = l3_obj->cpuset;
+            l3_obj = hwloc_get_obj_by_depth(topology, l3_depth, (unsigned)d);
+            if (l3_obj) {
+                search_set = l3_obj->cpuset;
+                dom->l3_cache_bytes = (size_t)l3_obj->attr->cache.size;
+            }
         } else {
             hwloc_obj_t machine = hwloc_get_obj_by_type(topology, HWLOC_OBJ_MACHINE, 0);
             if (machine) search_set = machine->cpuset;
@@ -92,6 +118,22 @@ static void topo_build_domains(hwloc_topology_t topology, topo_config_t* cfg) {
             dom->phase1_count = 0;
             dom->phase2_count = 0;
             continue;
+        }
+
+        dom->l2_cache_bytes_total = hwloc_sum_cache_bytes_covering(topology, HWLOC_OBJ_L2CACHE, search_set);
+        if (dom->l3_cache_bytes == 0) {
+            dom->l3_cache_bytes = hwloc_sum_cache_bytes_covering(topology, HWLOC_OBJ_L3CACHE, search_set);
+        }
+
+        if (raw_numa > 0 && numa_depth >= 0) {
+            for (int n = 0; n < cfg->num_numa_nodes; n++) {
+                hwloc_obj_t nobj = hwloc_get_obj_by_depth(topology, numa_depth, (unsigned)n);
+                if (nobj && nobj->cpuset && hwloc_bitmap_intersects(nobj->cpuset, search_set)) {
+                    dom->numa_node_idx = n;
+                    dom->numa_os_index = (int)nobj->os_index;
+                    break;
+                }
+            }
         }
 
         dom->num_cores = hwloc_get_nbobjs_inside_cpuset_by_type(topology, search_set, HWLOC_OBJ_CORE);
@@ -276,7 +318,14 @@ static void print_topology_summary(const topo_config_t* cfg) {
 
     for (int d = 0; d < cfg->num_pools; d++) {
         const l3_domain_t* dom = &cfg->domains[d];
-        printf("  Pool %d (L3#%d): %d cores, %d PUs, %d workers\n", d, dom->domain_idx, dom->num_cores, dom->num_pus, cfg->threads_per_pool[d]);
+        size_t l2_l3_mib = (dom->l3_cache_bytes + dom->l2_cache_bytes_total) >> 20;
+        if (cfg->num_numa_nodes > 1) {
+            printf("  Pool %d (L3#%d, NUMA#%d): %d cores, %d PUs, %zu MiB L2+L3, %d workers\n", d, dom->domain_idx, dom->numa_node_idx, dom->num_cores,
+                   dom->num_pus, l2_l3_mib, cfg->threads_per_pool[d]);
+        } else {
+            printf("  Pool %d (L3#%d): %d cores, %d PUs, %zu MiB L2+L3, %d workers\n", d, dom->domain_idx, dom->num_cores, dom->num_pus, l2_l3_mib,
+                   cfg->threads_per_pool[d]);
+        }
         if (cfg->threads_per_pool[d] > 0 && cfg->all_bindings[d]) {
             int show = cfg->threads_per_pool[d] < 8 ? cfg->threads_per_pool[d] : 8;
             printf("    PUs: ");
@@ -342,23 +391,26 @@ static topo_config_t* load_or_probe_topology(bool do_generate, int max_total_thr
     return cfg;
 }
 
-static void bind_thread_pu(const topo_config_t* cfg, int pool_idx, int worker_idx) {
-    if (pool_idx < 0 || pool_idx >= cfg->num_pools) return;
-    if (worker_idx < 0 || worker_idx >= cfg->all_bindings_count[pool_idx] || !cfg->all_bindings[pool_idx]) return;
-
-    const pu_binding_t* b = &cfg->all_bindings[pool_idx][worker_idx];
+static void bind_thread_os_pu(const topo_config_t* cfg, int os_pu_index) {
+    if (!cfg || !cfg->topo || os_pu_index < 0) return;
     hwloc_cpuset_t cpuset = hwloc_bitmap_alloc();
     if (!cpuset) return;
-    hwloc_bitmap_only(cpuset, (unsigned)b->os_pu_index);
+    hwloc_bitmap_only(cpuset, (unsigned)os_pu_index);
 
     if (hwloc_set_cpubind(cfg->topo, cpuset, HWLOC_CPUBIND_THREAD) != 0) {
-        fprintf(stderr, "Warning: cpubind failed for pool %d worker %d (PU %d)\n", pool_idx, worker_idx, b->os_pu_index);
+        fprintf(stderr, "Warning: cpubind failed for PU %d\n", os_pu_index);
     }
     hwloc_bitmap_free(cpuset);
 }
 
+static void bind_thread_pu(const topo_config_t* cfg, int pool_idx, int worker_idx) {
+    if (!cfg || pool_idx < 0 || pool_idx >= cfg->num_pools) return;
+    if (worker_idx < 0 || worker_idx >= cfg->all_bindings_count[pool_idx] || !cfg->all_bindings[pool_idx]) return;
+    bind_thread_os_pu(cfg, cfg->all_bindings[pool_idx][worker_idx].os_pu_index);
+}
+
 static void bind_thread_l3_domain(const topo_config_t* cfg, int pool_idx) {
-    if (pool_idx < 0 || pool_idx >= cfg->num_pools) return;
+    if (!cfg || !cfg->topo || pool_idx < 0 || pool_idx >= cfg->num_pools) return;
 
     hwloc_cpuset_t cpuset = NULL;
     if (cfg->l3_depth >= 0) {
@@ -374,6 +426,59 @@ static void bind_thread_l3_domain(const topo_config_t* cfg, int pool_idx) {
     if (hwloc_set_cpubind(cfg->topo, cpuset, HWLOC_CPUBIND_THREAD) != 0) {
         fprintf(stderr, "Warning: L3-domain cpubind failed for pool %d\n", pool_idx);
     }
+}
+
+static void bind_thread_numa_domain(const topo_config_t* cfg, int numa_node_idx) {
+    if (!cfg || !cfg->topo || numa_node_idx < 0 || numa_node_idx >= cfg->num_numa_nodes) return;
+    hwloc_cpuset_t cpuset = NULL;
+    int numa_depth = hwloc_get_type_depth(cfg->topo, HWLOC_OBJ_NUMANODE);
+    if (numa_depth >= 0) {
+        hwloc_obj_t nobj = hwloc_get_obj_by_depth(cfg->topo, numa_depth, (unsigned)numa_node_idx);
+        if (nobj) cpuset = nobj->cpuset;
+    }
+    if (!cpuset) {
+        hwloc_obj_t machine = hwloc_get_obj_by_type(cfg->topo, HWLOC_OBJ_MACHINE, 0);
+        if (machine) cpuset = machine->cpuset;
+    }
+    if (!cpuset) return;
+
+    if (hwloc_set_cpubind(cfg->topo, cpuset, HWLOC_CPUBIND_THREAD) != 0) {
+        fprintf(stderr, "Warning: NUMA-domain cpubind failed for node %d\n", numa_node_idx);
+    }
+}
+
+static int topo_find_numa_by_os_index(const topo_config_t* cfg, int os_numa_idx) {
+    if (!cfg || cfg->num_numa_nodes <= 1 || os_numa_idx < 0) return 0;
+    for (int n = 0; n < cfg->num_numa_nodes; n++) {
+        if (cfg->numa_os_indices[n] == os_numa_idx) return n;
+    }
+    return 0;
+}
+
+/* Query Linux sysfs for the OS NUMA node of a PCIe device (works even when static
+ * hwloc is compiled with --disable-pci). Returns -1 if unavailable. */
+static int topo_pci_numa_node(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func) {
+#if defined(__linux__)
+    char path[128];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%u/numa_node", domain, bus, dev, func);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return -1;
+    int node = -1;
+    if (fscanf(fp, "%d", &node) != 1) node = -1;
+    fclose(fp);
+    return node;
+#else
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)func;
+    return -1;
+#endif
+}
+
+static size_t topo_domain_cache_bytes(const topo_config_t* cfg, int pool_idx) {
+    if (!cfg || pool_idx < 0 || pool_idx >= cfg->num_pools) return 0U;
+    return cfg->domains[pool_idx].l3_cache_bytes + cfg->domains[pool_idx].l2_cache_bytes_total;
 }
 
 static size_t hwloc_sum_cache_bytes_covering(hwloc_topology_t topo, hwloc_obj_type_t type, hwloc_const_cpuset_t active_set) {
