@@ -2,6 +2,7 @@
 #define POOL_H
 
 #include <klib/kthread.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,9 +22,15 @@ typedef struct {
     int device_id;
     int numa_node_idx;
     int recommended_streams;
+    int optimal_streams; /* >0: probed optimal GPU stream count (falls back to recommended_streams) */
     bool is_discrete;
     bool has_fp16;
     bool supports_gpu_peak_scan;
+    int spares_beneficial;        /* 0 = heuristic, 1 = empirically enabled (conditional), -1 = disabled */
+    uint64_t min_spares_work_aov; /* 0 = default (350000); UINT64_MAX = never use spares for AoV */
+    uint64_t min_spares_work_ihs; /* 0 = default (1000000); UINT64_MAX = never use spares for IHS */
+    uint32_t max_spares_M;        /* 0 = default (20000); upper avgLen bound for same-NUMA spares */
+    double gpu_vs_cpu_ratio;      /* >0: measured GPU/CPU throughput ratio for tail-guard */
 } offload_device_desc_t;
 
 typedef struct {
@@ -95,15 +102,32 @@ static inline int batch_domain_cache_worker_cap(const topo_config_t* topo, int p
     return fit;
 }
 
-/* Workload-adaptive decision for enabling SCHED_IDLE spare CPU workers
- * alongside discrete GPU offload workers on the same NUMA node. */
-static inline bool batch_workload_wants_spares(const parameters* params, const offload_device_desc_t* dev) {
-    if (!params || !dev || !dev->is_discrete || params->idle) return false;
-    if (params->mode > 0 && params->avgLen >= 20000U) return false;
+/* Composite workload score f(M, N, d) used to gate same-NUMA CPU spares in -m0.
+ * Scales linearly with N * d and accounts for measurement count M. */
+static inline uint64_t batch_spares_work_score(const parameters* params) {
+    if (!params) return 0ULL;
+    uint64_t nfreq = (uint64_t)params->maxFreqCount;
     uint64_t terms = (params->nterms > 0) ? (uint64_t)params->nterms : 1ULL;
-    uint64_t grid_work = (uint64_t)params->maxFreqCount * terms;
-    uint64_t heavy_threshold = params_may_use_aov(params) ? 350000ULL : 1000000ULL;
-    return grid_work >= heavy_threshold;
+    uint64_t m_factor_x1000 = 1000ULL + (uint64_t)params->avgLen;
+    return (nfreq * terms / 1000ULL) * m_factor_x1000 + ((nfreq * terms % 1000ULL) * m_factor_x1000) / 1000ULL;
+}
+
+/* Workload-adaptive decision for enabling SCHED_IDLE spare CPU workers
+ * alongside GPU offload workers on the same NUMA node.
+ * In -m1/-m2, all local cores act as offload+reevaluation workers instead of spares. */
+static inline bool batch_workload_wants_spares(const parameters* params, const offload_device_desc_t* dev) {
+    if (!params || !dev || params->idle) return false;
+    if (params->mode >= 1) return false; /* -m1/-m2 use all local PUs for parallel GBLS reevaluation */
+    if (dev->spares_beneficial < 0) return false;
+    uint32_t m_cap = (dev->max_spares_M > 0U) ? dev->max_spares_M : 20000U;
+    if (params->avgLen >= m_cap) return false;
+    if (dev->spares_beneficial == 0 && !dev->is_discrete) return false;
+
+    const bool is_aov = params_may_use_aov(params);
+    uint64_t threshold =
+        is_aov ? (dev->min_spares_work_aov ? dev->min_spares_work_aov : 350000ULL) : (dev->min_spares_work_ihs ? dev->min_spares_work_ihs : 1000000ULL);
+    if (threshold == UINT64_MAX) return false;
+    return batch_spares_work_score(params) >= threshold;
 }
 
 static inline kt_thread_sched_t batch_default_compute_sched(const parameters* params) {
@@ -112,6 +136,21 @@ static inline kt_thread_sched_t batch_default_compute_sched(const parameters* pa
 
 static inline kt_thread_sched_t batch_offload_sched(const parameters* params, int local_ndevs, int local_spares) {
     if (params && params->idle) return kt_sched_idle();
+    const char* ov = getenv("IHSNPEAKS_OFFLOAD_SCHED");
+    if (ov && ov[0] != '\0') {
+        if (strcmp(ov, "other:14") == 0) return kt_sched_other(KT_NICE_14);
+        if (strcmp(ov, "other:19") == 0) return kt_sched_other(KT_NICE_19);
+        if (strcmp(ov, "batch:14") == 0) return kt_sched_batch(KT_NICE_14);
+        if (strcmp(ov, "batch:19") == 0) return kt_sched_batch(KT_NICE_19);
+    }
+    if (params && params->mode >= 2) {
+        /* -m2: full GBLS + binary search dominates CPU across all logical PUs. */
+        return kt_sched_batch(KT_NICE_14);
+    }
+    if (params && params->mode == 1) {
+        /* -m1: single GBLS eval per candidate peak; switch to SCHED_BATCH for larger M. */
+        return (params->avgLen >= 2000U) ? kt_sched_batch(KT_NICE_14) : kt_sched_other(KT_NICE_14);
+    }
     if (local_ndevs > 1) return kt_sched_other(KT_NICE_4);
     if (local_spares > 0) return kt_sched_other(KT_NICE_9);
     return kt_sched_other(KT_NICE_14);
@@ -177,10 +216,10 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
 
         int total_streams = 0;
         for (int g = 0; g < ndevs; g++) {
-            total_streams += (devs[g].recommended_streams > 0) ? devs[g].recommended_streams : 8;
+            int s = (devs[g].optimal_streams > 0) ? devs[g].optimal_streams : devs[g].recommended_streams;
+            total_streams += (s > 0) ? s : 8;
         }
-        int mult = (params->mode == 0) ? 1 : 2;
-        int k_offload = total_streams * mult;
+        int k_offload = (params->mode >= 1) ? total : total_streams;
         if (k_offload > total) k_offload = total;
         if (k_offload < 1) k_offload = 1;
         kt_thread_sched_t off_sched = batch_offload_sched(params, ndevs, 0);
@@ -349,23 +388,33 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
 
         // Local NUMA node with 1+ GPUs.
         bool all_discrete = true;
+        bool any_explicit_no = false;
         bool wants_spares = false;
         int total_streams = 0;
         for (int g = 0; g < local_ndevs; g++) {
             if (!local_devs[g]->is_discrete) all_discrete = false;
+            if (local_devs[g]->spares_beneficial < 0) any_explicit_no = true;
             if (batch_workload_wants_spares(params, local_devs[g])) wants_spares = true;
-            total_streams += (local_devs[g]->recommended_streams > 0) ? local_devs[g]->recommended_streams : 8;
+            int s = (local_devs[g]->optimal_streams > 0) ? local_devs[g]->optimal_streams : local_devs[g]->recommended_streams;
+            total_streams += (s > 0) ? s : 8;
         }
-        if (!all_discrete) wants_spares = false;
+        if (any_explicit_no || params->mode >= 1) {
+            wants_spares = false;
+        } else if (!all_discrete && !(local_ndevs == 1 && local_devs[0]->spares_beneficial > 0)) {
+            wants_spares = false;
+        }
 
         int k_offload = 0;
-        if (wants_spares) {
+        if (params->mode >= 1) {
+            /* -m1/-m2: use all local_budget workers for parallel GBLS reevaluation;
+             * GPU submission concurrency stays bounded by VkDeviceRuntime::num_slots. */
+            k_offload = local_budget;
+        } else if (wants_spares) {
             k_offload = total_streams;
             if (k_offload > local_budget) k_offload = local_budget;
             if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
         } else {
-            int mult = (params->mode == 0) ? 1 : 2;
-            k_offload = total_streams * mult;
+            k_offload = total_streams;
             if (k_offload > local_budget) k_offload = local_budget;
         }
         if (k_offload < 1) k_offload = 1;
@@ -517,6 +566,7 @@ struct l3_dispatcher {
     int n_workers;
     long total_files;
     long next_target;
+    long spare_tail_guard;
     parameters* params;
     const topo_config_t* topo;
     const offload_backend_ops_t* offload_ops;
@@ -556,6 +606,10 @@ static void* l3_worker_main(void* arg) {
     // 4. Barrier-free atomic work pull loop.
     for (;;) {
         if (__atomic_load_n(&d->failed, __ATOMIC_RELAXED)) break;
+        if (w->plan.role == WORKER_ROLE_COMPUTE_SPARE && d->spare_tail_guard > 0) {
+            long cur = __atomic_load_n(&d->next_target, __ATOMIC_RELAXED);
+            if (cur + d->spare_tail_guard >= d->total_files) break;
+        }
         long idx = __atomic_fetch_add(&d->next_target, 1L, __ATOMIC_RELAXED);
         if (idx >= d->total_files) break;
 
@@ -614,6 +668,16 @@ static l3_dispatcher_t* l3_dispatcher_create_ex(parameters* params, const topo_c
     if (d->plan.n_workers <= 0 || !d->plan.workers) {
         l3_dispatcher_destroy(d);
         return NULL;
+    }
+
+    if (d->plan.n_spare > 0 && d->plan.n_offload > 0) {
+        double max_ratio = 4.0;
+        for (int g = 0; g < ndevs; g++) {
+            if (devs && devs[g].gpu_vs_cpu_ratio > max_ratio) max_ratio = devs[g].gpu_vs_cpu_ratio;
+        }
+        long guard = (long)ceil(max_ratio) * (long)d->plan.n_spare;
+        if (guard < 2) guard = 2;
+        d->spare_tail_guard = guard;
     }
 
     d->n_workers = d->plan.n_workers;

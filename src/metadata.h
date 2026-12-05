@@ -252,9 +252,10 @@ static size_t nufft_per_thread_working_set_bytes(uint32_t base_len, const parame
 }
 
 static void initialize_nufft_plan(parameters *params, size_t cache_bytes_per_thread) {
-    double beta_exec = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_BETA : F_PSWF43_B_PPOLY_BETA;
-    double beta_pre = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_B_PPOLY_PRE : F_PSWF43_B_PPOLY_PRE;
-    double gamma = params->gridMode == NUFFT1_PSWF21 ? F_PSWF21_GAMMA : F_PSWF43_GAMMA;
+    const nufft1_scaling_t *sc = nufft1_get_scaling();
+    double beta_exec = params->gridMode == NUFFT1_PSWF21 ? sc->pswf21_beta : sc->pswf43_beta;
+    double beta_pre = params->gridMode == NUFFT1_PSWF21 ? sc->pswf21_pre : sc->pswf43_pre;
+    double gamma = params->gridMode == NUFFT1_PSWF21 ? sc->pswf21_gamma : sc->pswf43_gamma;
     int is_aov = params_may_use_aov(params) ? 1 : 0;
 
     uint64_t opt_len = params->avgLen > 0U ? params->avgLen : (uint64_t)params->maxLen;
@@ -263,7 +264,7 @@ static void initialize_nufft_plan(parameters *params, size_t cache_bytes_per_thr
     if (opt_len > (uint64_t)INT_MAX) opt_len = (uint64_t)INT_MAX;
 
     int opt_nfreq = params->maxFreqCount > (uint32_t)INT_MAX ? INT_MAX : (int)params->maxFreqCount;
-    int base_len = nufft1_optimize_plan_size(opt_nfreq, (int)opt_len, params->nterms, is_aov, F_B_ALPHA, beta_exec, beta_pre, gamma, F_B_FFT_RATIO,
+    int base_len = nufft1_optimize_plan_size(opt_nfreq, (int)opt_len, params->nterms, is_aov, sc->f_b_alpha, beta_exec, beta_pre, gamma, sc->f_b_fft_ratio,
                                              pswf_backend(params->gridMode));
     if (base_len < 16) base_len = 16;
     if (base_len > (1 << 20)) base_len = 1 << 20;

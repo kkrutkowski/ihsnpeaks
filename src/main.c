@@ -27,8 +27,307 @@
 #include "process.h"
 #include "utils/readout.h"
 
+#include "cpu_scaling_cache.h"
 #include "hwloc_topo.h"
+#include "offload_vk.h"
 #include "pool.h"
+
+#ifndef IHSNPEAKS_VARIANT_NAME
+#    define IHSNPEAKS_VARIANT_NAME "native"
+#endif
+
+static int parse_generate_level(const char *s) {
+    if (!s || s[0] == '\0' || strcasecmp(s, "default") == 0 || strcasecmp(s, "standard") == 0) return 1;
+    if (strcasecmp(s, "fast") == 0 || strcasecmp(s, "quick") == 0) return 0;
+    if (strcasecmp(s, "exhaustive") == 0 || strcasecmp(s, "full") == 0) return 2;
+    return -1;
+}
+
+static bool match_generate_invocation(int argc, char *argv[], int *out_level) {
+    if (argc < 2) return false;
+    const char *a1 = argv[1];
+    if (strcmp(a1, "generate") == 0 || strcmp(a1, "--generate") == 0) {
+        int lvl = 1;
+        if (argc >= 3 && argv[2][0] != '-') {
+            lvl = parse_generate_level(argv[2]);
+            if (lvl < 0) {
+                fprintf(stderr, "Invalid --generate level '%s' (expected: fast, default, exhaustive).\n", argv[2]);
+                exit(EXIT_FAILURE);
+            }
+        }
+        *out_level = lvl;
+        return true;
+    }
+    if (strncmp(a1, "--generate=", 11) == 0) {
+        int lvl = parse_generate_level(a1 + 11);
+        if (lvl < 0) {
+            fprintf(stderr, "Invalid --generate level '%s' (expected: fast, default, exhaustive).\n", a1 + 11);
+            exit(EXIT_FAILURE);
+        }
+        *out_level = lvl;
+        return true;
+    }
+    return false;
+}
+
+#if defined(IHSNPEAKS_HAS_VULKAN) && IHSNPEAKS_HAS_VULKAN
+static double bench_dispatcher_synthetic(const char *dat_path, int n_lcs, double fmax_val, int nterms, double oversampling, bool use_aov, topo_config_t *topo,
+                                         int nThreads, int effective_bind_mode, const offload_device_desc_t *devs, int ndevs, const offload_backend_ops_t *ops,
+                                         uint64_t *out_work_score) {
+    char *fake_argv[4] = {(char *)"ihsnpeaks", (char *)dat_path, (char *)"50.0", NULL};
+    parameters p = init_parameters(3, fake_argv);
+    p.fmax = fmax_val;
+    p.nterms = nterms;
+    p.mode = 0;
+    p.periodogramMethod = use_aov ? PERIODOGRAM_AOV : PERIODOGRAM_IHS;
+    p.statistic = STATISTIC_RAW;
+    p.oversamplingFactor = oversampling;
+    p.threshold = 10.0;
+    p.isFile = false;
+    p.maxLen = 500;
+    p.avgLen = 500;
+    p.maxSize = 32768;
+    p.maxFreqCount = (uint32_t)(p.fmax * 1000.0 * p.oversamplingFactor);
+    p.autoAllowAov = use_aov;
+    p.outFile = (char *)"/dev/null";
+    pthread_mutex_init(&p.mutex, NULL);
+    p.mutex_initialized = true;
+    if (out_work_score) *out_work_score = batch_spares_work_score(&p);
+
+    for (int i = 0; i < n_lcs; ++i) {
+        target_t t = {.path = strdup(dat_path), .label = strdup("gen_synth")};
+        kv_push(target_t, p.targets, t);
+    }
+
+    size_t cache_bytes = (nThreads > 1) ? topo_l2_l3_bytes_per_thread(topo, nThreads, effective_bind_mode != BIND_FALSE) : 0U;
+    initialize_nufft_plan(&p, cache_bytes);
+
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    l3_dispatcher_t *d = l3_dispatcher_create_ex(&p, topo, effective_bind_mode, nThreads, devs, ndevs, ops);
+    bool ok = false;
+    if (d) {
+        d->silent_progress = true;
+        ok = l3_dispatcher_run(d);
+        l3_dispatcher_destroy(d);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    double dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+
+    p.outFile = NULL;
+    free_parameters(&p);
+    return (ok && dt > 1e-6) ? ((double)n_lcs / dt) : 0.0;
+}
+#endif
+
+static int run_generate_mode(int level) {
+    const char *level_name = (level == 0) ? "fast" : (level >= 2 ? "exhaustive" : "default");
+    printf("ihsnpeaks %s — generating hardware & calibration profile (level: %s)\n", IHSNPEAKS_VERSION, level_name);
+    fflush(stdout);
+
+    int nThreads = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nThreads < 1) nThreads = 1;
+
+    /* [1/4] Hardware topology */
+    printf("[1/4] Probing hardware topology via hwloc...\n");
+    fflush(stdout);
+    topo_config_t *topo = probe_topology(nThreads);
+    if (!topo) {
+        fprintf(stderr, "Failed to probe hardware topology\n");
+        return 1;
+    }
+    int saved_topo = save_topology_config(topo);
+
+    /* [2/4] CPU NuFFT scaling calibration */
+    const char *cpu_done = getenv("IHSNPEAKS_GEN_CPU_DONE");
+    if (!cpu_done || cpu_done[0] == '\0' || strcmp(cpu_done, "0") == 0) {
+        printf("[2/4] Calibrating CPU NuFFT scaling (%s)...\n", IHSNPEAKS_VARIANT_NAME);
+        fflush(stdout);
+        nufft1_scaling_t sc;
+        nufft1_calibrate_runtime(&sc, level);
+        nufft1_set_scaling(&sc);
+        cpu_scaling_cache_t cache;
+        if (!cpu_scaling_cache_load(&cache)) memset(&cache, 0, sizeof(cache));
+        cpu_scaling_cache_upsert(&cache, IHSNPEAKS_VARIANT_NAME, &sc);
+        snprintf(cache.best_variant, sizeof(cache.best_variant), "%s", IHSNPEAKS_VARIANT_NAME);
+        cpu_scaling_cache_save(&cache);
+        printf("      %s: alpha=%.3f b_alpha=%.3f cobravo=%d beta43=%.3f gamma43=%.3f (%.2f ns/pt)\n", IHSNPEAKS_VARIANT_NAME, sc.f_alpha, sc.f_b_alpha,
+               sc.f_bitrev_cobravo, sc.pswf43_beta, sc.pswf43_gamma, sc.bench_score_ns);
+        fflush(stdout);
+    } else {
+        printf("[2/4] CPU NuFFT scaling already calibrated across all supported ISAs.\n");
+        fflush(stdout);
+    }
+
+    /* [3/4] Vulkan GPU probes, pipelines & autotune + [4/4] empirical GPU vs GPU+spares */
+#if defined(IHSNPEAKS_HAS_VULKAN) && IHSNPEAKS_HAS_VULKAN
+    if (!offload_vk_runtime_disabled_by_env()) {
+        int ndevs = ihs_vk_device_count();
+        int n_gpus = 0;
+        for (int i = 0; i < ndevs; ++i) {
+            VkCDeviceInfo info;
+            memset(&info, 0, sizeof(info));
+            if (ihs_vk_device_info(i, &info) == 0 && info.is_gpu) n_gpus++;
+        }
+        if (n_gpus > 0) {
+            printf("[3/4] Warming Vulkan pipeline caches, capability probes & autotune (%d GPU%s)...\n", n_gpus, n_gpus == 1 ? "" : "s");
+            fflush(stdout);
+            for (int i = 0; i < ndevs; ++i) {
+                VkCDeviceInfo info;
+                memset(&info, 0, sizeof(info));
+                if (ihs_vk_device_info(i, &info) != 0 || !info.is_gpu) continue;
+                offload_vk_generate_device_cache(i, level);
+            }
+
+            /* [4/4] Empirical CPU vs GPU vs GPU+spares benchmark */
+            printf("[4/4] Benchmarking CPU vs GPU vs GPU+spares throughput...\n");
+            fflush(stdout);
+            char tmp_path[128];
+            snprintf(tmp_path, sizeof(tmp_path), "/tmp/ihsnpeaks_gen_%d.dat", (int)getpid());
+            FILE *tf = fopen(tmp_path, "w");
+            if (tf) {
+                const int M = 500;
+                for (int k = 0; k < M; ++k) {
+                    double t = (double)k * (1000.0 / (double)M) + 0.13 * sin((double)k * 1.7);
+                    double y = 15.0 + 0.25 * sin(6.283185307179586 * 1.2345 * t) + 0.01 * cos((double)k * 3.1);
+                    fprintf(tf, "%.6f %.6f 0.010000\n", t, y);
+                }
+                fclose(tf);
+
+                int eff_bind = (topo->num_numa_nodes > 1) ? BIND_STRICT : BIND_FALSE;
+                int cpu_lcs = (level == 0) ? 16 : (level >= 2 ? 64 : 32);
+
+                double cpu_rate = bench_dispatcher_synthetic(tmp_path, cpu_lcs, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, NULL, 0, NULL, NULL);
+                /* Persist measured CPU throughput into cpu_scaling.conf */
+                cpu_scaling_cache_t csc;
+                if (cpu_scaling_cache_load(&csc)) {
+                    csc.cpu_lc_per_s = cpu_rate;
+                    cpu_scaling_cache_save(&csc);
+                }
+
+                typedef struct {
+                    double fmax;
+                    int d;
+                    double oversamp;
+                    bool is_aov;
+                    int n_lcs;
+                } spares_probe_t;
+                const spares_probe_t probes_fast[] = {{50.0, 3, 5.0, true, 24}};
+                const spares_probe_t probes_full[] = {
+                    {5.0, 1, 10.0, true, 128}, {50.0, 3, 5.0, true, 64}, {50.0, 8, 5.0, true, 32}, {50.0, 3, 5.0, false, 64}, {50.0, 8, 5.0, false, 48},
+                };
+                const spares_probe_t *probes = (level == 0) ? probes_fast : probes_full;
+                const int n_probes = (level == 0) ? 1 : (int)(sizeof(probes_full) / sizeof(probes_full[0]));
+
+                for (int i = 0; i < ndevs; ++i) {
+                    VkCDeviceInfo info;
+                    memset(&info, 0, sizeof(info));
+                    if (ihs_vk_device_info(i, &info) != 0 || !info.is_gpu) continue;
+                    offload_device_desc_t desc;
+                    offload_vk_fill_desc(&info, topo, &desc);
+
+                    offload_vk_ctx_t vctx = {.use_fp16 = false, .use_gpu_peakscan = true};
+                    offload_backend_ops_t vops = {.run_sweep = offload_vk_run_sweep, .user_ctx = &vctx, .returns_peaks = true};
+
+                    /* 4a. Probe optimal stream count for default & exhaustive levels (skip in fast) */
+                    int opt_streams = (desc.recommended_streams > 0) ? desc.recommended_streams : 8;
+                    if (level >= 1) {
+                        const int cand_streams[] = {4, 6, 8, 12, 16, 20, 24};
+                        const int n_cand = (int)(sizeof(cand_streams) / sizeof(cand_streams[0]));
+                        const int stream_lcs = (level >= 2) ? 256 : 128;
+                        double best_rate = 0.0;
+                        int best_s = opt_streams;
+                        int max_s = (topo->total_workers < 32) ? topo->total_workers : 32;
+                        for (int ci = 0; ci < n_cand; ++ci) {
+                            int s = cand_streams[ci];
+                            if (s > max_s) break;
+                            offload_vk_set_device_streams(info.id, s);
+                            desc.optimal_streams = s;
+                            desc.spares_beneficial = -1;
+                            (void)bench_dispatcher_synthetic(tmp_path, s, 5.0, 1, 10.0, true, topo, topo->total_workers, eff_bind, &desc, 1, &vops, NULL);
+                            double r = bench_dispatcher_synthetic(tmp_path, stream_lcs, 5.0, 1, 10.0, true, topo, topo->total_workers, eff_bind, &desc, 1,
+                                                                  &vops, NULL);
+                            if (r > best_rate * 1.02) {
+                                best_rate = r;
+                                best_s = s;
+                            }
+                        }
+                        opt_streams = best_s;
+                        offload_vk_set_device_streams(info.id, opt_streams);
+                        desc.optimal_streams = opt_streams;
+                    }
+
+                    /* 4b. Conditional spares calibration across (M, N, d, AoV/IHS) */
+                    uint64_t min_aov = UINT64_MAX;
+                    uint64_t min_ihs = UINT64_MAX;
+                    double ref_gpu_rate = 0.0;
+                    for (int pi = 0; pi < n_probes; ++pi) {
+                        const spares_probe_t *pr = &probes[pi];
+                        int nl = (level >= 2) ? (pr->n_lcs * 2) : pr->n_lcs;
+                        uint64_t wscore = 0ULL;
+
+                        desc.spares_beneficial = -1;
+                        (void)bench_dispatcher_synthetic(tmp_path, 8, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers, eff_bind, &desc, 1,
+                                                         &vops, &wscore);
+                        double gpu_rate = bench_dispatcher_synthetic(tmp_path, nl, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers,
+                                                                     eff_bind, &desc, 1, &vops, NULL);
+                        if (pr->is_aov && pr->d == 3) ref_gpu_rate = gpu_rate;
+
+                        desc.spares_beneficial = 1;
+                        desc.min_spares_work_aov = 1ULL;
+                        desc.min_spares_work_ihs = 1ULL;
+                        desc.gpu_vs_cpu_ratio = (cpu_rate > 1e-6 && gpu_rate > 0.0) ? (gpu_rate / cpu_rate) : 8.0;
+                        double gs_rate = bench_dispatcher_synthetic(tmp_path, nl, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers,
+                                                                    eff_bind, &desc, 1, &vops, NULL);
+                        if (gs_rate > gpu_rate * 1.03) {
+                            if (pr->is_aov && wscore < min_aov) min_aov = wscore;
+                            if (!pr->is_aov && wscore < min_ihs) min_ihs = wscore;
+                        }
+                    }
+
+                    double ratio = (cpu_rate > 1e-6 && ref_gpu_rate > 0.0) ? (ref_gpu_rate / cpu_rate) : 8.0;
+                    offload_vk_device_tuning_t tun = {
+                        .optimal_streams = opt_streams,
+                        .min_spares_work_aov = min_aov,
+                        .min_spares_work_ihs = min_ihs,
+                        .max_spares_M = 20000U,
+                        .gpu_vs_cpu_ratio = ratio,
+                    };
+                    offload_vk_save_device_tuning(info.name, &tun);
+
+                    char aov_s[32], ihs_s[32];
+                    if (min_aov == UINT64_MAX)
+                        snprintf(aov_s, sizeof(aov_s), "off");
+                    else
+                        snprintf(aov_s, sizeof(aov_s), ">=%llu", (unsigned long long)min_aov);
+                    if (min_ihs == UINT64_MAX)
+                        snprintf(ihs_s, sizeof(ihs_s), "off");
+                    else
+                        snprintf(ihs_s, sizeof(ihs_s), ">=%llu", (unsigned long long)min_ihs);
+                    printf("      [%d] %s: streams=%d, CPU=%.0f lc/s, GPU(d3)=%.0f lc/s (%.1fx), spares(AoV:%s, IHS:%s)\n", info.id, info.name, opt_streams,
+                           cpu_rate, ref_gpu_rate, ratio, aov_s, ihs_s);
+                    fflush(stdout);
+                }
+                unlink(tmp_path);
+            }
+        } else {
+            printf("[3/4] No Vulkan GPU detected — skipping GPU calibration.\n");
+            printf("[4/4] Skipped (CPU-only host).\n");
+        }
+    } else {
+        printf("[3/4] Vulkan disabled via IHSNPEAKS_VULKAN=0 — skipping GPU calibration.\n");
+        printf("[4/4] Skipped (Vulkan disabled).\n");
+    }
+#else
+    printf("[3/4] Built without Vulkan offload — skipping GPU calibration.\n");
+    printf("[4/4] Skipped (CPU-only build).\n");
+#endif
+
+    free_topology(topo);
+    ihs_vk_shutdown();
+    printf("Calibration profile saved under ~/.ihsnpeaks/\n");
+    return saved_topo == 0 ? 0 : 1;
+}
 
 /* Returns false when the derived output path does not fit; callers must abort
  * instead of silently writing somewhere else. List targets get ".out.tsv" so the
@@ -55,25 +354,18 @@ static bool build_batch_output_path(const char *target, bool is_list, char *out_
 }
 
 int main(int argc, char *argv[]) {
+    g_print_offload_devices_fn = offload_vk_print_devices;
     if (argc > 1) {
         if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "h") == 0) {
             print_help(argv);
             return 0;
-        } else if (strcmp(argv[1], "generate") == 0 || strcmp(argv[1], "--generate") == 0) {
-            // Early-exit topology generation (no target/fmax required)
-            int nThreads = sysconf(_SC_NPROCESSORS_ONLN);
-            if (nThreads < 1) nThreads = 1;
-            topo_config_t *topo = probe_topology(nThreads);
-            if (topo) {
-                int saved = save_topology_config(topo);  // prints summary internally
-                free_topology(topo);
-                return saved == 0 ? 0 : 1;
-            } else {
-                fprintf(stderr, "Failed to probe hardware topology\n");
-                return 1;
-            }
+        }
+        int gen_level = 1;
+        if (match_generate_invocation(argc, argv, &gen_level)) {
+            return run_generate_mode(gen_level);
         }
     }
+    cpu_scaling_apply_cached();
     if (argc < 3) {
         print_help(argv);
         return 1;
@@ -153,6 +445,20 @@ int main(int argc, char *argv[]) {
     }
 
     int effective_bind_mode = use_hwloc_bind ? params.bind_mode : BIND_FALSE;
+
+    offload_device_desc_t offload_devs[MAX_OFFLOAD_DEVICES];
+    int num_offload_devs = offload_vk_resolve_devices(&params, topo, offload_devs, MAX_OFFLOAD_DEVICES);
+    if (num_offload_devs < 0) {
+        if (topo) free_topology(topo);
+        free_parameters(&params);
+        ihs_vk_shutdown();
+        return 1;
+    }
+    offload_vk_ctx_t vk_ctx = {0};
+    /* Use on-GPU peak-scan + CUB-parity KV radix sort when -s spectrum output is disabled. */
+    offload_backend_ops_t vk_ops = offload_vk_make_ops(&vk_ctx, &params, !params.spectrum);
+    const offload_backend_ops_t *active_offload_ops = (num_offload_devs > 0 && vk_ops.run_sweep != NULL) ? &vk_ops : NULL;
+
     int planned_workers = nThreads;
     bool cache_capped = false;
     if (!single_target && topology_probed && topo) {
@@ -161,7 +467,7 @@ int main(int argc, char *argv[]) {
         if (targetCount > 0U && (size_t)cap_jobs > targetCount) {
             cap_jobs = (targetCount > INT32_MAX) ? INT32_MAX : (int)targetCount;
         }
-        batch_role_plan_t preview = batch_plan_roles(topo, &params, NULL, 0, cap_jobs, effective_bind_mode);
+        batch_role_plan_t preview = batch_plan_roles(topo, &params, offload_devs, num_offload_devs, cap_jobs, effective_bind_mode);
         if (preview.n_workers > 0) {
             planned_workers = preview.n_workers;
             cache_capped = preview.cache_capped;
@@ -190,6 +496,17 @@ int main(int argc, char *argv[]) {
         }
         if (!single_target) {
             printf("\tBatch workers: %d%s\n", planned_workers, cache_capped ? " (L2+L3 cache-capped)" : "");
+        }
+        if (num_offload_devs > 0) {
+            printf("\tActive offload devices (%d):", num_offload_devs);
+            for (int d = 0; d < num_offload_devs; ++d) {
+                int eff_s = (offload_devs[d].optimal_streams > 0) ? offload_devs[d].optimal_streams : offload_devs[d].recommended_streams;
+                printf(" [id=%d %s streams=%d NUMA=%d]", offload_devs[d].device_id, offload_devs[d].is_discrete ? "dGPU" : "iGPU", eff_s,
+                       offload_devs[d].numa_node_idx);
+            }
+            printf("\n");
+        } else {
+            printf("\tActive offload devices: none (CPU only)\n");
         }
     }
     // Output results
@@ -236,13 +553,19 @@ int main(int argc, char *argv[]) {
                 directPool = kt_forpool_init_ex(nThreads, direct_sched);
             }
         }
-        process_target(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, directPool);
+        if (active_offload_ops && params.mode >= 0 && params.mode <= 2) {
+            process_target_offload(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, active_offload_ops,
+                                   offload_devs[0].device_id);
+        } else {
+            process_target(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, directPool);
+        }
         // print_buffer(&buffer);
         // process the data here
         if (directPool) kt_forpool_destroy(directPool);
         free_buffer(&buffer);
         if (topo) free_topology(topo);
         free_parameters(&params);
+        ihs_vk_shutdown();
         return 0;
     }  // end the program's execution here if only one target is provided'
 
@@ -358,11 +681,12 @@ int main(int argc, char *argv[]) {
         // Unified barrier-free persistent worker dispatch (handles both bound and unbound modes)
         clock_gettime(CLOCK_MONOTONIC, &params.batch_start_time);
         params.iter_count = 0;
-        l3_dispatcher_t *disp = l3_dispatcher_create_ex(&params, topo, effective_bind_mode, nThreads, NULL, 0, NULL);
+        l3_dispatcher_t *disp = l3_dispatcher_create_ex(&params, topo, effective_bind_mode, nThreads, offload_devs, num_offload_devs, active_offload_ops);
         if (!disp) {
             fprintf(stderr, "Failed to create batch dispatcher\n");
             if (topo) free_topology(topo);
             free_parameters(&params);
+            ihs_vk_shutdown();
             return 1;
         }
 
@@ -376,6 +700,7 @@ int main(int argc, char *argv[]) {
         l3_dispatcher_destroy(disp);
         if (topo) free_topology(topo);
         free_parameters(&params);
+        ihs_vk_shutdown();
 
         return (!dispatch_ok || io_failed) ? 1 : 0;
     }

@@ -21,6 +21,59 @@
 #ifndef F_B_FFT_FUSE
 #    define F_B_FFT_FUSE 2
 #endif
+#ifndef F_ALPHA
+#    define F_ALPHA 0.13
+#endif
+#ifndef F_B_ALPHA
+#    define F_B_ALPHA F_ALPHA
+#endif
+#ifndef F_B_FFT_RATIO
+#    define F_B_FFT_RATIO 1.0
+#endif
+#ifndef F_PSWF21_B_PPOLY_BETA
+#    define F_PSWF21_B_PPOLY_BETA 1.0
+#endif
+#ifndef F_PSWF21_B_PPOLY_PRE
+#    define F_PSWF21_B_PPOLY_PRE 0.2
+#endif
+#ifndef F_PSWF21_GAMMA
+#    define F_PSWF21_GAMMA 0.05
+#endif
+#ifndef F_PSWF43_B_PPOLY_BETA
+#    define F_PSWF43_B_PPOLY_BETA 1.0
+#endif
+#ifndef F_PSWF43_B_PPOLY_PRE
+#    define F_PSWF43_B_PPOLY_PRE 0.2
+#endif
+#ifndef F_PSWF43_GAMMA
+#    define F_PSWF43_GAMMA 0.05
+#endif
+
+static nufft1_scaling_t g_nufft1_scaling = {
+    .f_alpha = F_ALPHA,
+    .f_b_alpha = F_B_ALPHA,
+    .f_b_fft_ratio = F_B_FFT_RATIO,
+    .f_b_fft_fuse = F_B_FFT_FUSE,
+    .f_bitrev_cobravo = F_BITREV_COBRAVO,
+    .pswf21_beta = F_PSWF21_B_PPOLY_BETA,
+    .pswf21_pre = F_PSWF21_B_PPOLY_PRE,
+    .pswf21_gamma = F_PSWF21_GAMMA,
+    .pswf43_beta = F_PSWF43_B_PPOLY_BETA,
+    .pswf43_pre = F_PSWF43_B_PPOLY_PRE,
+    .pswf43_gamma = F_PSWF43_GAMMA,
+    .bench_score_ns = 0.0,
+};
+
+const nufft1_scaling_t *nufft1_get_scaling(void) { return &g_nufft1_scaling; }
+
+void nufft1_set_scaling(const nufft1_scaling_t *scaling) {
+    if (!scaling) return;
+    if (scaling->f_alpha > 0.0 && scaling->f_b_alpha > 0.0 && scaling->pswf21_beta > 0.0 && scaling->pswf43_beta > 0.0) {
+        g_nufft1_scaling = *scaling;
+        if (g_nufft1_scaling.f_b_fft_fuse < 1 || g_nufft1_scaling.f_b_fft_fuse > 4) g_nufft1_scaling.f_b_fft_fuse = F_B_FFT_FUSE;
+        g_nufft1_scaling.f_bitrev_cobravo = g_nufft1_scaling.f_bitrev_cobravo ? 1 : 0;
+    }
+}
 #ifndef F_B_BITREV_MIN_LOG
 #    define F_B_BITREV_MIN_LOG 8U
 #endif
@@ -857,7 +910,7 @@ static nufft1_nanofft_plan *nufft1_nanofft_make_plan_breadth(uint32_t n, float *
     nufft1_nanofft_plan *plan = (nufft1_nanofft_plan *)calloc(1, sizeof(*plan));
     if (!plan) return NULL;
     plan->n = n;
-    plan->fuse = (fuse >= 1 && fuse <= 4) ? fuse : (int)F_B_FFT_FUSE;
+    plan->fuse = (fuse >= 1 && fuse <= 4) ? fuse : g_nufft1_scaling.f_b_fft_fuse;
     plan->twiddle_real = twiddle_real;
     plan->twiddle_imag = twiddle_imag;
     if (!precomputed_twiddles) generate_fft_buffer_breadth(n, plan->twiddle_real, plan->twiddle_imag, plan->fuse);
@@ -1122,7 +1175,7 @@ static nufft1_plan *nufft1_initialize_shared_impl(int Mpoints, int N, int freq_f
 
     plan->phi_hat = alloc_aligned_float((size_t)plan->Nout);
     plan->deconv = alloc_aligned_float((size_t)plan->Nout);
-    plan->nanofft_p = nufft1_nanofft_make_plan_breadth((uint32_t)plan->Nfft, twiddle_real, twiddle_imag, precomputed_twiddles, (int)F_B_FFT_FUSE);
+    plan->nanofft_p = nufft1_nanofft_make_plan_breadth((uint32_t)plan->Nfft, twiddle_real, twiddle_imag, precomputed_twiddles, g_nufft1_scaling.f_b_fft_fuse);
     if (!plan->phi_hat || !plan->deconv || !plan->nanofft_p || initialize_deconv(plan) != 0 || initialize_slot_tables(plan) != 0) {
         nufft1_free_plan(plan);
         return NULL;
@@ -1357,7 +1410,7 @@ static void finish_fft_breadth(const nufft1_workspace *ws, VECF *fr, VECF *fi, V
         return;
     }
 
-    bit_reverse_permutation_breadth_impl(fr, fi, (uint32_t)nfft, ws->cobra_real, ws->cobra_imag, F_BITREV_COBRAVO);
+    bit_reverse_permutation_breadth_impl(fr, fi, (uint32_t)nfft, ws->cobra_real, ws->cobra_imag, g_nufft1_scaling.f_bitrev_cobravo);
 
     for (int k = 0; k < plan->Nout; ++k) {
         const int k_prime = k - plan->output_shift;
@@ -1494,7 +1547,7 @@ void nufft1_finish_slots_breadth(nufft1_workspace *workspace, const float *compa
         for (int k = 0; k < plan->slot_per_cycle; ++k) padded[base + (int)plan->slot_offsets[k]] = compact[s++];
     }
 
-    bit_reverse_permutation_1d_breadth_impl(padded, (uint32_t)plan->Nfft, workspace->cobra_real, F_BITREV_COBRAVO);
+    bit_reverse_permutation_1d_breadth_impl(padded, (uint32_t)plan->Nfft, workspace->cobra_real, g_nufft1_scaling.f_bitrev_cobravo);
 
     const int split = plan->output_shift;
     const int first_bin = plan->Nfft - split;
@@ -1603,4 +1656,207 @@ int nufft1_pswf43_plan_len_from_base(int base_len) {
 int nufft1_pswf43_output_len_for_plan(int plan_len) {
     if (plan_len <= 0) return 0;
     return plan_len + (plan_len >> 1);
+}
+
+#include <time.h>
+
+static double cal_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int cal_cmp_double(const void *a, const void *b) {
+    double x = *(const double *)a;
+    double y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+static double cal_median(double *v, int n) {
+    qsort(v, (size_t)n, sizeof(double), cal_cmp_double);
+    return v[n / 2];
+}
+
+int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
+    if (!out) return -1;
+    *out = g_nufft1_scaling;
+
+    const int rounds = (level <= 0) ? 3 : ((level == 1) ? 5 : 9);
+    const int lanes = VECF_LEN;
+    const uint32_t max_n = 16384u;
+
+    /* 1. Benchmark breadth FFT fuse = 1..4 on N=1024 */
+    float *tw_r = (float *)aligned_alloc(64, (size_t)max_n * 4u * sizeof(float));
+    float *tw_i = (float *)aligned_alloc(64, (size_t)max_n * 4u * sizeof(float));
+    VECF *fr = (VECF *)aligned_alloc(64, (size_t)max_n * sizeof(VECF));
+    VECF *fi = (VECF *)aligned_alloc(64, (size_t)max_n * sizeof(VECF));
+    VECF *cr = (VECF *)aligned_alloc(64, 4096u * sizeof(VECF));
+    VECF *ci = (VECF *)aligned_alloc(64, 4096u * sizeof(VECF));
+    if (!tw_r || !tw_i || !fr || !fi || !cr || !ci) {
+        free(tw_r);
+        free(tw_i);
+        free(fr);
+        free(fi);
+        free(cr);
+        free(ci);
+        return -1;
+    }
+    memset(fr, 0, (size_t)max_n * sizeof(VECF));
+    memset(fi, 0, (size_t)max_n * sizeof(VECF));
+    for (uint32_t i = 0; i < max_n; ++i) {
+        VECF zr = {0};
+        VECF zi = {0};
+        fr[i] = zr + sinf((float)i * 0.013f);
+        fi[i] = zi + cosf((float)i * 0.017f);
+    }
+
+    int best_fuse = 1;
+    double best_fuse_t = 1e30;
+    double samples[16];
+    for (int f = 1; f <= 4; ++f) {
+        nufft1_nanofft_plan *p = nufft1_nanofft_make_plan_breadth(1024u, tw_r, tw_i, 0, f);
+        if (!p) continue;
+        sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, 1024u, p->fuse);
+        for (int r = 0; r < rounds; ++r) {
+            double t0 = cal_now_sec();
+            for (int it = 0; it < 40; ++it) sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, 1024u, p->fuse);
+            samples[r] = (cal_now_sec() - t0) / 40.0;
+        }
+        nufft1_nanofft_destroy_plan(p);
+        double med = cal_median(samples, rounds);
+        if (med < best_fuse_t) {
+            best_fuse_t = med;
+            best_fuse = f;
+        }
+    }
+    out->f_b_fft_fuse = best_fuse;
+
+    /* 2. Fit b_alpha from N=256..8192 breadth FFT log-log timing */
+    const uint32_t fft_ns[4] = {256u, 1024u, 4096u, 8192u};
+    double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    double unit_fft_128 = best_fuse_t / (1024.0 * 10.0) * (128.0 * 7.0);
+    for (int k = 0; k < 4; ++k) {
+        uint32_t n = fft_ns[k];
+        int iters = (n <= 1024u) ? 40 : 12;
+        nufft1_nanofft_plan *p = nufft1_nanofft_make_plan_breadth(n, tw_r, tw_i, 0, best_fuse);
+        if (!p) continue;
+        sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, n, p->fuse);
+        for (int r = 0; r < rounds; ++r) {
+            double t0 = cal_now_sec();
+            for (int it = 0; it < iters; ++it) sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, n, p->fuse);
+            samples[r] = (cal_now_sec() - t0) / (double)iters;
+        }
+        nufft1_nanofft_destroy_plan(p);
+        double med = cal_median(samples, rounds);
+        double x = log((double)n);
+        double y = log(med / (double)n);
+        sx += x;
+        sy += y;
+        sxx += x * x;
+        sxy += x * y;
+    }
+    double denom = 4.0 * sxx - sx * sx;
+    double slope = (denom > 1e-12) ? ((4.0 * sxy - sx * sy) / denom) : 0.14;
+    if (slope < 0.05) slope = 0.05;
+    if (slope > 0.45) slope = 0.45;
+    out->f_alpha = slope;
+    out->f_b_alpha = slope;
+    out->f_b_fft_ratio = 1.0;
+
+    /* 3. Bit-reversal COBRA vs COBRAVO on N=16384 */
+    double t_tbl = 1e30, t_cob = 1e30;
+    for (int r = 0; r < rounds; ++r) {
+        double t0 = cal_now_sec();
+        for (int it = 0; it < 8; ++it) bit_reverse_permutation_breadth_impl(fr, fi, 16384u, cr, ci, 0);
+        samples[r] = (cal_now_sec() - t0) / 8.0;
+    }
+    t_tbl = cal_median(samples, rounds);
+    for (int r = 0; r < rounds; ++r) {
+        double t0 = cal_now_sec();
+        for (int it = 0; it < 8; ++it) bit_reverse_permutation_breadth_impl(fr, fi, 16384u, cr, ci, 1);
+        samples[r] = (cal_now_sec() - t0) / 8.0;
+    }
+    t_cob = cal_median(samples, rounds);
+    out->f_bitrev_cobravo = (t_cob <= t_tbl) ? 1 : 0;
+
+    /* 4. Measure PSWF21 & PSWF43 precompute + execute ratios + representative ns/point score */
+    const int M = 1024;
+    double *tx = (double *)malloc((size_t)M * sizeof(double));
+    float *vy = (float *)malloc((size_t)M * sizeof(float));
+    float *out_r = (float *)aligned_alloc(64, 2048u * (size_t)lanes * sizeof(float));
+    float *out_i = (float *)aligned_alloc(64, 2048u * (size_t)lanes * sizeof(float));
+    if (tx && vy && out_r && out_i) {
+        for (int i = 0; i < M; ++i) {
+            tx[i] = (double)i * 0.1 + 0.01 * sin((double)i);
+            vy[i] = sinf((float)i * 0.25f);
+        }
+        double score_43 = 0.0;
+        for (int mi = 0; mi < 2; ++mi) {
+            nufft1_mode mode = (mi == 0) ? NUFFT1_PSWF21 : NUFFT1_PSWF43;
+            int n_plan = (mode == NUFFT1_PSWF21) ? 1024 : 768;
+            nufft1_external_sizes esz = nufft1_external_sizes_for_plan(n_plan, mode);
+            float *ptw_r = (float *)aligned_alloc(64, ((esz.twiddle_len * sizeof(float) + 63u) & ~63u));
+            float *ptw_i = (float *)aligned_alloc(64, ((esz.twiddle_len * sizeof(float) + 63u) & ~63u));
+            float *pfr = (float *)aligned_alloc(64, ((esz.fft_len * sizeof(float) + 63u) & ~63u));
+            float *pfi = (float *)aligned_alloc(64, ((esz.fft_len * sizeof(float) + 63u) & ~63u));
+            float *pcr = (float *)aligned_alloc(64, ((esz.cobra_len * sizeof(float) + 63u) & ~63u));
+            float *pci = (float *)aligned_alloc(64, ((esz.cobra_len * sizeof(float) + 63u) & ~63u));
+            nufft1_plan *plan = nufft1_initialize_shared(M, n_plan, 1, mode, ptw_r, ptw_i);
+            nufft1_workspace *ws = plan ? nufft1_create_workspace(plan, pfr, pfi, pcr, pci) : NULL;
+            if (plan && ws) {
+                int out_len = nufft1_output_len(plan);
+                nufft1_precompute(ws, tx, M, 1e-3);
+                for (int r = 0; r < rounds; ++r) {
+                    double t0 = cal_now_sec();
+                    for (int it = 0; it < 20; ++it) nufft1_precompute(ws, tx, M, 1e-3);
+                    samples[r] = (cal_now_sec() - t0) / 20.0;
+                }
+                double t_pre = cal_median(samples, rounds);
+                nufft1_execute_breadth(ws, tx, vy, 0.1, out_len, 0, 1, NUFFT1_OUT_SLOTS_RAW, out_r, out_i);
+                for (int r = 0; r < rounds; ++r) {
+                    double t0 = cal_now_sec();
+                    for (int it = 0; it < 20; ++it) {
+                        nufft1_execute_breadth(ws, tx, vy, 0.1, out_len, 0, 1, NUFFT1_OUT_SLOTS_RAW, out_r, out_i);
+                    }
+                    samples[r] = (cal_now_sec() - t0) / 20.0;
+                }
+                double t_exe = cal_median(samples, rounds);
+                double denom_u = (unit_fft_128 > 1e-12) ? (unit_fft_128 * (double)M / 128.0) : 1e-6;
+                double beta = t_exe / denom_u;
+                double pre = t_pre / denom_u;
+                if (beta < 0.2) beta = 0.2;
+                if (beta > 50.0) beta = 50.0;
+                if (pre < 0.01) pre = 0.01;
+                if (pre > 20.0) pre = 20.0;
+                if (mode == NUFFT1_PSWF21) {
+                    out->pswf21_beta = beta;
+                    out->pswf21_pre = pre;
+                } else {
+                    out->pswf43_beta = beta;
+                    out->pswf43_pre = pre;
+                    score_43 = (t_exe * 1e9) / (double)(out_len * lanes);
+                }
+            }
+            nufft1_free_workspace(ws);
+            nufft1_free_plan(plan);
+            free(ptw_r);
+            free(ptw_i);
+            free(pfr);
+            free(pfi);
+            free(pcr);
+            free(pci);
+        }
+        out->bench_score_ns = score_43;
+    }
+    free(tx);
+    free(vy);
+    free(out_r);
+    free(out_i);
+    free(tw_r);
+    free(tw_i);
+    free(fr);
+    free(fi);
+    free(cr);
+    free(ci);
+    return 0;
 }

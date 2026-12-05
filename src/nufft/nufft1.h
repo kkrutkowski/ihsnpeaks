@@ -30,6 +30,27 @@ typedef struct {
     size_t cobra_len;
 } nufft1_external_sizes;
 
+typedef struct {
+    double f_alpha;
+    double f_b_alpha;
+    double f_b_fft_ratio;
+    int f_b_fft_fuse;
+    int f_bitrev_cobravo;
+    double pswf21_beta;
+    double pswf21_pre;
+    double pswf21_gamma;
+    double pswf43_beta;
+    double pswf43_pre;
+    double pswf43_gamma;
+    double bench_score_ns; /* lower = faster (representative NuFFT ns/point for best_variant selection) */
+} nufft1_scaling_t;
+
+const nufft1_scaling_t *nufft1_get_scaling(void);
+void nufft1_set_scaling(const nufft1_scaling_t *scaling);
+/* Calibrate CPU NuFFT scaling constants at runtime for the currently compiled ISA.
+ * level: 0 = fast, 1 = default, 2 = exhaustive. */
+int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level);
+
 /* External buffer sizing for single-precision NuFFT plans. */
 nufft1_external_sizes nufft1_external_sizes_for_plan(int N, nufft1_mode mode);
 

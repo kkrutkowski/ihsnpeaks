@@ -28,6 +28,20 @@ typedef enum { GB_EVAL_GBLS = 0, GB_EVAL_GBAW, GB_EVAL_BLS } gb_eval_mode;
 
 typedef enum { STATISTIC_AUTO = 0, STATISTIC_RAW, STATISTIC_BAYES, STATISTIC_CORRECTED } statistic_type_t;
 
+typedef enum {
+    OFFLOAD_MODE_AUTO = 0, /* Auto-enable default GPU (device 0) if available */
+    OFFLOAD_MODE_OFF,      /* Force CPU-only (--offload=off|none|cpu) */
+    OFFLOAD_MODE_ALL,      /* Multi-device offload across all GPUs (--offload=-1 | --offload=-) */
+    OFFLOAD_MODE_LIST,     /* Explicit device IDs (--offload=0 | --offload=[0,1,2]) */
+} offload_mode_t;
+
+typedef enum {
+    GRID_PRECISION_FP32 = 0,
+    GRID_PRECISION_FP16 = 1,
+} grid_precision_t;
+
+#define MAX_OFFLOAD_DEVICES 16
+
 static inline const char* statistic_name(statistic_type_t stat) {
     switch (stat) {
         case STATISTIC_AUTO:
@@ -318,6 +332,10 @@ typedef struct {
     bool singleResolvedUseAov;
     statistic_type_t singleResolvedStatistic;
     int bind_mode;
+    offload_mode_t offloadMode;
+    grid_precision_t gridPrecision;
+    int offloadDevices[MAX_OFFLOAD_DEVICES];
+    int numOffloadDevices;
     pthread_mutex_t mutex;
     bool mutex_initialized;
     int io_error;

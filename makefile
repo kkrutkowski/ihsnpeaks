@@ -3,6 +3,7 @@
 CC ?= cc
 AR ?= ar
 MIMALLOC ?= 0
+VULKAN ?= 1
 
 ifeq ($(origin CC),default)
 ifneq ($(origin cc),undefined)
@@ -124,12 +125,41 @@ else
     ALLOCATOR_CFLAGS := -DHAS_MIMALLOC=0
 endif
 
-CFLAGS_BASE = -D_GNU_SOURCE $(ALLOCATOR_CFLAGS) -march=native $(LTOFLAGS) -fno-sanitize=all -Wno-stringop-overflow -I$(MAKEFILE_DIR)include -I$(MAKEFILE_DIR)src/nufft -I$(BUILD_DIR) -I$(HWLOC_INC)
-LDFLAGS_BASE := -Wl,--gc-sections
-LDLIBS := -lm $(ALLOCATOR_LDLIBS)
-
 CC_RESOLVED := $(shell readlink -f $(shell command -v $(CC) 2>/dev/null) 2>/dev/null || command -v $(CC) 2>/dev/null)
 CC_VERSION := $(shell $(CC) --version 2>/dev/null | head -n 1)
+
+# Vulkan FP16+FP32 offload integration (downstream/offload)
+# - Static musl builds use FOREIGN_BRIDGE=1 (in-process host ld-linux + glibc bridge; musl uses mmap so no brk collision).
+# - Native glibc builds use FOREIGN_BRIDGE=0 (direct dlopen("libvulkan.so.1"), still linking libihsnpeaks_vk.a + libhwloc.a statically).
+GLSLC_BIN := $(shell command -v glslc 2>/dev/null || ([ -x /usr/local/VulkanSDK/default/bin/glslc ] && echo /usr/local/VulkanSDK/default/bin/glslc))
+OFFLOAD_DIR := $(MAKEFILE_DIR)downstream/offload
+OFFLOAD_BUILD_DIR := $(BUILD_DIR)/offload
+OFFLOAD_LIB := $(OFFLOAD_BUILD_DIR)/libihsnpeaks_vk.a
+HAS_VULKAN := 0
+VULKAN_FOREIGN_BRIDGE := 0
+VULKAN_CFLAGS := -DIHSNPEAKS_HAS_VULKAN=0
+VULKAN_DEP :=
+VULKAN_LINK :=
+VULKAN_LDLIBS :=
+ifeq ($(VULKAN),1)
+ifneq ($(strip $(GLSLC_BIN)),)
+    HAS_VULKAN := 1
+    VULKAN_CFLAGS := -DIHSNPEAKS_HAS_VULKAN=1 -I$(OFFLOAD_DIR)
+    VULKAN_DEP := $(OFFLOAD_LIB)
+    VULKAN_LINK := $(OFFLOAD_LIB)
+    ifneq ($(findstring musl,$(CC_RESOLVED)),)
+        VULKAN_FOREIGN_BRIDGE := 1
+    else
+        VULKAN_FOREIGN_BRIDGE := 0
+        STATIC_LDFLAGS :=
+        VULKAN_LDLIBS := -ldl
+    endif
+endif
+endif
+
+CFLAGS_BASE = -D_GNU_SOURCE $(ALLOCATOR_CFLAGS) $(VULKAN_CFLAGS) -march=native $(LTOFLAGS) -fno-sanitize=all -Wno-stringop-overflow -I$(MAKEFILE_DIR)include -I$(MAKEFILE_DIR)src/nufft -I$(BUILD_DIR) -I$(HWLOC_INC)
+LDFLAGS_BASE := -Wl,--gc-sections
+LDLIBS := -lm $(VULKAN_LDLIBS) $(ALLOCATOR_LDLIBS)
 
 # x86-64 feature-level detection is intentionally retained as build metadata
 # for future multi-dispatch/release selection. The current source build still
@@ -306,9 +336,12 @@ $(HWLOC_STAMP): $(HWLOC_BUILD_DIR)/Makefile
 
 $(HWLOC_LIB): $(HWLOC_STAMP)
 
-native: $(NUFFT_OBJ) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(HWLOC_LIB)
-	@echo "Compiling ihsnpeaks with PSWF NuFFT, qfits, and hwloc"
-	$(CC) $(CFLAGS) $(MAKEFILE_DIR)src/main.c $(NUFFT_OBJ) $(HWLOC_LIB) -lpthread $(STATIC_LDFLAGS) $(LDFLAGS_BASE) $(LDLIBS) -o ihsnpeaks
+$(OFFLOAD_LIB): FORCE | $(BUILD_DIR)
+	$(MAKE) -C $(OFFLOAD_DIR) BUILD_DIR="$(OFFLOAD_BUILD_DIR)" CC="$(CC)" AR="$(AR)" FOREIGN_BRIDGE=$(VULKAN_FOREIGN_BRIDGE)
+
+native: $(NUFFT_OBJ) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(HWLOC_LIB) $(VULKAN_DEP)
+	@echo "Compiling ihsnpeaks with PSWF NuFFT, qfits, hwloc$(if $(filter 1,$(HAS_VULKAN)),, (Vulkan disabled))$(if $(filter 1,$(HAS_VULKAN)), and Vulkan FP16+FP32 offload,)"
+	$(CC) $(CFLAGS) $(MAKEFILE_DIR)src/main.c $(NUFFT_OBJ) $(VULKAN_LINK) $(HWLOC_LIB) -lpthread $(STATIC_LDFLAGS) $(LDFLAGS_BASE) $(LDLIBS) -o ihsnpeaks
 	strip -s ihsnpeaks
 	@echo "Compilation complete"
 

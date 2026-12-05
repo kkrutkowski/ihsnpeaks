@@ -1,6 +1,6 @@
 FROM alpine:3.23 AS release-base
 
-RUN apk add --no-cache build-base python3 binutils file zig llvm
+RUN apk add --no-cache build-base python3 binutils file zig llvm shaderc spirv-tools
 
 WORKDIR /work
 COPY . /work

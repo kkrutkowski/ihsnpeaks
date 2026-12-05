@@ -52,9 +52,14 @@ static parameters init_parameters(int argc, char *argv[]) {
     params.gbEvalMode = GB_EVAL_GBLS;
     params.norm = NORM_L2;
     params.bind_mode = BIND_AUTO;
+    params.offloadMode = OFFLOAD_MODE_AUTO;
+    params.gridPrecision = GRID_PRECISION_FP32;
+    params.numOffloadDevices = 0;
 
     return params;
 }
+
+static void (*g_print_offload_devices_fn)(FILE *) = NULL;
 
 void print_parameters(parameters *params) {
     printf("Parsed parameters:\n");
@@ -111,6 +116,11 @@ void print_parameters(parameters *params) {
                            : params->bind_mode == BIND_STRICT ? "strict"
                            : params->bind_mode == BIND_CACHE  ? "cache"
                                                               : "auto");
+    printf("\tOffload mode: %s\n", params->offloadMode == OFFLOAD_MODE_OFF    ? "off (CPU only)"
+                                   : params->offloadMode == OFFLOAD_MODE_ALL  ? "all GPUs (-1)"
+                                   : params->offloadMode == OFFLOAD_MODE_LIST ? "explicit device list"
+                                                                              : "auto (default GPU)");
+    printf("\tGrid precision: %s\n", params->gridPrecision == GRID_PRECISION_FP16 ? "fp16" : "fp32");
     printf("\tLargest file's length: %i\n", params->maxLen);
     printf("\tAverage file's length: %llu\n", (unsigned long long)params->avgLen);
     printf("\tRead buffer size: %i\n", params->maxSize);
@@ -215,16 +225,109 @@ void print_help(char **argv) {
     printf("                            Detrending norm: l2 (least-squares, default) or l1 (IRLS L1 fitting)\n");
     printf("      --nfft, --nufft, --nufft1\n");
     printf("                            NuFFT backend: 43|pswf43 or 21|pswf21 (default: pswf43)\n");
-    printf("\n");
+    printf("      --offload[=SPEC]      Vulkan GPU offload (modes m0-m2; auto-enabled on device 0 when a GPU is present):\n");
+    printf("                            \t0 (default GPU), -1 or - (all GPUs), [0,1,2] (explicit device queue), off|none|cpu (CPU only)\n");
+    printf("      --fp16, --precision   Grid precision: fp32 (default) or fp16 (requires GPU FP16 support)\n");
     printf("\n");
     printf("      --debug               Print parameters before the computation (default: false)\n");
     printf("      --period              Print periods instead of frequencies (not recommended; frequency output is preferred)\n");
-    printf("      --generate            Probe hardware topology via hwloc, save to ~/.ihsnpeaks/hwloc_config, and exit\n\n");
+    printf("      --generate[=LEVEL]    Calibrate hardware topology, CPU NuFFT scaling, Vulkan pipelines/autotune,\n");
+    printf("                            and GPU+spares heuristics into ~/.ihsnpeaks/ and exit.\n");
+    printf("                            LEVEL: fast (quick), default (standard), or exhaustive (full sweep)\n\n");
     printf("  -h, --help                Display this help message and exit\n\n");
-    printf("Example:\n");
+    printf("Available Vulkan offload targets (Toeplitz-LS order):\n");
+    if (g_print_offload_devices_fn) {
+        g_print_offload_devices_fn(stdout);
+    } else {
+        printf("  (Vulkan offload not compiled into this build)\n");
+    }
+    printf("\nExample:\n");
     printf("  %s /path/to/target.dat 10.0 -o 10.0 -t15.0 --peaks=5 --debug -s \n", argv[0]);
     printf("  %s /path/to/list.tsv 10.0 --prefix /data/phot/ -o 10.0\n", argv[0]);
     printf("      (reads /data/phot/<entry> for every relative list entry; writes /path/to/list.out.tsv)\n");
+}
+
+static bool parse_offload_spec(const char *arg, parameters *params) {
+    if (!arg || arg[0] == '\0' || strcasecmp(arg, "auto") == 0) {
+        params->offloadMode = OFFLOAD_MODE_AUTO;
+        params->numOffloadDevices = 0;
+        return true;
+    }
+    if (strcasecmp(arg, "off") == 0 || strcasecmp(arg, "none") == 0 || strcasecmp(arg, "cpu") == 0 || strcasecmp(arg, "false") == 0) {
+        params->offloadMode = OFFLOAD_MODE_OFF;
+        params->numOffloadDevices = 0;
+        return true;
+    }
+    if (strcmp(arg, "-") == 0 || strcasecmp(arg, "all") == 0) {
+        params->offloadMode = OFFLOAD_MODE_ALL;
+        params->numOffloadDevices = 0;
+        return true;
+    }
+
+    /* Check for single signed integer (negative -> all GPUs, >= 0 -> explicit device ID) */
+    const char *p = arg;
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p != '[') {
+        errno = 0;
+        char *end = NULL;
+        long single = strtol(p, &end, 10);
+        if (errno == 0 && end != p) {
+            while (*end == ' ' || *end == '\t') ++end;
+            if (*end == '\0') {
+                if (single < 0) {
+                    params->offloadMode = OFFLOAD_MODE_ALL;
+                    params->numOffloadDevices = 0;
+                    return true;
+                }
+                if (single > INT_MAX) return false;
+                params->offloadMode = OFFLOAD_MODE_LIST;
+                params->offloadDevices[0] = (int)single;
+                params->numOffloadDevices = 1;
+                return true;
+            }
+        }
+    }
+
+    /* Parse comma-separated list, optionally wrapped in [ ... ] */
+    bool bracketed = false;
+    if (*p == '[') {
+        bracketed = true;
+        ++p;
+    }
+    int count = 0;
+    while (*p != '\0') {
+        while (*p == ' ' || *p == '\t') ++p;
+        if (bracketed && *p == ']') {
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p != '\0') return false;
+            break;
+        }
+        errno = 0;
+        char *end = NULL;
+        long val = strtol(p, &end, 10);
+        if (errno != 0 || end == p || val < 0 || val > INT_MAX) return false;
+        if (count >= MAX_OFFLOAD_DEVICES) return false;
+        params->offloadDevices[count++] = (int)val;
+        p = end;
+        while (*p == ' ' || *p == '\t') ++p;
+        if (*p == ',') {
+            ++p;
+            continue;
+        }
+        if (bracketed && *p == ']') {
+            ++p;
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p != '\0') return false;
+            break;
+        }
+        if (!bracketed && *p == '\0') break;
+        return false;
+    }
+    if (count == 0) return false;
+    params->offloadMode = OFFLOAD_MODE_LIST;
+    params->numOffloadDevices = count;
+    return true;
 }
 
 static bool parse_nufft_mode(const char *arg, nufft1_mode *mode) {
@@ -436,7 +539,10 @@ static parameters read_parameters(int argc, char *argv[]) {
         OPT_STRIP = 0xFD,
         OPT_PACK = 0xFE,
         OPT_GENERATE = 0xFB,
-        OPT_PREFIX = 0x100
+        OPT_PREFIX = 0x100,
+        OPT_OFFLOAD = 0x101,
+        OPT_FP16 = 0x102,
+        OPT_PRECISION = 0x103
     };  // OPT_PREWHITEN = 0xFB,
 
     // Define long options
@@ -478,6 +584,9 @@ static parameters read_parameters(int argc, char *argv[]) {
                                       {"pack", ko_no_argument, OPT_PACK},
                                       {"generate", ko_no_argument, OPT_GENERATE},
                                       {"prefix", ko_required_argument, OPT_PREFIX},
+                                      {"offload", ko_optional_argument, OPT_OFFLOAD},
+                                      {"fp16", ko_no_argument, OPT_FP16},
+                                      {"precision", ko_required_argument, OPT_PRECISION},
                                       {NULL, 0, 0}};
 
     // Validate positional fmax (argv[2])
@@ -699,6 +808,25 @@ static parameters read_parameters(int argc, char *argv[]) {
                     }
                 } else {
                     params.prefix = NULL;
+                }
+                break;
+            case OPT_OFFLOAD:
+                if (!parse_offload_spec(opt.arg, &params)) {
+                    fprintf(stderr, "Invalid --offload specification '%s'. Expected auto, off|none|cpu, 0, -1|-, or [0,1,2].\n", opt.arg ? opt.arg : "");
+                    exit(EXIT_FAILURE);
+                }
+                break;
+            case OPT_FP16:
+                params.gridPrecision = GRID_PRECISION_FP16;
+                break;
+            case OPT_PRECISION:
+                if (strcasecmp(opt.arg, "fp32") == 0 || strcasecmp(opt.arg, "f32") == 0 || strcasecmp(opt.arg, "float") == 0) {
+                    params.gridPrecision = GRID_PRECISION_FP32;
+                } else if (strcasecmp(opt.arg, "fp16") == 0 || strcasecmp(opt.arg, "f16") == 0 || strcasecmp(opt.arg, "half") == 0) {
+                    params.gridPrecision = GRID_PRECISION_FP16;
+                } else {
+                    fprintf(stderr, "Invalid --precision '%s'. Expected 'fp32' or 'fp16'.\n", opt.arg);
+                    exit(EXIT_FAILURE);
                 }
                 break;
             case '?': {

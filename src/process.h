@@ -1358,6 +1358,12 @@ static inline void process_target_offload(const char *in_file, const char *out_l
         int candidate_count = (int)buffer->nPeaks;
         if (grid.use_aov) {
             aov_sort_peaks(buffer->peaks, candidate_count, buffer, params, grid.df);
+            if (params->mode == 0 && target_statistic(buffer, params) == STATISTIC_BAYES) {
+                for (int k = 0; k < candidate_count; ++k) {
+                    float r2 = aov_get_stat(buffer, params, buffer->peaks[k].freq);
+                    buffer->peaks[k].r2 = float_is_finite_bits(r2) ? r2 : 0.0f;
+                }
+            }
         } else {
             sortPeaks(buffer->peaks, candidate_count, buffer, params, grid.df);
         }

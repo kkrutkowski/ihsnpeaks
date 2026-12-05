@@ -349,32 +349,54 @@ static void test_planner_matrix(void) {
         batch_role_plan_free(&plan_override);
     }
 
-    // 3d. Light vs heavy GPU regime + SMT non-overlap + large-M offload
+    // 3d. Light vs heavy GPU regime (-m0 spares, -m1/-m2 full-core reevaluation, SMT non-overlap, large-M offload)
     {
-        parameters p_light = make_dummy_params(2, 500, 2500, 3, false, 0, PERIODOGRAM_AOV);
-        batch_role_plan_t plan_light = batch_plan_roles(topo1, &p_light, &dgpu0, 1, 32, BIND_STRICT);
-        CHECK(plan_light.n_offload == 16, "light m2 expected 16 offload workers, got %d", plan_light.n_offload);
-        CHECK(plan_light.n_spare == 0, "light m2 expected 0 spares, got %d", plan_light.n_spare);
-        for (int i = 0; i < plan_light.n_workers; i++) {
-            CHECK(plan_light.workers[i].sched.policy == KT_POLICY_OTHER && plan_light.workers[i].sched.nice_val == KT_NICE_14,
-                  "light offload worker %d expected SCHED_OTHER nice 14", i);
+        /* -m0 light grid: 0 spares, optimal_streams offload workers at SCHED_OTHER nice 14 */
+        parameters p_light0 = make_dummy_params(0, 500, 2500, 3, false, 0, PERIODOGRAM_AOV);
+        batch_role_plan_t plan_light0 = batch_plan_roles(topo1, &p_light0, &dgpu0, 1, 32, BIND_STRICT);
+        CHECK(plan_light0.n_offload == 8, "light m0 expected 8 offload workers, got %d", plan_light0.n_offload);
+        CHECK(plan_light0.n_spare == 0, "light m0 expected 0 spares, got %d", plan_light0.n_spare);
+        for (int i = 0; i < plan_light0.n_workers; i++) {
+            CHECK(plan_light0.workers[i].sched.policy == KT_POLICY_OTHER && plan_light0.workers[i].sched.nice_val == KT_NICE_14,
+                  "light m0 offload worker %d expected SCHED_OTHER nice 14", i);
         }
-        batch_role_plan_free(&plan_light);
+        batch_role_plan_free(&plan_light0);
 
-        parameters p_heavy = make_dummy_params(2, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
-        batch_role_plan_t plan_heavy = batch_plan_roles(topo1, &p_heavy, &dgpu0, 1, 32, BIND_STRICT);
-        CHECK(plan_heavy.n_offload == 8, "heavy m2 expected 8 offload workers, got %d", plan_heavy.n_offload);
-        CHECK(plan_heavy.n_spare == 8, "heavy m2 expected 8 spare workers, got %d", plan_heavy.n_spare);
-        assert_no_smt_overlap(&plan_heavy, "heavy-1numa");
-        for (int i = 0; i < plan_heavy.n_workers; i++) {
-            if (plan_heavy.workers[i].role == WORKER_ROLE_OFFLOAD) {
-                CHECK(plan_heavy.workers[i].sched.policy == KT_POLICY_OTHER && plan_heavy.workers[i].sched.nice_val == KT_NICE_9,
-                      "heavy offload worker %d with spares expected SCHED_OTHER nice 9", i);
-            } else if (plan_heavy.workers[i].role == WORKER_ROLE_COMPUTE_SPARE) {
-                CHECK(plan_heavy.workers[i].sched.policy == KT_POLICY_IDLE, "spare worker %d expected SCHED_IDLE", i);
+        /* -m0 heavy grid: 8 offload (SCHED_OTHER nice 9) + 8 disjoint spares (SCHED_IDLE) */
+        parameters p_heavy0 = make_dummy_params(0, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
+        batch_role_plan_t plan_heavy0 = batch_plan_roles(topo1, &p_heavy0, &dgpu0, 1, 32, BIND_STRICT);
+        CHECK(plan_heavy0.n_offload == 8, "heavy m0 expected 8 offload workers, got %d", plan_heavy0.n_offload);
+        CHECK(plan_heavy0.n_spare == 8, "heavy m0 expected 8 spare workers, got %d", plan_heavy0.n_spare);
+        assert_no_smt_overlap(&plan_heavy0, "heavy-1numa-m0");
+        for (int i = 0; i < plan_heavy0.n_workers; i++) {
+            if (plan_heavy0.workers[i].role == WORKER_ROLE_OFFLOAD) {
+                CHECK(plan_heavy0.workers[i].sched.policy == KT_POLICY_OTHER && plan_heavy0.workers[i].sched.nice_val == KT_NICE_9,
+                      "heavy m0 offload worker %d with spares expected SCHED_OTHER nice 9", i);
+            } else if (plan_heavy0.workers[i].role == WORKER_ROLE_COMPUTE_SPARE) {
+                CHECK(plan_heavy0.workers[i].sched.policy == KT_POLICY_IDLE, "spare worker %d expected SCHED_IDLE", i);
             }
         }
-        batch_role_plan_free(&plan_heavy);
+        batch_role_plan_free(&plan_heavy0);
+
+        /* -m2 full-core offload+reeval: all 32 logical PUs as OFFLOAD, 0 spares, SCHED_BATCH nice 19 */
+        parameters p_m2 = make_dummy_params(2, 500, 64000, 1, false, 0, PERIODOGRAM_AOV);
+        batch_role_plan_t plan_m2 = batch_plan_roles(topo1, &p_m2, &dgpu0, 1, 32, BIND_STRICT);
+        CHECK(plan_m2.n_offload == 32, "m2 expected 32 full-core offload+reeval workers, got %d", plan_m2.n_offload);
+        CHECK(plan_m2.n_spare == 0, "m2 expected 0 spares, got %d", plan_m2.n_spare);
+        CHECK(plan_m2.workers[0].sched.policy == KT_POLICY_BATCH && plan_m2.workers[0].sched.nice_val == KT_NICE_14,
+              "m2 offload+reeval expected SCHED_BATCH nice 14");
+        batch_role_plan_free(&plan_m2);
+
+        /* -m1 switches SCHED_OTHER (M<2000) vs SCHED_BATCH (M>=2000) */
+        parameters p_m1_small = make_dummy_params(1, 500, 64000, 1, false, 0, PERIODOGRAM_AOV);
+        batch_role_plan_t plan_m1s = batch_plan_roles(topo1, &p_m1_small, &dgpu0, 1, 32, BIND_STRICT);
+        CHECK(plan_m1s.n_offload == 32 && plan_m1s.workers[0].sched.policy == KT_POLICY_OTHER, "m1 small-M expected SCHED_OTHER");
+        batch_role_plan_free(&plan_m1s);
+
+        parameters p_m1_large = make_dummy_params(1, 3000, 64000, 1, false, 0, PERIODOGRAM_AOV);
+        batch_role_plan_t plan_m1l = batch_plan_roles(topo1, &p_m1_large, &dgpu0, 1, 32, BIND_STRICT);
+        CHECK(plan_m1l.n_offload == 32 && plan_m1l.workers[0].sched.policy == KT_POLICY_BATCH, "m1 large-M expected SCHED_BATCH");
+        batch_role_plan_free(&plan_m1l);
 
         parameters p_bigm_gpu = make_dummy_params(2, 100000, 500000, 8, false, 0, PERIODOGRAM_AOV);
         batch_role_plan_t plan_bigm = batch_plan_roles(topo1, &p_bigm_gpu, &dgpu0, 1, 32, BIND_STRICT);
@@ -386,12 +408,12 @@ static void test_planner_matrix(void) {
 
     // 3e. iGPU/UMA & low-j spare disable
     {
-        parameters p_heavy = make_dummy_params(2, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
+        parameters p_heavy = make_dummy_params(0, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
         batch_role_plan_t plan_igpu = batch_plan_roles(topo1, &p_heavy, &igpu0, 1, 32, BIND_STRICT);
         CHECK(plan_igpu.n_spare == 0, "iGPU/UMA must disable spares (got %d)", plan_igpu.n_spare);
         batch_role_plan_free(&plan_igpu);
 
-        parameters p_lowj = make_dummy_params(2, 500, 500000, 8, false, 6, PERIODOGRAM_AOV);
+        parameters p_lowj = make_dummy_params(0, 500, 500000, 8, false, 6, PERIODOGRAM_AOV);
         batch_role_plan_t plan_lowj = batch_plan_roles(topo1, &p_lowj, &dgpu0, 1, 6, BIND_STRICT);
         CHECK(plan_lowj.n_spare == 0, "low -j 6 must disable spares (got %d)", plan_lowj.n_spare);
         CHECK(plan_lowj.n_offload == 6, "low -j 6 expected 6 offload workers, got %d", plan_lowj.n_offload);
@@ -401,7 +423,7 @@ static void test_planner_matrix(void) {
     // 3f. 2-NUMA + 1-GPU and 2-NUMA + 2-GPU placement, plus 1-NUMA + 2-GPU critical priority
     {
         topo_config_t* topo2 = make_synth_topo(2, 1, 8, 2, 32U * 1024U * 1024U, 1024U * 1024U);
-        parameters p_heavy = make_dummy_params(2, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
+        parameters p_heavy = make_dummy_params(0, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
 
         // 2-NUMA + 1-GPU (on NUMA 0)
         batch_role_plan_t p2n1g = batch_plan_roles(topo2, &p_heavy, &dgpu0, 1, 32, BIND_STRICT);

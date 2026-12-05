@@ -10,6 +10,7 @@ from pathlib import Path
 
 from variants import repo_root
 from hwloc_build import ensure_hwloc
+from offload_build import ensure_offload
 
 
 MACOS_ARCHES = (("x86_64", "x86_64-macos"), ("arm64", "aarch64-macos"))
@@ -147,16 +148,27 @@ def build_slice(
     variant_dir.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(scaling_source, variant_dir / "scaling.h")
 
+    offload_inc, offload_lib = ensure_offload(
+        root,
+        variant_dir,
+        " ".join(target_cmd),
+        ar=f"{zig} ar",
+        strip=strip,
+        foreign_bridge=False,
+    )
+
     wrapper = variant_dir / f"ihsnpeaks_macos_{arch_name}.c"
     obj = variant_dir / f"ihsnpeaks_macos_{arch_name}.o"
     thin = variant_dir / f"ihsnpeaks_macos_{arch_name}"
     write_text(wrapper, variant_wrapper_source())
 
+    vk_flags = ["-DIHSNPEAKS_HAS_VULKAN=1", f"-I{offload_inc}"] if offload_lib else ["-DIHSNPEAKS_HAS_VULKAN=0"]
     include_flags = [f"-I{root / 'include'}", f"-I{root / 'src/nufft'}", f"-I{variant_dir}", f"-I{root}", f"-I{hwloc_inc}"]
     common_flags = [
         target_stdflag,
         "-D_DARWIN_C_SOURCE",
         "-DHAS_MIMALLOC=0",
+        *vk_flags,
         "-Dconstexpr=const",
         "-O3",
         "-ffast-math",
@@ -168,7 +180,7 @@ def build_slice(
     ]
 
     run([*target_cmd, *common_flags, "-c", str(wrapper), "-o", str(obj)], root)
-    run([*target_cmd, "-Wl,-dead_strip", str(obj), str(hwloc_lib), "-lm", "-o", str(thin)], root)
+    run([*target_cmd, "-Wl,-dead_strip", str(obj), *([str(offload_lib)] if offload_lib else []), str(hwloc_lib), "-lm", "-o", str(thin)], root)
     try:
         run([strip, "-x", str(thin)], root)
     except subprocess.CalledProcessError:
