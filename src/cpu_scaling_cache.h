@@ -30,7 +30,12 @@ static inline bool cpu_scaling_load_variant(const char *variant_name, nufft1_sca
 
     bool found = false;
     bool in_section = false;
-    nufft1_scaling_t tmp = *nufft1_get_scaling();
+    nufft1_scaling_t tmp;
+    if (out) {
+        tmp = *out;
+    } else {
+        memset(&tmp, 0, sizeof(tmp));
+    }
     char line[512];
     while (fgets(line, sizeof(line), fp)) {
         size_t len = strlen(line);
@@ -222,7 +227,7 @@ static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, 
 }
 
 static inline void cpu_scaling_apply_cached(void) {
-    nufft1_scaling_t sc;
+    nufft1_scaling_t sc = *nufft1_get_scaling();
     if (cpu_scaling_load_variant(IHSNPEAKS_VARIANT_NAME, &sc, NULL, 0, NULL)) {
         nufft1_set_scaling(&sc);
     }

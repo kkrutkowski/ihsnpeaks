@@ -36,9 +36,10 @@ ENGINE_SRCS := \
 
 ENGINE_HDRS := $(wildcard $(SELF_DIR)/common/*.h $(SELF_DIR)/bitrev/*.h $(SELF_DIR)/fft/*.h $(SELF_DIR)/nufft/*.h $(SELF_DIR)/periodogram/*.h $(SELF_DIR)/linalg/*.h)
 
-ENGINE_CFLAGS := -O3 -std=gnu23 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-function -fno-math-errno -fno-trapping-math -ffp-contract=fast -ffunction-sections -fdata-sections -I$(SELF_DIR) -I$(GEN_DIR)
+VK_HDR_INC    := $(if $(wildcard /opt/vulkan-headers/include/vulkan/vulkan.h),-I/opt/vulkan-headers/include,)
+ENGINE_CFLAGS := -O3 -std=gnu23 -D_GNU_SOURCE -Wall -Wextra -Wno-unused-function -fno-math-errno -fno-trapping-math -ffp-contract=fast -ffunction-sections -fdata-sections -I$(SELF_DIR) -I$(GEN_DIR) $(VK_HDR_INC)
 SPV_CFLAGS    := -Os -std=gnu23 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -I$(GEN_DIR)
-BRIDGE_CFLAGS := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -ffunction-sections -fdata-sections -I$(SELF_DIR)
+BRIDGE_CFLAGS := -O3 -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -ffunction-sections -fdata-sections -I$(SELF_DIR) $(VK_HDR_INC)
 
 TARGET_LIB    := $(BUILD_DIR)/libihsnpeaks_vk.a
 

@@ -235,7 +235,7 @@ void print_help(char **argv) {
     printf("                            and GPU+spares heuristics into ~/.ihsnpeaks/ and exit.\n");
     printf("                            LEVEL: fast (quick), default (standard), or exhaustive (full sweep)\n\n");
     printf("  -h, --help                Display this help message and exit\n\n");
-    printf("Available Vulkan offload targets (Toeplitz-LS order):\n");
+    printf("Available Vulkan offload targets:\n");
     if (g_print_offload_devices_fn) {
         g_print_offload_devices_fn(stdout);
     } else {

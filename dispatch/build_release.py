@@ -537,6 +537,8 @@ def main(argv: list[str]) -> int:
             "-march=x86-64",
             "-mtune=generic",
             "-pthread",
+            f"-I{root}",
+            f"-I{root / 'src'}",
             f"-I{hwloc_inc}",
             "-c",
             str(dispatcher_c),

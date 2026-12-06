@@ -1,6 +1,9 @@
 FROM alpine:3.23 AS release-base
 
-RUN apk add --no-cache build-base python3 binutils file zig llvm shaderc spirv-tools
+RUN apk add --no-cache build-base python3 binutils file zig llvm shaderc spirv-tools vulkan-headers \
+    && mkdir -p /opt/vulkan-headers/include \
+    && ln -s /usr/include/vulkan /opt/vulkan-headers/include/vulkan \
+    && ([ -d /usr/include/vk_video ] && ln -s /usr/include/vk_video /opt/vulkan-headers/include/vk_video || true)
 
 WORKDIR /work
 COPY . /work

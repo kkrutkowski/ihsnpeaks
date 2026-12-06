@@ -13,11 +13,17 @@
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/futex.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef FUTEX_WAIT
+#define FUTEX_WAIT 0
+#endif
+#ifndef FUTEX_WAKE
+#define FUTEX_WAKE 1
+#endif
 
 /* Embedded blobs linked via .incbin assembly object */
 extern const uint8_t ihs_vk_glibc_stub_start[];
@@ -226,6 +232,11 @@ static void *boot_ld_linux_thread(void *arg) {
     char *argv0 = (char *)sp;
     memcpy(argv0, prog, prog_len);
 
+    /* Force glibc ptmalloc2 inside the foreign ld-linux stub to allocate via mmap()
+     * instead of brk(), preventing heap collisions with the outer musl static binary. */
+    static const char env_mmap_thr[] = "MALLOC_MMAP_THRESHOLD_=1";
+    static const char env_tunables[] = "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1";
+
     int envc = 0;
     if (environ) {
         while (environ[envc]) ++envc;
@@ -248,7 +259,7 @@ static void *boot_ld_linux_thread(void *arg) {
         {AT_NULL, {0}},
     };
     size_t auxv_n = sizeof(auxv) / sizeof(auxv[0]);
-    size_t words = 1 + 2 + 1 + (size_t)envc + 1 + auxv_n * 2;
+    size_t words = 1 + 2 + 1 + (size_t)envc + 2 + 1 + auxv_n * 2;
     sp &= ~15ULL;
     sp -= words * sizeof(uintptr_t);
     sp &= ~15ULL;
@@ -258,7 +269,12 @@ static void *boot_ld_linux_thread(void *arg) {
     *p++ = (uintptr_t)argv0;
     *p++ = (uintptr_t)argv1;
     *p++ = 0;
-    for (int i = 0; i < envc; ++i) *p++ = (uintptr_t)environ[i];
+    for (int i = 0; i < envc; ++i) {
+        if (strncmp(environ[i], "MALLOC_MMAP_THRESHOLD_=", 23) == 0 || strncmp(environ[i], "GLIBC_TUNABLES=", 15) == 0) continue;
+        *p++ = (uintptr_t)environ[i];
+    }
+    *p++ = (uintptr_t)env_mmap_thr;
+    *p++ = (uintptr_t)env_tunables;
     *p++ = 0;
     memcpy(p, auxv, sizeof(auxv));
 

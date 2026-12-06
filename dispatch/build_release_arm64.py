@@ -527,7 +527,7 @@ def main(argv: list[str]) -> int:
             "-march=armv8-a",
             "-pthread",
             f"-I{root}",
-            f"-I{root / 'src/nufft'}",
+            f"-I{root / 'src'}",
             f"-I{hwloc_inc}",
             "-c",
             str(dispatcher_c),
