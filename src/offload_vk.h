@@ -65,6 +65,7 @@ typedef struct {
     uint64_t min_spares_work_ihs;
     uint32_t max_spares_M;
     double gpu_vs_cpu_ratio;
+    int auto_offload; /* 1 = eligible for --offload=auto, 0 = weak iGPU slower than CPU */
 } offload_vk_device_tuning_t;
 
 static inline int offload_vk_spares_path(char *out, size_t out_sz) {
@@ -88,16 +89,17 @@ static inline bool offload_vk_load_device_tuning(const char *dev_name, offload_v
         if (!p1) continue;
         *p1 = '\0';
         if (strcmp(line, dev_name) != 0) continue;
-        int opt_s = 0;
+        int opt_s = 0, auto_ok = 1;
         unsigned long long min_aov = 0ULL, min_ihs = 0ULL;
         unsigned int max_m = 20000U;
         double ratio = 8.0;
-        if (sscanf(p1 + 1, "%d|%llu|%llu|%u|%lf", &opt_s, &min_aov, &min_ihs, &max_m, &ratio) == 5) {
+        if (sscanf(p1 + 1, "%d|%llu|%llu|%u|%lf|%d", &opt_s, &min_aov, &min_ihs, &max_m, &ratio, &auto_ok) == 6) {
             out->optimal_streams = (opt_s >= 1 && opt_s <= 32) ? opt_s : 0;
             out->min_spares_work_aov = (uint64_t)min_aov;
             out->min_spares_work_ihs = (uint64_t)min_ihs;
             out->max_spares_M = (uint32_t)max_m;
             out->gpu_vs_cpu_ratio = (ratio > 0.1) ? ratio : 8.0;
+            out->auto_offload = auto_ok ? 1 : 0;
             found = true;
             break;
         }
@@ -135,11 +137,11 @@ static inline int offload_vk_save_device_tuning(const char *dev_name, const offl
 
     FILE *fw = fopen(path, "w");
     if (!fw) return -1;
-    fprintf(fw, "# ihsnpeaks vulkan device tuning (optimal streams & conditional spares)\n");
-    fprintf(fw, "# device_name|optimal_streams|min_spares_work_aov|min_spares_work_ihs|max_spares_M|gpu_vs_cpu_ratio\n");
+    fprintf(fw, "# ihsnpeaks vulkan device tuning (optimal streams, conditional spares & auto_offload)\n");
+    fprintf(fw, "# device_name|optimal_streams|min_spares_work_aov|min_spares_work_ihs|max_spares_M|gpu_vs_cpu_ratio|auto_offload\n");
     for (int i = 0; i < n_kept; ++i) fprintf(fw, "%s\n", kept[i]);
-    fprintf(fw, "%s|%d|%" PRIu64 "|%" PRIu64 "|%u|%.2f\n", dev_name, t->optimal_streams, t->min_spares_work_aov, t->min_spares_work_ihs, t->max_spares_M,
-            t->gpu_vs_cpu_ratio);
+    fprintf(fw, "%s|%d|%" PRIu64 "|%" PRIu64 "|%u|%.2f|%d\n", dev_name, t->optimal_streams, t->min_spares_work_aov, t->min_spares_work_ihs, t->max_spares_M,
+            t->gpu_vs_cpu_ratio, t->auto_offload ? 1 : 0);
     fclose(fw);
     return 0;
 }
@@ -232,10 +234,15 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
 
     int out_n = 0;
     if (params->offloadMode == OFFLOAD_MODE_AUTO) {
-        /* Auto-enable on default device 0 if it is a GPU (discrete or integrated). */
+        /* Auto-enable on default device 0 if it is a GPU and not flagged auto_offload=0
+         * (weak iGPU empirically slower than CPU during --generate). */
         VkCDeviceInfo info;
         memset(&info, 0, sizeof(info));
         if (ihs_vk_device_info(0, &info) == 0 && info.is_gpu) {
+            offload_vk_device_tuning_t tun;
+            if (!info.is_discrete_gpu && offload_vk_load_device_tuning(info.name, &tun) && tun.auto_offload == 0) {
+                return 0; /* Weak iGPU slower than CPU -> stay on CPU under --offload=auto */
+            }
             if (params->gridPrecision == GRID_PRECISION_FP16 && !info.has_fp16) {
                 fprintf(stderr, "Error: Vulkan device [0] '%s' does not support FP16 compute.\n", info.name);
                 return -1;
@@ -306,6 +313,15 @@ static inline int offload_vk_run_sweep(void *user_ctx, int device_id, buffer_t *
     const int degree = (int)buffer->terms;
     const int backend = (params->gridMode == NUFFT1_PSWF21) ? 2 : 1; /* 1=PSWF43, 2=PSWF21 */
 
+    /* Silently skip degenerate inputs in batch mode (matching CPU path behavior). */
+    if (M < 2 * degree + 2) {
+        buffer->nPeaks = 0;
+        if (want_grid && buffer_ensure_power(buffer, (size_t)nfreq + 1U)) {
+            memset(buffer->power, 0, (size_t)nfreq * sizeof(float));
+        }
+        return 0;
+    }
+
     /* Effective uncertainties matching ihsnpeaks weight = 1 / (dy^2 + epsilon) (reusable TLS scratch) */
     static _Thread_local float *tls_dy_tmp = NULL;
     static _Thread_local size_t tls_dy_cap = 0;
@@ -361,6 +377,13 @@ static inline int offload_vk_run_sweep(void *user_ctx, int device_id, buffer_t *
                 rc = ihs_vk_run_ihs_peaks(fp16, buffer->x, buffer->y, dy_ptr, M, fmin, fstep, N, degree, backend, norm, device_id, threshold,
                                           params->oversamplingFactor, peak_limit, tls_pk_buf, &out_n, &overflow);
             }
+            if (rc == -4) {
+                /* Degenerate input (e.g. zero variance / zero total weight): skip cleanly in batch mode. */
+                buffer->nPeaks = 0;
+                if (!params->isFile) return 0;
+                fprintf(stderr, "Vulkan offload error (device %d, rc=%d): %s\n", device_id, rc, ihs_vk_last_error());
+                return rc;
+            }
             if (rc == 0 && overflow == 0) {
                 buffer->nPeaks = 0;
                 for (int i = 0; i < out_n; ++i) {
@@ -383,6 +406,11 @@ static inline int offload_vk_run_sweep(void *user_ctx, int device_id, buffer_t *
         rc = ihs_vk_run_fastchi2(fp16, buffer->x, buffer->y, dy_ptr, M, fmin, fstep, N, degree, backend, norm, device_id, buffer->power, NULL);
     } else {
         rc = ihs_vk_run_ihs(fp16, buffer->x, buffer->y, dy_ptr, M, fmin, fstep, N, degree, backend, norm, device_id, buffer->power);
+    }
+    if (rc == -4 && !params->isFile) {
+        buffer->nPeaks = 0;
+        memset(buffer->power, 0, (size_t)nfreq * sizeof(float));
+        return 0;
     }
     if (rc != 0) {
         fprintf(stderr, "Vulkan offload error (device %d, rc=%d): %s\n", device_id, rc, ihs_vk_last_error());

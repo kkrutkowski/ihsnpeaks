@@ -37,9 +37,9 @@
 #endif
 
 static int parse_generate_level(const char *s) {
-    if (!s || s[0] == '\0' || strcasecmp(s, "default") == 0 || strcasecmp(s, "standard") == 0) return 1;
+    if (!s || s[0] == '\0' || strcasecmp(s, "exhaustive") == 0 || strcasecmp(s, "full") == 0 || strcasecmp(s, "default") == 0) return 2;
+    if (strcasecmp(s, "standard") == 0 || strcasecmp(s, "medium") == 0) return 1;
     if (strcasecmp(s, "fast") == 0 || strcasecmp(s, "quick") == 0) return 0;
-    if (strcasecmp(s, "exhaustive") == 0 || strcasecmp(s, "full") == 0) return 2;
     return -1;
 }
 
@@ -47,11 +47,11 @@ static bool match_generate_invocation(int argc, char *argv[], int *out_level) {
     if (argc < 2) return false;
     const char *a1 = argv[1];
     if (strcmp(a1, "generate") == 0 || strcmp(a1, "--generate") == 0) {
-        int lvl = 1;
+        int lvl = 2;
         if (argc >= 3 && argv[2][0] != '-') {
             lvl = parse_generate_level(argv[2]);
             if (lvl < 0) {
-                fprintf(stderr, "Invalid --generate level '%s' (expected: fast, default, exhaustive).\n", argv[2]);
+                fprintf(stderr, "Invalid --generate level '%s' (expected: fast, standard, exhaustive).\n", argv[2]);
                 exit(EXIT_FAILURE);
             }
         }
@@ -61,7 +61,7 @@ static bool match_generate_invocation(int argc, char *argv[], int *out_level) {
     if (strncmp(a1, "--generate=", 11) == 0) {
         int lvl = parse_generate_level(a1 + 11);
         if (lvl < 0) {
-            fprintf(stderr, "Invalid --generate level '%s' (expected: fast, default, exhaustive).\n", a1 + 11);
+            fprintf(stderr, "Invalid --generate level '%s' (expected: fast, standard, exhaustive).\n", a1 + 11);
             exit(EXIT_FAILURE);
         }
         *out_level = lvl;
@@ -121,7 +121,7 @@ static double bench_dispatcher_synthetic(const char *dat_path, int n_lcs, double
 #endif
 
 static int run_generate_mode(int level) {
-    const char *level_name = (level == 0) ? "fast" : (level >= 2 ? "exhaustive" : "default");
+    const char *level_name = (level == 0) ? "fast" : (level == 1 ? "standard" : "exhaustive");
     printf("ihsnpeaks %s — generating hardware & calibration profile (level: %s)\n", IHSNPEAKS_VERSION, level_name);
     fflush(stdout);
 
@@ -195,7 +195,8 @@ static int run_generate_mode(int level) {
                 fclose(tf);
 
                 int eff_bind = (topo->num_numa_nodes > 1) ? BIND_STRICT : BIND_FALSE;
-                int cpu_lcs = (level == 0) ? 16 : (level >= 2 ? 64 : 32);
+                int min_cpu_lcs = (topo->total_workers > 0) ? topo->total_workers : 16;
+                int cpu_lcs = (level == 0) ? min_cpu_lcs : (level >= 2 ? min_cpu_lcs * 4 : min_cpu_lcs * 2);
 
                 double cpu_rate = bench_dispatcher_synthetic(tmp_path, cpu_lcs, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, NULL, 0, NULL, NULL);
                 /* Persist measured CPU throughput into cpu_scaling.conf */
@@ -261,6 +262,7 @@ static int run_generate_mode(int level) {
                     uint64_t min_aov = UINT64_MAX;
                     uint64_t min_ihs = UINT64_MAX;
                     double ref_gpu_rate = 0.0;
+                    double ref_gs_rate = 0.0;
                     for (int pi = 0; pi < n_probes; ++pi) {
                         const spares_probe_t *pr = &probes[pi];
                         int nl = (level >= 2) ? (pr->n_lcs * 2) : pr->n_lcs;
@@ -279,6 +281,7 @@ static int run_generate_mode(int level) {
                         desc.gpu_vs_cpu_ratio = (cpu_rate > 1e-6 && gpu_rate > 0.0) ? (gpu_rate / cpu_rate) : 8.0;
                         double gs_rate = bench_dispatcher_synthetic(tmp_path, nl, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers,
                                                                     eff_bind, &desc, 1, &vops, NULL);
+                        if (pr->is_aov && pr->d == 3) ref_gs_rate = gs_rate;
                         if (gs_rate > gpu_rate * 1.03) {
                             if (pr->is_aov && wscore < min_aov) min_aov = wscore;
                             if (!pr->is_aov && wscore < min_ihs) min_ihs = wscore;
@@ -286,12 +289,17 @@ static int run_generate_mode(int level) {
                     }
 
                     double ratio = (cpu_rate > 1e-6 && ref_gpu_rate > 0.0) ? (ref_gpu_rate / cpu_rate) : 8.0;
+                    double best_dev_rate = (ref_gs_rate > ref_gpu_rate) ? ref_gs_rate : ref_gpu_rate;
+                    /* Discrete GPUs always stay auto-eligible; integrated GPUs are auto-enabled
+                     * only when empirically faster than CPU-only by >= 5% (e.g. Vega 11 / Radeon 780M APUs). */
+                    int auto_ok = (info.is_discrete_gpu || best_dev_rate >= cpu_rate * 1.05) ? 1 : 0;
                     offload_vk_device_tuning_t tun = {
                         .optimal_streams = opt_streams,
                         .min_spares_work_aov = min_aov,
                         .min_spares_work_ihs = min_ihs,
                         .max_spares_M = 20000U,
                         .gpu_vs_cpu_ratio = ratio,
+                        .auto_offload = auto_ok,
                     };
                     offload_vk_save_device_tuning(info.name, &tun);
 
@@ -304,8 +312,8 @@ static int run_generate_mode(int level) {
                         snprintf(ihs_s, sizeof(ihs_s), "off");
                     else
                         snprintf(ihs_s, sizeof(ihs_s), ">=%llu", (unsigned long long)min_ihs);
-                    printf("      [%d] %s: streams=%d, CPU=%.0f lc/s, GPU(d3)=%.0f lc/s (%.1fx), spares(AoV:%s, IHS:%s)\n", info.id, info.name, opt_streams,
-                           cpu_rate, ref_gpu_rate, ratio, aov_s, ihs_s);
+                    printf("      [%d] %s: streams=%d, CPU=%.0f lc/s, GPU(d3)=%.0f lc/s (%.1fx), spares(AoV:%s, IHS:%s), auto=%s\n", info.id, info.name,
+                           opt_streams, cpu_rate, ref_gpu_rate, ratio, aov_s, ihs_s, auto_ok ? "on" : "off");
                     fflush(stdout);
                 }
                 unlink(tmp_path);
@@ -360,7 +368,7 @@ int main(int argc, char *argv[]) {
             print_help(argv);
             return 0;
         }
-        int gen_level = 1;
+        int gen_level = 2;
         if (match_generate_invocation(argc, argv, &gen_level)) {
             return run_generate_mode(gen_level);
         }

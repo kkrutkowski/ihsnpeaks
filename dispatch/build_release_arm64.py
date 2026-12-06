@@ -338,12 +338,12 @@ int main(int argc, char **argv) {{
     }}
 
     if (argc >= 2 && (strcmp(argv[1], "--generate") == 0 || strncmp(argv[1], "--generate=", 11) == 0 || strcmp(argv[1], "generate") == 0)) {{
-        int level = 1;
+        int level = 2;
         const char *lvl_s = NULL;
         if (strncmp(argv[1], "--generate=", 11) == 0) lvl_s = argv[1] + 11;
         else if (argc >= 3 && argv[2][0] != '-') lvl_s = argv[2];
         if (lvl_s && (strcasecmp(lvl_s, "fast") == 0 || strcasecmp(lvl_s, "quick") == 0)) level = 0;
-        else if (lvl_s && (strcasecmp(lvl_s, "exhaustive") == 0 || strcasecmp(lvl_s, "full") == 0)) level = 2;
+        else if (lvl_s && (strcasecmp(lvl_s, "standard") == 0 || strcasecmp(lvl_s, "medium") == 0)) level = 1;
 
         cpu_scaling_cache_t cache;
         if (!cpu_scaling_cache_load(&cache)) memset(&cache, 0, sizeof(cache));

@@ -1065,7 +1065,12 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     uint32_t w_off_elems = (uint32_t)(off_w / sbytes);
     uint32_t yw_off_elems = (uint32_t)(off_yw / sbytes);
 
-    VkNufftOutOrder nufft_order = is_half ? VK_NUFFT_ORDER_SLOT_BIT_REVERSED : VK_NUFFT_ORDER_SLOT_BIT_REVERSED_RAW;
+    /* Single-pass FFTs already fuse row_scale*deconv into the FFT epilogue; use RAW_DECONV
+     * for FP16 only on multi-stage global FFTs where it avoids a separate deconv pass. */
+    const bool fp16_raw = is_half && !choice.use_flat && plan && (plan->fft_plan.exec_mode == VK_PLAN_MULTISTAGE_GLOBAL) &&
+                          (vk_env_int_or("IHSNPEAKS_FP16_RAW_DECONV", 1) != 0);
+    const bool use_raw_deconv = (!is_half) || fp16_raw;
+    VkNufftOutOrder nufft_order = use_raw_deconv ? VK_NUFFT_ORDER_SLOT_BIT_REVERSED_RAW : VK_NUFFT_ORDER_SLOT_BIT_REVERSED;
     size_t subgrid_wg = vk_device_default_padded_wg(dev_cfg, 256u);
     size_t solve_wg = vk_device_default_padded_wg(dev_cfg, 128u);
     double block_df = (double)choice.nout * df;
@@ -1150,9 +1155,9 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
             goto cleanup;
         }
 
-        VkBufferSlice d_phi = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_phi_hat(plan, &slot->batch);
-        VkBufferSlice d_dec = is_half ? (VkBufferSlice){0} : vk_nufft1_get_slot_deconv(plan, &slot->batch);
-        if (!is_half && (!vk_slice_valid(d_phi) || !vk_slice_valid(d_dec))) {
+        VkBufferSlice d_phi = use_raw_deconv ? vk_nufft1_get_slot_phi_hat(plan, &slot->batch) : (VkBufferSlice){0};
+        VkBufferSlice d_dec = use_raw_deconv ? vk_nufft1_get_slot_deconv(plan, &slot->batch) : (VkBufferSlice){0};
+        if (use_raw_deconv && (!vk_slice_valid(d_phi) || !vk_slice_valid(d_dec))) {
             ret = TLS_VK_ERR_ALLOC;
             goto cleanup;
         }
@@ -1214,7 +1219,8 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
                 solve_wg,
                 false,
             };
-            if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, d_phi, d_dec, d_scr_s, solve_pow, d_cnd_s, has_cond, !is_half, &sp)) {
+            if (!vk_record_fastchi2_solve(rt->ctx, &slot->batch, prec, df_vk, d_trig_s, d_phi, d_dec, d_scr_s, solve_pow, d_cnd_s, has_cond, use_raw_deconv,
+                                          &sp)) {
                 ret = TLS_VK_ERR_RUNTIME;
                 goto cleanup;
             }

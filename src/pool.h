@@ -390,13 +390,18 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
         bool all_discrete = true;
         bool any_explicit_no = false;
         bool wants_spares = false;
+        bool all_weak = (local_ndevs > 0);
         int total_streams = 0;
+        int total_rec_streams = 0;
         for (int g = 0; g < local_ndevs; g++) {
             if (!local_devs[g]->is_discrete) all_discrete = false;
             if (local_devs[g]->spares_beneficial < 0) any_explicit_no = true;
             if (batch_workload_wants_spares(params, local_devs[g])) wants_spares = true;
-            int s = (local_devs[g]->optimal_streams > 0) ? local_devs[g]->optimal_streams : local_devs[g]->recommended_streams;
-            total_streams += (s > 0) ? s : 8;
+            if (!(local_devs[g]->gpu_vs_cpu_ratio > 0.0 && local_devs[g]->gpu_vs_cpu_ratio < 0.5)) all_weak = false;
+            int rec_s = (local_devs[g]->recommended_streams > 0) ? local_devs[g]->recommended_streams : 8;
+            int opt_s = (local_devs[g]->optimal_streams > 0) ? local_devs[g]->optimal_streams : rec_s;
+            total_rec_streams += rec_s;
+            total_streams += opt_s;
         }
         if (any_explicit_no || params->mode >= 1) {
             wants_spares = false;
@@ -410,7 +415,10 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
              * GPU submission concurrency stays bounded by VkDeviceRuntime::num_slots. */
             k_offload = local_budget;
         } else if (wants_spares) {
-            k_offload = total_streams;
+            /* Heavy -m0 grids: cap offload workers to recommended_streams (e.g. 8 on dGPU),
+             * or 2 per weak iGPU (gpu_vs_cpu_ratio < 0.5) so CPU spares keep most cores. */
+            k_offload = (total_rec_streams < total_streams) ? total_rec_streams : total_streams;
+            if (all_weak && k_offload > 2 * local_ndevs) k_offload = 2 * local_ndevs;
             if (k_offload > local_budget) k_offload = local_budget;
             if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
         } else {
@@ -505,7 +513,9 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             }
         }
 
-        // Pass 3: place WORKER_ROLE_COMPUTE_SPARE strictly on disjoint physical cores.
+        // Pass 3: place WORKER_ROLE_COMPUTE_SPARE strictly on disjoint physical cores
+        // (both phase1 and phase2 SMT siblings of non-offload cores, preserving zero SMT
+        // overlap with WORKER_ROLE_OFFLOAD while maximizing spare CPU throughput).
         int local_spares = 0;
         if (wants_spares && !params->idle) {
             for (int di = 0; di < n_local_doms; di++) {
@@ -513,6 +523,28 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                 const l3_domain_t* dom = &topo->domains[p];
                 while (p1_cursor[p] < dom->phase1_count && dom_used[p] < dom_cap[p]) {
                     const pu_binding_t* b = &dom->phase1[p1_cursor[p]++];
+                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
+                        continue;
+                    }
+                    worker_plan_t wp = {
+                        .role = WORKER_ROLE_COMPUTE_SPARE,
+                        .sched = kt_sched_idle(),
+                        .pool_idx = p,
+                        .numa_node_idx = n,
+                        .core_idx = b->core_idx,
+                        .os_pu_index = b->os_pu_index,
+                        .bind_mode = bind_mode,
+                        .offload_device_id = -1,
+                    };
+                    if (!batch_plan_append(&plan, &cap, &wp)) {
+                        batch_role_plan_free(&plan);
+                        return plan;
+                    }
+                    dom_used[p]++;
+                    local_spares++;
+                }
+                while (p2_cursor[p] < dom->phase2_count && dom_used[p] < dom_cap[p]) {
+                    const pu_binding_t* b = &dom->phase2[p2_cursor[p]++];
                     if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
                         continue;
                     }
@@ -671,13 +703,21 @@ static l3_dispatcher_t* l3_dispatcher_create_ex(parameters* params, const topo_c
     }
 
     if (d->plan.n_spare > 0 && d->plan.n_offload > 0) {
-        double max_ratio = 4.0;
+        double max_ratio = 0.0;
+        bool has_ratio = false;
         for (int g = 0; g < ndevs; g++) {
-            if (devs && devs[g].gpu_vs_cpu_ratio > max_ratio) max_ratio = devs[g].gpu_vs_cpu_ratio;
+            if (devs && devs[g].gpu_vs_cpu_ratio > 0.0) {
+                has_ratio = true;
+                if (devs[g].gpu_vs_cpu_ratio > max_ratio) max_ratio = devs[g].gpu_vs_cpu_ratio;
+            }
         }
-        long guard = (long)ceil(max_ratio) * (long)d->plan.n_spare;
-        if (guard < 2) guard = 2;
-        d->spare_tail_guard = guard;
+        if (!has_ratio) max_ratio = 4.0;
+        /* Only guard tail when GPU is faster than CPU; for weak iGPUs (<1.5x), let CPU spares drain to the end. */
+        if (max_ratio >= 1.5) {
+            long guard = (long)ceil(max_ratio) * (long)d->plan.n_spare;
+            if (guard < 2) guard = 2;
+            d->spare_tail_guard = guard;
+        }
     }
 
     d->n_workers = d->plan.n_workers;

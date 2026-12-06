@@ -233,7 +233,7 @@ void print_help(char **argv) {
     printf("      --period              Print periods instead of frequencies (not recommended; frequency output is preferred)\n");
     printf("      --generate[=LEVEL]    Calibrate hardware topology, CPU NuFFT scaling, Vulkan pipelines/autotune,\n");
     printf("                            and GPU+spares heuristics into ~/.ihsnpeaks/ and exit.\n");
-    printf("                            LEVEL: fast (quick), default (standard), or exhaustive (full sweep)\n\n");
+    printf("                            LEVEL: fast (quick), standard, or exhaustive (default)\n\n");
     printf("  -h, --help                Display this help message and exit\n\n");
     printf("Available Vulkan offload targets:\n");
     if (g_print_offload_devices_fn) {

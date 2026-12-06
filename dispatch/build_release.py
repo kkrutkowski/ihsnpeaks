@@ -321,19 +321,19 @@ int main(int argc, char **argv) {{
         return 2;
     }}
 
-    /* Multi-ISA calibration when --generate[=fast|default|exhaustive] is invoked */
+    /* Multi-ISA calibration when --generate[=fast|standard|exhaustive] is invoked */
     if (argc > 1 && (strcmp(argv[1], "generate") == 0 || strcmp(argv[1], "--generate") == 0 || strncmp(argv[1], "--generate=", 11) == 0)) {{
-        int level = 1;
+        int level = 2;
         if (strncmp(argv[1], "--generate=", 11) == 0) {{
             if (strcmp(argv[1] + 11, "fast") == 0) level = 0;
-            else if (strcmp(argv[1] + 11, "exhaustive") == 0) level = 2;
+            else if (strcmp(argv[1] + 11, "standard") == 0) level = 1;
         }}
         cpu_scaling_entry_t entries[16];
         int n_cal = 0;
         const ihsnpeaks_variant_entry *best_entry = NULL;
         double best_score = 1e30;
         printf("[CPU ISA] Calibrating host-supported microarchitectures (mode=%s)...\\n",
-               level == 0 ? "fast" : (level == 2 ? "exhaustive" : "default"));
+               level == 0 ? "fast" : (level == 1 ? "standard" : "exhaustive"));
         fflush(stdout);
         for (size_t i = 0; i < n && n_cal < 16; ++i) {{
             const ihsnpeaks_variant_entry *entry = &ihsnpeaks_variants[i];

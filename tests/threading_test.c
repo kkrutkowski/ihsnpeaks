@@ -362,11 +362,11 @@ static void test_planner_matrix(void) {
         }
         batch_role_plan_free(&plan_light0);
 
-        /* -m0 heavy grid: 8 offload (SCHED_OTHER nice 9) + 8 disjoint spares (SCHED_IDLE) */
+        /* -m0 heavy grid: 8 offload (SCHED_OTHER nice 9) + 16 disjoint spares (8 cores x 2 SMT, SCHED_IDLE) */
         parameters p_heavy0 = make_dummy_params(0, 500, 500000, 8, false, 0, PERIODOGRAM_AOV);
         batch_role_plan_t plan_heavy0 = batch_plan_roles(topo1, &p_heavy0, &dgpu0, 1, 32, BIND_STRICT);
         CHECK(plan_heavy0.n_offload == 8, "heavy m0 expected 8 offload workers, got %d", plan_heavy0.n_offload);
-        CHECK(plan_heavy0.n_spare == 8, "heavy m0 expected 8 spare workers, got %d", plan_heavy0.n_spare);
+        CHECK(plan_heavy0.n_spare == 16, "heavy m0 expected 16 spare workers, got %d", plan_heavy0.n_spare);
         assert_no_smt_overlap(&plan_heavy0, "heavy-1numa-m0");
         for (int i = 0; i < plan_heavy0.n_workers; i++) {
             if (plan_heavy0.workers[i].role == WORKER_ROLE_OFFLOAD) {
