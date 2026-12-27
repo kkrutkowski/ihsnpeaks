@@ -49,6 +49,8 @@ def ensure_hwloc(
     ldflags: list[str] | None = None,
     host: str | None = None,
     stamp_name: str = ".hwloc_built",
+    jobs: int | None = None,
+    tarball_path: Path | None = None,
 ) -> tuple[Path, Path]:
     """Build hwloc static library for the given target cross-compiler.
 
@@ -88,7 +90,11 @@ def ensure_hwloc(
 
     tarball = build_root / f"hwloc-{HWLOC_VERSION}.tar.gz"
     if not tarball.exists():
-        _download_hwloc_tarball(tarball)
+        if tarball_path is not None and tarball_path.exists():
+            tarball.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(tarball_path, tarball)
+        else:
+            _download_hwloc_tarball(tarball)
     src_dir = _extract_hwloc(tarball, build_root)
 
     hwloc_build = build_root / "hwloc-build"
@@ -174,9 +180,10 @@ def ensure_hwloc(
     # library). Skipping utils/ avoids a known zig-cc Mach-O linker failure
     # when the cross-built utils try to link against libhwloc.a — and we
     # don't need the hwloc CLI tools anyway.
-    print(f"+ make -C {hwloc_build} SUBDIRS='include hwloc'", flush=True)
+    make_jobs = jobs if (jobs is not None and jobs > 0) else (os.cpu_count() or 2)
+    print(f"+ make -C {hwloc_build} SUBDIRS='include hwloc' -j{make_jobs}", flush=True)
     subprocess.run(
-        ["make", "SUBDIRS=include hwloc", f"-j{os.cpu_count() or 2}"],
+        ["make", "SUBDIRS=include hwloc", f"-j{make_jobs}"],
         cwd=hwloc_build,
         env=env,
         check=True,

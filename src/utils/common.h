@@ -26,6 +26,47 @@ typedef enum {
 
 typedef enum { GB_EVAL_GBLS = 0, GB_EVAL_GBAW, GB_EVAL_BLS } gb_eval_mode;
 
+typedef enum {
+    SORT_MODE_AUTO = 0,
+    SORT_MODE_CSORT_6 = 6,
+    SORT_MODE_CSORT_7 = 7,
+    SORT_MODE_CSORT_8 = 8,
+    SORT_MODE_CSORT_9 = 9,
+    SORT_MODE_CSORT_10 = 10,
+    SORT_MODE_RHSORT_16 = 16,
+} sort_mode_t;
+
+static inline const char* sort_mode_name(sort_mode_t mode) {
+    switch (mode) {
+        case SORT_MODE_AUTO:
+            return "auto";
+        case SORT_MODE_CSORT_6:
+            return "csort-6 (64 bins)";
+        case SORT_MODE_CSORT_7:
+            return "csort-7 (128 bins)";
+        case SORT_MODE_CSORT_8:
+            return "csort-8 (256 bins)";
+        case SORT_MODE_CSORT_9:
+            return "csort-9 (512 bins)";
+        case SORT_MODE_CSORT_10:
+            return "csort-10 (1024 bins)";
+        case SORT_MODE_RHSORT_16:
+            return "rhsort-16 (exact 16-bit)";
+        default:
+            return "unknown";
+    }
+}
+
+static inline size_t rhsort_scratch_capacity(size_t max_len) {
+    size_t target = max_len * 5U;
+    if (target > 65536U) target = 65536U;
+    target += 64U;
+    if (target < max_len) target = max_len;
+    return target;
+}
+
+static inline size_t gb_scratch_elems(size_t max_len) { return (2U * max_len) + 16U; }
+
 typedef enum { STATISTIC_AUTO = 0, STATISTIC_RAW, STATISTIC_BAYES, STATISTIC_CORRECTED } statistic_type_t;
 
 typedef enum {
@@ -194,7 +235,10 @@ typedef struct {
     float* dy;
     float* wy;
 
-    size_t* pidx;  // phase indices for counting sort
+    size_t* pidx;  // phase indices for counting sort (kept for legacy callers)
+    uint64_t* rhAux;
+    size_t rhAuxCap;
+    size_t gbBufElems;
 
     void** buf;
 
@@ -272,14 +316,14 @@ static inline float bf16_to_float(uint16_t bf) {
 }
 
 typedef union {
-    uint64_t data;  // The raw 64-bit representation
+    uint64_t data;  // The raw 64-bit representation (low 16 bits = phase key)
     struct {
-        uint16_t key;     // 16-bit phase key (10-bit phase: 0..1023)
+        uint16_t key;     // 16-bit phase key (6..16 bits)
         uint16_t weight;  // 16-bit bfloat16 weight
         float val;        // 32-bit floating-point value (y)
     } packed;
     struct {
-        uint16_t key;  // 16-bit key
+        uint16_t key;  // 16-bit phase key (6..16 bits)
         uint16_t idx;  // 16-bit index
         float val;     // 32-bit floating-point value
     } parts;
@@ -316,6 +360,7 @@ typedef struct {
     periodogram_method periodogramMethod;
     statistic_type_t statistic;
     gb_eval_mode gbEvalMode;
+    sort_mode_t sortMode;
     norm_type norm;
     norm_type detrend_norm;
     bool isFile;

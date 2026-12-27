@@ -14,6 +14,9 @@
 #endif
 #include "nufft1.c"
 
+#define IHSNPEAKS_CONV_KERNELS_ONLY 1
+#include "../utils/bls.h"
+
 static double now_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -664,6 +667,15 @@ int main(int argc, char **argv) {
     }
     printf("scaling: fitted beta21=%.4f beta43=%.4f pre21=%.4f pre43=%.4f gamma21=%.4f gamma43=%.4f\n", b_beta21, b_beta43, b_pre21, b_pre43, gamma21, gamma43);
 
+    conv_scaling_t conv_sc = conv_scaling_defaults();
+    if (conv_calibrate_runtime(&conv_sc, 1) != 0) {
+        printf("scaling: conv/BLS calibration failed; using fallback defaults\n");
+    } else {
+        char conv_sum[160];
+        conv_format_summary(&conv_sc, conv_sum, sizeof(conv_sum));
+        printf("scaling: conv/BLS strategies: %s\n", conv_sum);
+    }
+
     FILE *f = fopen(path, "w");
     if (!f) return 1;
     fprintf(f,
@@ -677,8 +689,31 @@ int main(int argc, char **argv) {
             "#define F_PSWF43_B_PPOLY_BETA %.10g\n"
             "#define F_PSWF43_B_PPOLY_PRE %.10g\n"
             "#define F_PSWF43_GAMMA %.10g\n"
-            "#define F_BITREV_COBRAVO %d\n",
-            b_alpha, b_alpha, b_fuse, b_beta21, b_pre21, gamma21, b_beta43, b_pre43, gamma43, use_cobravo);
+            "#define F_BITREV_COBRAVO %d\n"
+            "#define CONV_GB_STRAT_B0 %u\n"
+            "#define CONV_GB_STRAT_B1 %u\n"
+            "#define CONV_GB_STRAT_B2 %u\n"
+            "#define CONV_GB_STRAT_B3 %u\n"
+            "#define CONV_GB_STRAT_B4 %u\n"
+            "#define CONV_GB_STRAT_B5 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B0 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B1 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B2 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B3 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B4 %u\n"
+            "#define CONV_BLS_SINGLE_STRAT_B5 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B0 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B1 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B2 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B3 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B4 %u\n"
+            "#define CONV_BLS_MULTI_STRAT_B5 %u\n",
+            b_alpha, b_alpha, b_fuse, b_beta21, b_pre21, gamma21, b_beta43, b_pre43, gamma43, use_cobravo, (unsigned)conv_sc.gb_strat[0],
+            (unsigned)conv_sc.gb_strat[1], (unsigned)conv_sc.gb_strat[2], (unsigned)conv_sc.gb_strat[3], (unsigned)conv_sc.gb_strat[4],
+            (unsigned)conv_sc.gb_strat[5], (unsigned)conv_sc.bls_single_strat[0], (unsigned)conv_sc.bls_single_strat[1], (unsigned)conv_sc.bls_single_strat[2],
+            (unsigned)conv_sc.bls_single_strat[3], (unsigned)conv_sc.bls_single_strat[4], (unsigned)conv_sc.bls_single_strat[5],
+            (unsigned)conv_sc.bls_multi_strat[0], (unsigned)conv_sc.bls_multi_strat[1], (unsigned)conv_sc.bls_multi_strat[2],
+            (unsigned)conv_sc.bls_multi_strat[3], (unsigned)conv_sc.bls_multi_strat[4], (unsigned)conv_sc.bls_multi_strat[5]);
     fclose(f);
     return 0;
 }

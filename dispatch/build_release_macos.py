@@ -2,22 +2,38 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import platform
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 
 from variants import repo_root
-from hwloc_build import ensure_hwloc
+from hwloc_build import HWLOC_VERSION, _download_hwloc_tarball, ensure_hwloc
 from offload_build import ensure_offload
 
 
 MACOS_ARCHES = (("x86_64", "x86_64-macos"), ("arm64", "aarch64-macos"))
+_PRINT_LOCK = threading.Lock()
 
 
-def run(cmd: list[str], cwd: Path) -> None:
-    print("+ " + " ".join(cmd), flush=True)
+def log(msg: str) -> None:
+    with _PRINT_LOCK:
+        print(msg, flush=True)
+
+
+def default_jobs() -> int:
+    env_jobs = os.environ.get("JOBS", "").strip()
+    if env_jobs.isdigit() and int(env_jobs) > 0:
+        return int(env_jobs)
+    return os.cpu_count() or 1
+
+
+def run(cmd: list[str], cwd: Path, tag: str | None = None) -> None:
+    prefix = f"[{tag}] " if tag else ""
+    log(f"{prefix}+ " + " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
@@ -139,10 +155,11 @@ def build_slice(
     sdk_path: str | None,
     hwloc_inc: Path,
     hwloc_lib: Path,
+    sub_jobs: int,
 ) -> Path:
     target_cmd = target_cc_command(zig, target, macos_min_version, sdk_path)
     target_stdflag = detect_stdflag_cmd(target_cmd, root)
-    print(f"Target {arch_name} C standard: {target_stdflag}", flush=True)
+    log(f"[{arch_name}] Target {arch_name} C standard: {target_stdflag}")
 
     variant_dir = build_root / arch_name
     variant_dir.mkdir(parents=True, exist_ok=True)
@@ -155,6 +172,7 @@ def build_slice(
         ar=f"{zig} ar",
         strip=strip,
         foreign_bridge=False,
+        jobs=sub_jobs,
     )
 
     wrapper = variant_dir / f"ihsnpeaks_macos_{arch_name}.c"
@@ -179,12 +197,12 @@ def build_slice(
         *include_flags,
     ]
 
-    run([*target_cmd, *common_flags, "-c", str(wrapper), "-o", str(obj)], root)
-    run([*target_cmd, "-Wl,-dead_strip", str(obj), *([str(offload_lib)] if offload_lib else []), str(hwloc_lib), "-lm", "-o", str(thin)], root)
+    run([*target_cmd, *common_flags, "-c", str(wrapper), "-o", str(obj)], root, tag=arch_name)
+    run([*target_cmd, "-Wl,-dead_strip", str(obj), *([str(offload_lib)] if offload_lib else []), str(hwloc_lib), "-lm", "-o", str(thin)], root, tag=arch_name)
     try:
-        run([strip, "-x", str(thin)], root)
+        run([strip, "-x", str(thin)], root, tag=arch_name)
     except subprocess.CalledProcessError:
-        print(f"Warning: strip failed for {thin}; keeping unstripped Mach-O slice.", flush=True)
+        log(f"[{arch_name}] Warning: strip failed for {thin}; keeping unstripped Mach-O slice.")
     return thin
 
 
@@ -198,11 +216,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lipo", default=os.environ.get("LIPO", first_existing_tool(("llvm-lipo", "lipo"))))
     parser.add_argument("--macos-min-version", default=os.environ.get("MACOS_MIN_VERSION", "12.0"))
     parser.add_argument("--sdk", default=os.environ.get("MACOS_SDK_PATH") or os.environ.get("MACOS_SDK"))
+    parser.add_argument("-j", "--jobs", type=int, default=default_jobs(), help="Parallel compile workers (default: CPU count).")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
+    jobs = max(1, args.jobs)
     root = repo_root()
     build_root = args.build_dir if args.build_dir.is_absolute() else root / args.build_dir
     output = args.output if args.output.is_absolute() else root / args.output
@@ -216,38 +236,47 @@ def main() -> None:
         raise SystemExit(f"MACOS_SDK_PATH points to a missing path: {sdk_path}")
 
     host_stdflag = detect_stdflag_cmd([host_cc], root)
-    print(f"Host C standard: {host_stdflag}", flush=True)
+    log(f"Host C standard: {host_stdflag} (jobs={jobs})")
 
     scaling_source = macos_scaling_source(root, build_root, host_cc, host_stdflag)
 
-    # Build hwloc per arch slice — each arch needs its own static lib built
-    # with the correct zig cc target flags.
-    hwloc_by_arch: dict[str, tuple[Path, Path]] = {}
-    for arch_name, target in MACOS_ARCHES:
+    # Download hwloc tarball once into build_root so parallel arch slices share it cleanly.
+    shared_tarball = build_root / f"hwloc-{HWLOC_VERSION}.tar.gz"
+    if not shared_tarball.exists():
+        _download_hwloc_tarball(shared_tarball)
+
+    slice_workers = min(jobs, len(MACOS_ARCHES))
+    sub_jobs = max(1, jobs // slice_workers)
+
+    def build_arch_all(arch_name: str, target: str) -> Path:
         arch_build_root = build_root / arch_name
         arch_build_root.mkdir(parents=True, exist_ok=True)
         cc_cmd = target_cc_command(zig, target, args.macos_min_version, sdk_path)
         hwloc_triple = "x86_64-apple-darwin" if "x86_64" in target else "aarch64-apple-darwin"
-        hwloc_by_arch[arch_name] = ensure_hwloc(
+        hwloc_inc, hwloc_lib = ensure_hwloc(
             root,
             arch_build_root,
             cc_cmd,
             host=hwloc_triple,
             stamp_name=f".hwloc_built_{arch_name}",
+            jobs=sub_jobs,
+            tarball_path=shared_tarball,
+        )
+        return build_slice(
+            root, build_root, zig, strip, arch_name, target, scaling_source, args.macos_min_version, sdk_path, hwloc_inc, hwloc_lib, sub_jobs
         )
 
-    thin_outputs = [
-        build_slice(root, build_root, zig, strip, arch_name, target, scaling_source, args.macos_min_version, sdk_path, *hwloc_by_arch[arch_name])
-        for arch_name, target in MACOS_ARCHES
-    ]
+    with ThreadPoolExecutor(max_workers=slice_workers) as pool:
+        futs = [pool.submit(build_arch_all, arch_name, target) for arch_name, target in MACOS_ARCHES]
+        thin_outputs = [fut.result() for fut in futs]
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    run([lipo, "-create", *[str(path) for path in thin_outputs], "-output", str(output)], root)
+    run([lipo, "-create", *[str(path) for path in thin_outputs], "-output", str(output)], root, tag="lipo")
     try:
-        run([strip, "-x", str(output)], root)
+        run([strip, "-x", str(output)], root, tag="strip")
     except subprocess.CalledProcessError:
-        print(f"Warning: strip failed for {output}; keeping unstripped universal Mach-O binary.", flush=True)
-    print(f"macOS universal release binary: {output}", flush=True)
+        log(f"Warning: strip failed for {output}; keeping unstripped universal Mach-O binary.")
+    log(f"macOS universal release binary: {output}")
 
 
 if __name__ == "__main__":

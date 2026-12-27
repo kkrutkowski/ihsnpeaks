@@ -2,17 +2,34 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import platform
 import shutil
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from variants import repo_root
 from hwloc_build import ensure_hwloc
 from offload_build import ensure_offload
+
+
+_PRINT_LOCK = threading.Lock()
+
+
+def log(msg: str) -> None:
+    with _PRINT_LOCK:
+        print(msg, flush=True)
+
+
+def default_jobs() -> int:
+    env_jobs = os.environ.get("JOBS", "").strip()
+    if env_jobs.isdigit() and int(env_jobs) > 0:
+        return int(env_jobs)
+    return os.cpu_count() or 1
 
 
 
@@ -53,8 +70,9 @@ ARM_DISPATCH_ORDER = (
 )
 
 
-def run(cmd: list[str], cwd: Path) -> None:
-    print("+ " + " ".join(cmd), flush=True)
+def run(cmd: list[str], cwd: Path, tag: str | None = None) -> None:
+    prefix = f"[{tag}] " if tag else ""
+    log(f"{prefix}+ " + " ".join(cmd))
     subprocess.run(cmd, cwd=cwd, check=True)
 
 
@@ -96,7 +114,9 @@ def write_text(path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
 
 
-def try_generate_proxy_scaling(root: Path, build_root: Path, host_cc: str, stdflag: str, name: str, cflags: list[str]) -> Path | None:
+def try_compile_proxy_scaling(
+    root: Path, build_root: Path, host_cc: str, stdflag: str, name: str, cflags: list[str]
+) -> tuple[Path, Path] | None:
     proxy_dir = build_root / "scaling-proxy" / name
     proxy_dir.mkdir(parents=True, exist_ok=True)
     scaling_gen = proxy_dir / "scaling_gen"
@@ -122,21 +142,44 @@ def try_generate_proxy_scaling(root: Path, build_root: Path, host_cc: str, stdfl
                 str(scaling_gen),
             ],
             root,
+            tag=f"proxy:{name}",
         )
-        run([str(scaling_gen), str(scaling_header)], root)
     except subprocess.CalledProcessError:
-        print(f"Scaling proxy {name} could not be generated.", flush=True)
+        log(f"Scaling proxy {name} could not be compiled.")
         return None
 
+    return scaling_gen, scaling_header
+
+
+def try_run_proxy_scaling(root: Path, name: str, compiled: tuple[Path, Path] | None) -> Path | None:
+    if compiled is None:
+        return None
+    scaling_gen, scaling_header = compiled
+    try:
+        run([str(scaling_gen), str(scaling_header)], root, tag=f"calib:{name}")
+    except subprocess.CalledProcessError:
+        log(f"Scaling proxy {name} could not be executed.")
+        return None
     return scaling_header
 
 
-def x86_proxy_scaling_sources(root: Path, build_root: Path, host_cc: str, stdflag: str) -> dict[int, Path]:
-    proxies = {
-        128: try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "x86-64-v2", ["-march=x86-64-v2", "-mtune=generic"]),
-        256: try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "x86-64-v3", ["-march=x86-64-v3", "-mtune=generic"]),
-        512: try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "x86-64-v4", ["-march=x86-64-v4", "-mtune=generic"]),
-    }
+def x86_proxy_scaling_sources(root: Path, build_root: Path, host_cc: str, stdflag: str, jobs: int) -> dict[int, Path]:
+    specs = [
+        (128, "x86-64-v2", ["-march=x86-64-v2", "-mtune=generic"]),
+        (256, "x86-64-v3", ["-march=x86-64-v3", "-mtune=generic"]),
+        (512, "x86-64-v4", ["-march=x86-64-v4", "-mtune=generic"]),
+    ]
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(specs)))) as pool:
+        compiled = {
+            width: (name, fut.result())
+            for width, name, fut in [
+                (width, name, pool.submit(try_compile_proxy_scaling, root, build_root, host_cc, stdflag, name, cflags))
+                for width, name, cflags in specs
+            ]
+        }
+
+    # Execute proxy calibration benchmarks strictly sequentially.
+    proxies = {width: try_run_proxy_scaling(root, name, comp) for width, (name, comp) in compiled.items()}
     missing = [str(width) for width, path in proxies.items() if path is None]
     if missing:
         raise SystemExit(
@@ -147,20 +190,34 @@ def x86_proxy_scaling_sources(root: Path, build_root: Path, host_cc: str, stdfla
     return {width: path for width, path in proxies.items() if path is not None}
 
 
-def arm_proxy_scaling_sources(root: Path, build_root: Path, host_cc: str, stdflag: str) -> dict[int, Path]:
-    arm128 = try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "arm128", ["-march=armv8-a+simd"])
+def arm_proxy_scaling_sources(root: Path, build_root: Path, host_cc: str, stdflag: str, jobs: int) -> dict[int, Path]:
+    specs = [
+        ("arm128", ["-march=armv8-a+simd"]),
+        ("arm256", ["-march=armv8.2-a+sve", "-msve-vector-bits=256"]),
+        ("arm512", ["-march=armv8.2-a+sve", "-msve-vector-bits=512"]),
+    ]
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(specs)))) as pool:
+        compiled = {
+            name: fut.result()
+            for name, fut in [
+                (name, pool.submit(try_compile_proxy_scaling, root, build_root, host_cc, stdflag, name, cflags))
+                for name, cflags in specs
+            ]
+        }
+
+    arm128 = try_run_proxy_scaling(root, "arm128", compiled["arm128"])
     if arm128 is None:
         raise SystemExit("Unable to generate ARM 128-bit scaling proxy.")
 
-    arm256 = try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "arm256", ["-march=armv8.2-a+sve", "-msve-vector-bits=256"])
+    arm256 = try_run_proxy_scaling(root, "arm256", compiled["arm256"])
     if arm256 is None:
         arm256 = arm128
-        print(f"Scaling proxy arm256: reusing shorter proxy {arm256}", flush=True)
+        log(f"Scaling proxy arm256: reusing shorter proxy {arm256}")
 
-    arm512 = try_generate_proxy_scaling(root, build_root, host_cc, stdflag, "arm512", ["-march=armv8.2-a+sve", "-msve-vector-bits=512"])
+    arm512 = try_run_proxy_scaling(root, "arm512", compiled["arm512"])
     if arm512 is None:
         arm512 = arm256
-        print(f"Scaling proxy arm512: reusing shorter proxy {arm512}", flush=True)
+        log(f"Scaling proxy arm512: reusing shorter proxy {arm512}")
 
     return {128: arm128, 256: arm256, 512: arm512}
 
@@ -173,8 +230,10 @@ def variant_wrapper_source(variant: ArmVariant) -> str:
 #include "src/nufft/nufft1.c"
 
 __attribute__((visibility("default")))
-int ihsnpeaks_calibrate_{variant.symbol}(nufft1_scaling_t *out, int level) {{
-    return nufft1_calibrate_runtime(out, level);
+int ihsnpeaks_calibrate_{variant.symbol}(nufft1_scaling_t *out, conv_scaling_t *conv_out, int level) {{
+    int rc1 = nufft1_calibrate_runtime(out, level);
+    int rc2 = conv_out ? conv_calibrate_runtime(conv_out, level) : 0;
+    return (rc1 == 0 && rc2 == 0) ? 0 : -1;
 }}
 """
 
@@ -192,7 +251,7 @@ def dispatcher_source(variants: list[ArmVariant]) -> str:
     ordered = [by_name[name] for name in ARM_DISPATCH_ORDER if name in by_name]
     prototypes = "\n".join(
         f"int ihsnpeaks_main_{variant.symbol}(int argc, char **argv);\n"
-        f"int ihsnpeaks_calibrate_{variant.symbol}(nufft1_scaling_t *out, int level);"
+        f"int ihsnpeaks_calibrate_{variant.symbol}(nufft1_scaling_t *out, conv_scaling_t *conv_out, int level);"
         for variant in variants
     )
     table_rows = "\n".join(
@@ -235,7 +294,7 @@ def dispatcher_source(variants: list[ArmVariant]) -> str:
 {prototypes}
 
 typedef int (*ihsnpeaks_entry_fn)(int argc, char **argv);
-typedef int (*ihsnpeaks_calibrate_fn)(nufft1_scaling_t *out, int level);
+typedef int (*ihsnpeaks_calibrate_fn)(nufft1_scaling_t *out, conv_scaling_t *conv_out, int level);
 
 typedef struct {{
     int asimd;
@@ -356,10 +415,13 @@ int main(int argc, char **argv) {{
             const ihsnpeaks_variant_entry *entry = &ihsnpeaks_variants[i];
             if (!entry->supported(&features)) continue;
             nufft1_scaling_t sc;
-            entry->calibrate(&sc, level);
-            cpu_scaling_cache_upsert(&cache, entry->name, &sc);
-            printf("      %-14s: alpha=%.3f b_alpha=%.3f cobravo=%d beta43=%.3f gamma43=%.3f (%.2f ns/pt)\\n",
-                   entry->name, sc.f_alpha, sc.f_b_alpha, sc.f_bitrev_cobravo, sc.pswf43_beta, sc.pswf43_gamma, sc.bench_score_ns);
+            conv_scaling_t conv_sc = conv_scaling_defaults();
+            entry->calibrate(&sc, &conv_sc, level);
+            cpu_scaling_cache_upsert(&cache, entry->name, &sc, &conv_sc);
+            char conv_sum[160];
+            conv_format_summary(&conv_sc, conv_sum, sizeof(conv_sum));
+            printf("      %-14s: alpha=%.3f b_alpha=%.3f cobravo=%d beta43=%.3f gamma43=%.3f (%.2f ns/pt) %s\\n",
+                   entry->name, sc.f_alpha, sc.f_b_alpha, sc.f_bitrev_cobravo, sc.pswf43_beta, sc.pswf43_gamma, sc.bench_score_ns, conv_sum);
             fflush(stdout);
             if (sc.bench_score_ns > 0.0 && sc.bench_score_ns < best_score) {{
                 best_score = sc.bench_score_ns;
@@ -417,7 +479,7 @@ def compile_variant(
     variant_obj = variant_dir / "ihsnpeaks_variant.o"
     include_flags = [f"-I{root / 'include'}", f"-I{root / 'src/nufft'}", f"-I{variant_dir}", f"-I{root}"]
 
-    print(f"Scaling proxy for {variant.name}: {scaling_source}", flush=True)
+    log(f"Scaling proxy for {variant.name}: {scaling_source}")
     shutil.copyfile(scaling_source, scaling_header)
     write_text(wrapper_c, variant_wrapper_source(variant))
     run(
@@ -432,8 +494,9 @@ def compile_variant(
             str(variant_obj),
         ],
         root,
+        tag=variant.name,
     )
-    run([objcopy, "--localize-hidden", str(variant_obj)], root)
+    run([objcopy, "--localize-hidden", str(variant_obj)], root, tag=variant.name)
     return variant_obj
 
 
@@ -453,7 +516,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--host-cc", default=os.environ.get("HOST_CC", "cc"))
     parser.add_argument("--build-dir", default=str(root / "build/release/linux-arm64-musl"))
     parser.add_argument("--output", default=str(root / "dist/ihsnpeaks-linux-arm64"))
+    parser.add_argument("-j", "--jobs", type=int, default=default_jobs(), help="Parallel variant compile workers (default: CPU count).")
     args = parser.parse_args(argv)
+    jobs = max(1, args.jobs)
 
     cc = resolve_tool(args.cc, "target compiler")
     objcopy = resolve_tool(args.objcopy, "target objcopy")
@@ -467,20 +532,21 @@ def main(argv: list[str]) -> int:
     host_stdflag = detect_stdflag(host_cc, root)
     host_machine = platform.machine().lower()
     if host_machine in {"x86_64", "amd64"}:
-        scaling_by_width = x86_proxy_scaling_sources(root, build_root, host_cc, host_stdflag)
+        scaling_by_width = x86_proxy_scaling_sources(root, build_root, host_cc, host_stdflag, jobs)
     elif host_machine in {"aarch64", "arm64"}:
-        scaling_by_width = arm_proxy_scaling_sources(root, build_root, host_cc, host_stdflag)
+        scaling_by_width = arm_proxy_scaling_sources(root, build_root, host_cc, host_stdflag, jobs)
     else:
         raise SystemExit(f"release-linux-arm64-musl requires x86_64 or arm64 host/proxy scaling, got {platform.machine()}")
 
     variants = list(ARM_VARIANTS)
-    print("Release variants: " + ", ".join(variant.name for variant in variants), flush=True)
+    log(f"Release variants ({jobs} jobs): " + ", ".join(variant.name for variant in variants))
     stdflag = detect_stdflag(cc, root)
     hwloc_inc, hwloc_lib = ensure_hwloc(
         root,
         build_root,
         cc,
         host="aarch64-unknown-linux-musl",
+        jobs=jobs,
     )
     zig_bin = shutil.which("zig")
     glibc_cc = f"{zig_bin} cc -target aarch64-linux-gnu.2.17" if zig_bin else cc
@@ -492,6 +558,7 @@ def main(argv: list[str]) -> int:
         foreign_bridge=True,
         glibc_cc=glibc_cc,
         glibc_strip=strip,
+        jobs=jobs,
     )
     vk_cflags = ["-DIHSNPEAKS_HAS_VULKAN=1", f"-I{offload_inc}"] if offload_lib else ["-DIHSNPEAKS_HAS_VULKAN=0"]
     base_cflags = [
@@ -508,34 +575,38 @@ def main(argv: list[str]) -> int:
         f"-I{hwloc_inc}",
     ]
 
-    variant_objects = [
-        compile_variant(root, build_root, cc, objcopy, stdflag, base_cflags, variant, scaling_by_width[variant.width]) for variant in variants
-    ]
-
     dispatcher_c = build_root / "dispatch_main.c"
     dispatcher_o = build_root / "dispatch_main.o"
     write_text(dispatcher_c, dispatcher_source(variants))
-    run(
-        [
-            cc,
-            stdflag,
-            "-D_GNU_SOURCE",
-            "-O2",
-            "-fno-sanitize=all",
-            "-ffunction-sections",
-            "-fdata-sections",
-            "-march=armv8-a",
-            "-pthread",
-            f"-I{root}",
-            f"-I{root / 'src'}",
-            f"-I{hwloc_inc}",
-            "-c",
-            str(dispatcher_c),
-            "-o",
-            str(dispatcher_o),
-        ],
-        root,
-    )
+    dispatch_cmd = [
+        cc,
+        stdflag,
+        "-D_GNU_SOURCE",
+        "-O2",
+        "-fno-sanitize=all",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-march=armv8-a",
+        "-pthread",
+        f"-I{root}",
+        f"-I{root / 'src'}",
+        f"-I{hwloc_inc}",
+        "-c",
+        str(dispatcher_c),
+        "-o",
+        str(dispatcher_o),
+    ]
+
+    # Compile all ARM64 microarchitecture variant objects + dispatch_main in parallel (one march per core).
+    with ThreadPoolExecutor(max_workers=max(1, min(jobs, len(variants) + 1))) as pool:
+        var_futs = [
+            pool.submit(compile_variant, root, build_root, cc, objcopy, stdflag, base_cflags, variant, scaling_by_width[variant.width])
+            for variant in variants
+        ]
+        disp_fut = pool.submit(run, dispatch_cmd, root, "dispatch")
+        variant_objects = [fut.result() for fut in var_futs]
+        disp_fut.result()
+
     run(
         [
             cc,
@@ -551,9 +622,10 @@ def main(argv: list[str]) -> int:
             str(output),
         ],
         root,
+        tag="link",
     )
-    run([strip, "-s", str(output)], root)
-    print(f"Release binary: {output}", flush=True)
+    run([strip, "-s", str(output)], root, tag="strip")
+    log(f"Release binary: {output}")
     return 0
 
 

@@ -99,6 +99,76 @@ static void test_gbls_prewhiten_large_n(void) {
     free(buf.y);
 }
 
+static void test_gbls_l1_and_bls_large_n(void) {
+    const uint32_t n = 70000U;
+    const size_t gb_elems = gb_scratch_elems(n);
+    const size_t rh_cap = rhsort_scratch_capacity(n);
+    buffer_t buf = {0};
+    buf.n = n;
+    buf.len = n;
+    buf.gbBufElems = gb_elems;
+    buf.rhAuxCap = rh_cap;
+    buf.x = (double *)aligned_alloc(64, ((size_t)n * sizeof(double) + 63U) & ~(size_t)63U);
+    buf.y = (float *)aligned_alloc(64, ((size_t)n * sizeof(float) + 63U) & ~(size_t)63U);
+    buf.pidx = (size_t *)malloc(1024U * sizeof(size_t));
+    buf.rhAux = (uint64_t *)aligned_alloc(64, ((rh_cap * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
+    buf.buf = (void **)calloc(GB_SCRATCH_BUF_COUNT, sizeof(void *));
+    assert(buf.x && buf.y && buf.pidx && buf.rhAux && buf.buf);
+    for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) {
+        buf.buf[i] = aligned_alloc(64, ((gb_elems * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
+        assert(buf.buf[i]);
+    }
+
+    /* 1. GBLS L1 prewhitening with 16-bit rhsort at N = 70000 (> 2^16) */
+    const double freq = 1.37;
+    for (uint32_t i = 0; i < n; ++i) {
+        buf.x[i] = (double)i * 0.001;
+        buf.y[i] = (float)sin(2.0 * M_PI * freq * buf.x[i]);
+    }
+    float amp = 0.0f, ll = 0.0f;
+    float r1 = get_r2_ex(&buf, freq, &amp, true, 0.05f, 4.0, NORM_L1, SORT_MODE_RHSORT_16, &ll);
+    CHECK(r1 > 0.90f, "expected GBLS L1 R1 > 0.90 at N=70000, got %.4f", r1);
+    double rms_lo = 0.0, rms_hi = 0.0;
+    uint32_t cnt_hi = n - 65536U;
+    for (uint32_t i = 0; i < cnt_hi; ++i) rms_lo += (double)buf.y[i] * (double)buf.y[i];
+    for (uint32_t i = 65536U; i < n; ++i) rms_hi += (double)buf.y[i] * (double)buf.y[i];
+    rms_lo = sqrt(rms_lo / (double)cnt_hi);
+    rms_hi = sqrt(rms_hi / (double)cnt_hi);
+    CHECK(rms_lo < 0.05, "GBLS L1 N=70000 early indices corrupted? rms_lo=%.4f", rms_lo);
+    CHECK(rms_hi < 0.05, "GBLS L1 N=70000 indices >= 65536 not prewhitened! rms_hi=%.4f", rms_hi);
+
+    /* 2. BLS evaluation + prewhitening at N = 70000 (> 2^16) with 16-bit rhsort */
+    const double bls_freq = 0.73;
+    for (uint32_t i = 0; i < n; ++i) {
+        buf.x[i] = (double)i * 0.001;
+        double ph = (buf.x[i] * bls_freq) - floor(buf.x[i] * bls_freq);
+        buf.y[i] = (ph >= 0.40 && ph < 0.45) ? -2.0f : 0.1f;
+    }
+    parameters params = {0};
+    params.blsMinRelWidth = 0.025;
+    params.blsMaxRelWidth = 0.10;
+    params.blsWidthCount = 5; /* grid includes exact 0.05 width */
+    params.sortMode = SORT_MODE_RHSORT_16;
+    eval_result_t res = get_bls_result(&buf, &params, bls_freq, true);
+    CHECK(res.valid && res.stat > 0.99f, "expected BLS R2 > 0.99 at N=70000, got valid=%d stat=%.4f", (int)res.valid, res.stat);
+
+    rms_lo = 0.0;
+    rms_hi = 0.0;
+    for (uint32_t i = 0; i < cnt_hi; ++i) rms_lo += (double)buf.y[i] * (double)buf.y[i];
+    for (uint32_t i = 65536U; i < n; ++i) rms_hi += (double)buf.y[i] * (double)buf.y[i];
+    rms_lo = sqrt(rms_lo / (double)cnt_hi);
+    rms_hi = sqrt(rms_hi / (double)cnt_hi);
+    CHECK(rms_lo < 0.05, "BLS N=70000 early indices corrupted? rms_lo=%.4f", rms_lo);
+    CHECK(rms_hi < 0.05, "BLS N=70000 indices >= 65536 not prewhitened! rms_hi=%.4f", rms_hi);
+
+    for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) free(buf.buf[i]);
+    free(buf.buf);
+    free(buf.rhAux);
+    free(buf.pidx);
+    free(buf.x);
+    free(buf.y);
+}
+
 static void test_custom_ftoa_dtoa(void) {
     char buf[64];
     memset(buf, 'X', sizeof(buf));
@@ -177,6 +247,7 @@ int main(void) {
     test_kthread_lifecycle();
     test_phase_key_10();
     test_gbls_prewhiten_large_n();
+    test_gbls_l1_and_bls_large_n();
     test_custom_ftoa_dtoa();
     test_levinson_double_sign_flip();
     test_fits_column_classification();

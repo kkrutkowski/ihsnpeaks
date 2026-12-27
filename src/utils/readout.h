@@ -43,6 +43,12 @@ static inline void free_buffer(buffer_t* buffer) {
         free(buffer->pidx);
         buffer->pidx = NULL;
     }
+    if (buffer->rhAux) {
+        free(buffer->rhAux);
+        buffer->rhAux = NULL;
+    }
+    buffer->rhAuxCap = 0;
+    buffer->gbBufElems = 0;
     if (buffer->readBuf) {
         free(buffer->readBuf);
         buffer->readBuf = NULL;
@@ -319,11 +325,19 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
     buffer->nPeaks = 0;
     if (!buffer->peaks) goto error;
     if ((params->mode > 0 || params->prewhiten) && !buffer->buf) {
+        size_t gb_elems = gb_scratch_elems((size_t)params->maxLen);
         buffer->buf = calloc(GB_SCRATCH_BUF_COUNT, sizeof(void*));
         if (!buffer->buf) goto error;
         for (int i = 0; i < GB_SCRATCH_BUF_COUNT; i++) {
-            buffer->buf[i] = aligned_alloc(64, round_buffer(params->maxLen * sizeof(uint64_t)));
+            buffer->buf[i] = aligned_alloc(64, round_buffer(gb_elems * sizeof(uint64_t)));
             if (!buffer->buf[i]) goto error;
+        }
+        buffer->gbBufElems = gb_elems;
+        if (!buffer->rhAux) {
+            size_t rh_cap = rhsort_scratch_capacity((size_t)params->maxLen);
+            buffer->rhAux = aligned_alloc(64, round_buffer(rh_cap * sizeof(uint64_t)));
+            if (!buffer->rhAux) goto error;
+            buffer->rhAuxCap = rh_cap;
         }
     }
     return 0;

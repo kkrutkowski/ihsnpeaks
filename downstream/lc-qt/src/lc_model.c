@@ -463,7 +463,7 @@ static int lc_model_gb(const double *x, const float *y, const float *dy, uint32_
      * the fitted model = scale * smoothed. */
     double scale = clamp_gbls_scale(projection.scale, 4.0);
     for (int i = 0; i < projection.n; i++) {
-        uint32_t orig_idx = projection.sorted[i].parts.idx;
+        uint32_t orig_idx = phase_unpack_index(((const uint64_t *)projection.sorted)[i]);
         if (orig_idx < n) {
             model_out[orig_idx] = (float)(scale * projection.model[i]);
         }

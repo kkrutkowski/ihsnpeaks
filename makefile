@@ -4,6 +4,8 @@ CC ?= cc
 AR ?= ar
 MIMALLOC ?= 0
 VULKAN ?= 1
+JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+SUBMAKE_J = $(if $(or $(findstring jobserver,$(MAKEFLAGS)),$(filter -j%,$(MAKEFLAGS))),,-j$(JOBS))
 
 ifeq ($(origin CC),default)
 ifneq ($(origin cc),undefined)
@@ -36,7 +38,10 @@ NUFFT_SRC := $(MAKEFILE_DIR)src/nufft/nufft1.c
 NUFFT_HDR := $(MAKEFILE_DIR)src/nufft/nufft1.h
 TRIG_HDR := $(MAKEFILE_DIR)src/utils/trig.h
 COMPAT_HDR := $(MAKEFILE_DIR)src/utils/compat.h
+CONV_HDRS := $(MAKEFILE_DIR)src/utils/conv_scaling.h $(MAKEFILE_DIR)src/utils/conv_scaling_generic.h $(MAKEFILE_DIR)src/utils/gb.h $(MAKEFILE_DIR)src/utils/bls.h $(MAKEFILE_DIR)src/utils/simd.h
 NUFFT_OBJ := $(BUILD_DIR)/nufft1.o
+MAIN_OBJ := $(BUILD_DIR)/main.o
+MAIN_HDRS := $(wildcard $(MAKEFILE_DIR)src/*.h $(MAKEFILE_DIR)src/utils/*.h)
 SCALING_GEN := $(BUILD_DIR)/scaling_gen
 SCALING_HEADER := $(BUILD_DIR)/scaling.h
 COMPILER_STAMP := $(BUILD_DIR)/compiler.stamp
@@ -227,7 +232,7 @@ else ifneq ($(findstring gcc,$(CC_RESOLVED)),)
     CC_VERSION_NUMBER := $(shell $(CC) -dumpversion)
     MIN_VERSION := $(GCC_MIN_VERSION)
     OPTFLAGS := -Ofast
-    LTOFLAGS := -flto
+    LTOFLAGS := -flto=auto
     SCALING_WARNFLAGS :=
 else ifneq ($(findstring clang,$(CC_RESOLVED)),)
     CC_TYPE := clang
@@ -289,8 +294,8 @@ $(MIMALLOC_OVERRIDE_HEADER): $(MIMALLOC_COMPAT_HEADER) | $(BUILD_DIR)
 $(NUFFT_OBJ): $(NUFFT_SRC) $(NUFFT_HDR) $(TRIG_HDR) $(COMPAT_HDR) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(lastword $(MAKEFILE_LIST)) $(COMPILER_STAMP) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(SCALING_GEN): $(MAKEFILE_DIR)src/nufft/scaling.c $(NUFFT_SRC) $(NUFFT_HDR) $(TRIG_HDR) $(COMPAT_HDR) $(lastword $(MAKEFILE_LIST)) $(COMPILER_STAMP) | $(BUILD_DIR)
-	$(CC) $(STDFLAG) -O3 -ffast-math -Wall -Wextra $(SCALING_WARNFLAGS) -D_GNU_SOURCE -DNUFFT1_SCALING_BOOTSTRAP -I$(MAKEFILE_DIR)src/nufft -march=native -mtune=native -static $< $(LDLIBS) -o $@
+$(SCALING_GEN): $(MAKEFILE_DIR)src/nufft/scaling.c $(NUFFT_SRC) $(NUFFT_HDR) $(TRIG_HDR) $(COMPAT_HDR) $(CONV_HDRS) $(lastword $(MAKEFILE_LIST)) $(COMPILER_STAMP) | $(BUILD_DIR)
+	$(CC) $(STDFLAG) -O3 -ffast-math -Wall -Wextra $(SCALING_WARNFLAGS) -D_GNU_SOURCE -DNUFFT1_SCALING_BOOTSTRAP -I$(MAKEFILE_DIR)src/nufft -I$(MAKEFILE_DIR)src -march=native -mtune=native -static $< $(LDLIBS) -o $@
 
 $(SCALING_HEADER): $(SCALING_GEN)
 	$(SCALING_GEN) $@
@@ -330,18 +335,21 @@ $(HWLOC_BUILD_DIR)/Makefile: $(HWLOC_EXTRACTED_STAMP) | $(BUILD_DIR)
 
 $(HWLOC_STAMP): $(HWLOC_BUILD_DIR)/Makefile
 	@echo "Building hwloc..."
-	$(MAKE) -C $(HWLOC_BUILD_DIR) SUBDIRS="include hwloc"
+	$(MAKE) -C $(HWLOC_BUILD_DIR) $(SUBMAKE_J) SUBDIRS="include hwloc"
 	$(MAKE) -C $(HWLOC_BUILD_DIR) SUBDIRS="include hwloc" install
 	@touch $@
 
 $(HWLOC_LIB): $(HWLOC_STAMP)
 
 $(OFFLOAD_LIB): FORCE | $(BUILD_DIR)
-	$(MAKE) -C $(OFFLOAD_DIR) BUILD_DIR="$(OFFLOAD_BUILD_DIR)" CC="$(CC)" AR="$(AR)" FOREIGN_BRIDGE=$(VULKAN_FOREIGN_BRIDGE)
+	$(MAKE) -C $(OFFLOAD_DIR) $(SUBMAKE_J) BUILD_DIR="$(OFFLOAD_BUILD_DIR)" CC="$(CC)" AR="$(AR)" FOREIGN_BRIDGE=$(VULKAN_FOREIGN_BRIDGE)
 
-native: $(NUFFT_OBJ) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(HWLOC_LIB) $(VULKAN_DEP)
-	@echo "Compiling ihsnpeaks with PSWF NuFFT, qfits, hwloc$(if $(filter 1,$(HAS_VULKAN)),, (Vulkan disabled))$(if $(filter 1,$(HAS_VULKAN)), and Vulkan FP16+FP32 offload,)"
-	$(CC) $(CFLAGS) $(MAKEFILE_DIR)src/main.c $(NUFFT_OBJ) $(VULKAN_LINK) $(HWLOC_LIB) -lpthread $(STATIC_LDFLAGS) $(LDFLAGS_BASE) $(LDLIBS) -o ihsnpeaks
+$(MAIN_OBJ): $(MAKEFILE_DIR)src/main.c $(MAIN_HDRS) $(NUFFT_HDR) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(HWLOC_LIB) $(VULKAN_DEP) $(lastword $(MAKEFILE_LIST)) $(COMPILER_STAMP) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+native: $(MAIN_OBJ) $(NUFFT_OBJ) $(SCALING_HEADER) $(MIMALLOC_HEADER_DEP) $(HWLOC_LIB) $(VULKAN_DEP)
+	@echo "Linking ihsnpeaks with PSWF NuFFT, qfits, hwloc$(if $(filter 1,$(HAS_VULKAN)),, (Vulkan disabled))$(if $(filter 1,$(HAS_VULKAN)), and Vulkan FP16+FP32 offload,)"
+	$(CC) $(CFLAGS) $(MAIN_OBJ) $(NUFFT_OBJ) $(VULKAN_LINK) $(HWLOC_LIB) -lpthread $(STATIC_LDFLAGS) $(LDFLAGS_BASE) $(LDLIBS) -o ihsnpeaks
 	strip -s ihsnpeaks
 	@echo "Compilation complete"
 
@@ -399,13 +407,13 @@ release-macos:
 	@echo "Release binary: $(RELEASE_MACOS_BIN)"
 
 release-linux-x86_64-musl:
-	python3 $(MAKEFILE_DIR)dispatch/build_release.py --build-dir $(MAKEFILE_DIR)build/release/linux-x86_64-musl --output $(RELEASE_X86_BIN)
+	python3 $(MAKEFILE_DIR)dispatch/build_release.py --jobs $(JOBS) --build-dir $(MAKEFILE_DIR)build/release/linux-x86_64-musl --output $(RELEASE_X86_BIN)
 
 release-linux-arm64-musl:
-	python3 $(MAKEFILE_DIR)dispatch/build_release_arm64.py --build-dir $(MAKEFILE_DIR)build/release/linux-arm64-musl --output $(RELEASE_ARM_BIN)
+	python3 $(MAKEFILE_DIR)dispatch/build_release_arm64.py --jobs $(JOBS) --build-dir $(MAKEFILE_DIR)build/release/linux-arm64-musl --output $(RELEASE_ARM_BIN)
 
 release-macos-universal:
-	MACOS_MIN_VERSION="$(MACOS_MIN_VERSION)" MACOS_SDK_PATH="$(MACOS_SDK_PATH)" python3 $(MAKEFILE_DIR)dispatch/build_release_macos.py --build-dir $(MAKEFILE_DIR)build/release/macos --output $(RELEASE_MACOS_BIN) --macos-min-version "$(MACOS_MIN_VERSION)"
+	MACOS_MIN_VERSION="$(MACOS_MIN_VERSION)" MACOS_SDK_PATH="$(MACOS_SDK_PATH)" python3 $(MAKEFILE_DIR)dispatch/build_release_macos.py --jobs $(JOBS) --build-dir $(MAKEFILE_DIR)build/release/macos --output $(RELEASE_MACOS_BIN) --macos-min-version "$(MACOS_MIN_VERSION)"
 
 clean-docker:
 	@docker rm -f $(RELEASE_CONTAINER) >/dev/null 2>&1 || true

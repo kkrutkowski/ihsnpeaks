@@ -50,6 +50,7 @@ static parameters init_parameters(int argc, char *argv[]) {
     params.periodogramMethod = PERIODOGRAM_AUTO;
     params.statistic = STATISTIC_AUTO;
     params.gbEvalMode = GB_EVAL_GBLS;
+    params.sortMode = SORT_MODE_AUTO;
     params.norm = NORM_L2;
     params.bind_mode = BIND_AUTO;
     params.offloadMode = OFFLOAD_MODE_AUTO;
@@ -93,7 +94,11 @@ void print_parameters(parameters *params) {
     const eval_method_t *method = eval_method_for_params(params);
     printf("\tPeak evaluation: %s\n", method->name);
     if (method->uses_duration_grid) {
-        printf("\tBLS relative durations: %.6g .. %.6g (%d)\n", params->blsMinRelWidth, params->blsMaxRelWidth, params->blsWidthCount);
+        if (params->blsWidthCount == 0) {
+            printf("\tBLS relative durations: %.6g .. %.6g (dense / all widths)\n", params->blsMinRelWidth, params->blsMaxRelWidth);
+        } else {
+            printf("\tBLS relative durations: %.6g .. %.6g (%d)\n", params->blsMinRelWidth, params->blsMaxRelWidth, params->blsWidthCount);
+        }
     } else {
         printf("\tGaussian blur alpha: %.6g\n", params->gbAlpha);
         if (params->gbClamp >= 1.0) {
@@ -101,6 +106,25 @@ void print_parameters(parameters *params) {
         } else {
             printf("\tGaussian blur clamp: disabled (%.6g)\n", params->gbClamp);
         }
+    }
+    if (params->sortMode == SORT_MODE_AUTO && params->maxLen > 0U) {
+        sort_mode_t resolved_sort;
+        if (method->uses_duration_grid) {
+            int w_min = 1, w_max = 1;
+            bls_width_bounds(params, (int)params->maxLen, &w_min, &w_max);
+            resolved_sort = sort_resolve_bls(SORT_MODE_AUTO, params->maxLen, w_min);
+        } else {
+            int r = gb_convolution_radius(params->maxLen, params->gbAlpha);
+            resolved_sort = sort_resolve_gb(SORT_MODE_AUTO, params->maxLen, r);
+        }
+        printf("\tPhase sort: auto (%s for N=%u)\n", sort_mode_name(resolved_sort), params->maxLen);
+    } else {
+        printf("\tPhase sort: %s\n", sort_mode_name(params->sortMode));
+    }
+    {
+        char conv_summary[160];
+        conv_format_summary(conv_get_scaling(), conv_summary, sizeof(conv_summary));
+        printf("\tConvolution strategy: %s\n", conv_summary);
     }
     printf("\tNpeaks: %d\n", params->npeaks);
     printf("\tColumns: %d\n", params->columns);
@@ -195,7 +219,7 @@ void print_help(char **argv) {
     printf("                            \t6 like 4, but dense direct evaluation replaces the NuFFT grid\n");
     printf("  -t, --threshold           Set the peak detection threshold (default: 10.0)\n");
     printf("  -e, --eval, --evaluate    Peak evaluation: gbls|gbl, gbaw|gba, or bls; gbls/gbaw accept [alpha], bls accepts [a,b,count]\n");
-    printf("                            \t(default: gbls[0.125]; bls default: bls[0.01,0.5,10])\n");
+    printf("                            \t(default: gbls[0.125]; bls default: bls[0.01,0.5,10]; count=0 enables dense all-width BLS)\n");
     printf("  -f, --fmin                Lower bound of the frequency grid (default: 0.0)\n");
     printf("  -g, --g, --grid           Periodogram method: auto (IHS if N_eff > d^4, else AoV; default) or explicit ihs/aov/aovmh/aobmhw/chi/chi2/fastchi2\n");
     printf("  -s, --save, --spectrum    Print generated spectra into .tsv files (default: false)\n");
@@ -219,6 +243,10 @@ void print_help(char **argv) {
     printf("      --norm                Fitting norm: l2 (standard least-squares, default) or l1 (IRLS L1 fitting for gbls)\n");
     printf("      --clamp               Set GBLS scale clamping range (default: 4.0; lower values >= 1.0 correspond to more aggressive clamping,\n");
     printf("                            1.0 locks positive scale to 1.0, and values < 1.0 including zero or negative disable clamping entirely)\n");
+    printf("      --sort                Phase-folding sort algorithm (default: auto):\n");
+    printf("                            \tauto (pick coarsest 6-10 bit counting sort with bin <= sigma/4, else 16-bit rhsort),\n");
+    printf("                            \t6|7|8|9|10 (key bits) or 64|128|256|512|1024 (bins) for counting sort,\n");
+    printf("                            \t16|65536|true|exact|strict|rh|rhsort for full 16-bit Robin Hood sort\n");
     printf("      --ddet, --detrending-degree\n");
     printf("                            Trigonometric polynomial detrending degree (default: 3, 0 = constant only)\n");
     printf("      --detrend-norm, --dnorm\n");
@@ -374,6 +402,40 @@ static bool parse_periodogram_method(const char *arg, periodogram_method *method
     return false;
 }
 
+static bool parse_sort_mode(const char *arg, sort_mode_t *out) {
+    if (!arg || arg[0] == '\0' || !out) return false;
+    if (strcasecmp(arg, "auto") == 0) {
+        *out = SORT_MODE_AUTO;
+        return true;
+    }
+    if (strcmp(arg, "6") == 0 || strcmp(arg, "64") == 0) {
+        *out = SORT_MODE_CSORT_6;
+        return true;
+    }
+    if (strcmp(arg, "7") == 0 || strcmp(arg, "128") == 0) {
+        *out = SORT_MODE_CSORT_7;
+        return true;
+    }
+    if (strcmp(arg, "8") == 0 || strcmp(arg, "256") == 0) {
+        *out = SORT_MODE_CSORT_8;
+        return true;
+    }
+    if (strcmp(arg, "9") == 0 || strcmp(arg, "512") == 0) {
+        *out = SORT_MODE_CSORT_9;
+        return true;
+    }
+    if (strcmp(arg, "10") == 0 || strcmp(arg, "1024") == 0) {
+        *out = SORT_MODE_CSORT_10;
+        return true;
+    }
+    if (strcmp(arg, "16") == 0 || strcmp(arg, "65536") == 0 || strcasecmp(arg, "true") == 0 || strcasecmp(arg, "exact") == 0 ||
+        strcasecmp(arg, "strict") == 0 || strcasecmp(arg, "rh") == 0 || strcasecmp(arg, "rhsort") == 0) {
+        *out = SORT_MODE_RHSORT_16;
+        return true;
+    }
+    return false;
+}
+
 static bool parse_eval(const char *arg, parameters *params) {
     const char *open = strchr(arg, '[');
     const char *name_end = open ? open : arg + strlen(arg);
@@ -398,7 +460,7 @@ static bool parse_eval(const char *arg, parameters *params) {
             const char *third = parse_end + 1;
             errno = 0;
             long count = strtol(third, &parse_end, 10);
-            if (errno != 0 || parse_end == third || parse_end != close || count < 1 || count > INT32_MAX) return false;
+            if (errno != 0 || parse_end == third || parse_end != close || count < 0 || count > INT32_MAX) return false;
             double min_width = a < b ? a : b;
             double max_width = a < b ? b : a;
             if (!(min_width >= 1.0e-3) || !(max_width < 1.0)) {
@@ -435,7 +497,7 @@ static bool parse_eval(const char *arg, parameters *params) {
     }
     if (strcmp(name, "bls") == 0) {
         if (!open) {
-            if (!(params->blsMinRelWidth >= 1.0e-3) || !(params->blsMaxRelWidth < 1.0) || params->blsWidthCount < 1) return false;
+            if (!(params->blsMinRelWidth >= 1.0e-3) || !(params->blsMaxRelWidth < 1.0) || params->blsWidthCount < 0) return false;
         }
         params->gbEvalMode = GB_EVAL_BLS;
         return true;
@@ -542,7 +604,8 @@ static parameters read_parameters(int argc, char *argv[]) {
         OPT_PREFIX = 0x100,
         OPT_OFFLOAD = 0x101,
         OPT_FP16 = 0x102,
-        OPT_PRECISION = 0x103
+        OPT_PRECISION = 0x103,
+        OPT_SORT = 0x104
     };  // OPT_PREWHITEN = 0xFB,
 
     // Define long options
@@ -587,6 +650,7 @@ static parameters read_parameters(int argc, char *argv[]) {
                                       {"offload", ko_optional_argument, OPT_OFFLOAD},
                                       {"fp16", ko_no_argument, OPT_FP16},
                                       {"precision", ko_required_argument, OPT_PRECISION},
+                                      {"sort", ko_required_argument, OPT_SORT},
                                       {NULL, 0, 0}};
 
     // Validate positional fmax (argv[2])
@@ -826,6 +890,14 @@ static parameters read_parameters(int argc, char *argv[]) {
                     params.gridPrecision = GRID_PRECISION_FP16;
                 } else {
                     fprintf(stderr, "Invalid --precision '%s'. Expected 'fp32' or 'fp16'.\n", opt.arg);
+                    exit(EXIT_FAILURE);
+                }
+                break;
+            case OPT_SORT:
+                if (!parse_sort_mode(opt.arg, &params.sortMode)) {
+                    fprintf(stderr,
+                            "Invalid --sort '%s'. Expected auto, 6|7|8|9|10 (bits), 64|128|256|512|1024 (bins), or 16|65536|true|exact|strict|rh|rhsort.\n",
+                            opt.arg ? opt.arg : "");
                     exit(EXIT_FAILURE);
                 }
                 break;

@@ -138,24 +138,30 @@ static int run_generate_mode(int level) {
     }
     int saved_topo = save_topology_config(topo);
 
-    /* [2/4] CPU NuFFT scaling calibration */
+    /* [2/4] CPU NuFFT + convolution/BLS scaling calibration */
     const char *cpu_done = getenv("IHSNPEAKS_GEN_CPU_DONE");
     if (!cpu_done || cpu_done[0] == '\0' || strcmp(cpu_done, "0") == 0) {
-        printf("[2/4] Calibrating CPU NuFFT scaling (%s)...\n", IHSNPEAKS_VARIANT_NAME);
+        printf("[2/4] Calibrating CPU NuFFT & convolution/BLS scaling (%s)...\n", IHSNPEAKS_VARIANT_NAME);
         fflush(stdout);
         nufft1_scaling_t sc;
         nufft1_calibrate_runtime(&sc, level);
         nufft1_set_scaling(&sc);
+        conv_scaling_t conv_sc;
+        conv_calibrate_runtime(&conv_sc, level);
+        conv_set_scaling(&conv_sc);
         cpu_scaling_cache_t cache;
         if (!cpu_scaling_cache_load(&cache)) memset(&cache, 0, sizeof(cache));
-        cpu_scaling_cache_upsert(&cache, IHSNPEAKS_VARIANT_NAME, &sc);
+        cpu_scaling_cache_upsert(&cache, IHSNPEAKS_VARIANT_NAME, &sc, &conv_sc);
         snprintf(cache.best_variant, sizeof(cache.best_variant), "%s", IHSNPEAKS_VARIANT_NAME);
         cpu_scaling_cache_save(&cache);
+        char conv_sum[160];
+        conv_format_summary(&conv_sc, conv_sum, sizeof(conv_sum));
         printf("      %s: alpha=%.3f b_alpha=%.3f cobravo=%d beta43=%.3f gamma43=%.3f (%.2f ns/pt)\n", IHSNPEAKS_VARIANT_NAME, sc.f_alpha, sc.f_b_alpha,
                sc.f_bitrev_cobravo, sc.pswf43_beta, sc.pswf43_gamma, sc.bench_score_ns);
+        printf("      %s conv: %s\n", IHSNPEAKS_VARIANT_NAME, conv_sum);
         fflush(stdout);
     } else {
-        printf("[2/4] CPU NuFFT scaling already calibrated across all supported ISAs.\n");
+        printf("[2/4] CPU NuFFT & convolution/BLS scaling already calibrated across all supported ISAs.\n");
         fflush(stdout);
     }
 

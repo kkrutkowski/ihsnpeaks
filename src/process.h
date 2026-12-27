@@ -743,12 +743,19 @@ static inline int alloc_direct_scratch(buffer_t *scratch, const buffer_t *source
     scratch->pidx = (size_t *)malloc(1024U * sizeof(size_t));
     if (!scratch->pidx) return -1;
 
+    size_t gb_elems = gb_scratch_elems((size_t)params->maxLen);
     scratch->buf = calloc(GB_SCRATCH_BUF_COUNT, sizeof(void *));
     if (!scratch->buf) return -1;
     for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) {
-        scratch->buf[i] = aligned_alloc(64, round_buffer((size_t)params->maxLen * sizeof(uint64_t)));
+        scratch->buf[i] = aligned_alloc(64, round_buffer(gb_elems * sizeof(uint64_t)));
         if (!scratch->buf[i]) return -1;
     }
+    scratch->gbBufElems = gb_elems;
+
+    size_t rh_cap = rhsort_scratch_capacity((size_t)params->maxLen);
+    scratch->rhAux = aligned_alloc(64, round_buffer(rh_cap * sizeof(uint64_t)));
+    if (!scratch->rhAux) return -1;
+    scratch->rhAuxCap = rh_cap;
 
     if (use_aov) {
         scratch->aovScratchLen = params->nterms > 0 ? (size_t)(26 * params->nterms + 16) : 0U;
@@ -763,6 +770,10 @@ static inline int alloc_direct_scratch(buffer_t *scratch, const buffer_t *source
 static inline void free_direct_scratch(buffer_t *scratch) {
     free(scratch->pidx);
     scratch->pidx = NULL;
+    free(scratch->rhAux);
+    scratch->rhAux = NULL;
+    scratch->rhAuxCap = 0U;
+    scratch->gbBufElems = 0U;
     if (scratch->buf) {
         for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) {
             free(scratch->buf[i]);

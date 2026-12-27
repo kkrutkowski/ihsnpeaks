@@ -19,6 +19,8 @@ fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/ihsnpeaks_cli_flags.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
+mkdir -p "$WORK/home"
+export HOME="$WORK/home"
 cp "$SOURCE_DAT" "$WORK/lc.dat"
 
 expect_reject() {
@@ -77,7 +79,72 @@ grep -qF "Gaussian blur clamp: 1" "$WORK/ok4.txt" || { echo "FAIL: --clamp=1.0 m
 grep -qF "Gaussian blur clamp: disabled" "$WORK/ok5.txt" || { echo "FAIL: --clamp=0 did not disable clamping" >&2; exit 1; }
 "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --clamp=-1.5 --debug >"$WORK/ok6.txt"
 grep -qF "Gaussian blur clamp: disabled" "$WORK/ok6.txt" || { echo "FAIL: --clamp=-1.5 did not disable clamping" >&2; exit 1; }
-"$BINARY" --help | grep -qF -- "--clamp" || { echo "FAIL: --clamp not documented in --help" >&2; exit 1; }
+"$BINARY" --help >"$WORK/help.txt"
+grep -qF -- "--clamp" "$WORK/help.txt" || { echo "FAIL: --clamp not documented in --help" >&2; exit 1; }
+grep -qF -- "--sort" "$WORK/help.txt" || { echo "FAIL: --sort not documented in --help" >&2; exit 1; }
 echo "PASS valid attached values (-n1 -m0 -d1 -gihs -t15.0 -b=c), separated flags (-s -p), and --clamp options"
+
+# 4. --sort flag validation & rejection
+rm -f "$WORK/lc.tsv"
+expect_reject "-sort=8 single-dash typo" "--sort" -sort=8
+expect_reject "--sort 5 invalid" "Invalid --sort" --sort 5
+expect_reject "--sort 11 invalid" "Invalid --sort" --sort 11
+expect_reject "--sort 32 invalid" "Invalid --sort" --sort 32
+expect_reject "--sort 2048 invalid" "Invalid --sort" --sort 2048
+expect_reject "--sort false invalid" "Invalid --sort" --sort false
+expect_reject "--sort foo invalid" "Invalid --sort" --sort foo
+expect_reject "-e bls[0.01,0.5,-1] negative count" "Invalid evaluation" -e 'bls[0.01,0.5,-1]'
+
+for sm in auto 6 7 8 9 10 64 128 256 512 1024 16 65536 true exact strict rh rhsort; do
+    "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --sort="$sm" --debug >"$WORK/sort_${sm}.txt"
+    grep -qF "Phase sort:" "$WORK/sort_${sm}.txt" || { echo "FAIL: --sort=$sm missing Phase sort in --debug" >&2; exit 1; }
+done
+grep -qF "Phase sort: auto (csort-8" "$WORK/sort_auto.txt" || { echo "FAIL: --sort=auto for default gbls[0.125] did not resolve to csort-8" >&2; exit 1; }
+grep -qF "Phase sort: rhsort-16" "$WORK/sort_true.txt" || { echo "FAIL: --sort=true did not resolve to rhsort-16" >&2; exit 1; }
+echo "PASS all --sort valid/invalid values and auto-resolution"
+
+# 5. Dense BLS bls[a,b,0] parsing, auto-sort, and cross-strategy invariance
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 -e 'bls[0.05,0.3,0]' --debug >"$WORK/bls_dense.txt"
+grep -qF "(dense / all widths)" "$WORK/bls_dense.txt" || { echo "FAIL: dense BLS not reported in --debug" >&2; exit 1; }
+grep -qF "Phase sort: auto (csort-9" "$WORK/bls_dense.txt" || { echo "FAIL: BLS 0.05 auto-sort expected csort-9" >&2; exit 1; }
+
+"$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 -e 'bls[0.01,0.3,10]' --debug >"$WORK/bls_narrow.txt"
+grep -qF "Phase sort: auto (rhsort-16" "$WORK/bls_narrow.txt" || { echo "FAIL: BLS 0.01 auto-sort expected rhsort-16" >&2; exit 1; }
+
+for mode_args in "-e gbls -m5 -o2" "-e gbls --norm=l1 -m2" "-e gbaw -m5 -o2" "-e bls[0.05,0.3,8] -m2" "-e bls[0.05,0.3,0] -m2"; do
+    ref_out="$WORK/strat_ref.txt"
+    # shellcheck disable=SC2086
+    IHSNPEAKS_CONV_STRAT=scalar IHSNPEAKS_BLS_MULTI=flat "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$ref_out"
+    for strat in prefix intrareg chunked; do
+        cur_out="$WORK/strat_${strat}.txt"
+        # shellcheck disable=SC2086
+        IHSNPEAKS_CONV_STRAT="$strat" IHSNPEAKS_BLS_MULTI=tiled "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$cur_out"
+        if ! diff -u "$ref_out" "$cur_out"; then
+            echo "FAIL: strategy mismatch ($strat vs scalar) for '$mode_args'" >&2
+            exit 1
+        fi
+    done
+done
+echo "PASS dense BLS and cross-strategy end-to-end invariance (GBLS L2/L1, GBAW, BLS, dense BLS)"
+
+# 6. --generate=fast persistence & backwards-compatible config loading
+GEN_HOME="$WORK/gen_home"
+mkdir -p "$GEN_HOME"
+HOME="$GEN_HOME" IHSNPEAKS_VULKAN=0 "$BINARY" --generate=fast >"$WORK/gen_out.txt"
+CONF="$GEN_HOME/.ihsnpeaks/cpu_scaling.conf"
+[[ -f "$CONF" ]] || { echo "FAIL: --generate=fast did not create $CONF" >&2; exit 1; }
+grep -q '^gb_strat=' "$CONF" || { echo "FAIL: gb_strat missing from $CONF" >&2; exit 1; }
+grep -q '^bls_single_strat=' "$CONF" || { echo "FAIL: bls_single_strat missing from $CONF" >&2; exit 1; }
+grep -q '^bls_multi_strat=' "$CONF" || { echo "FAIL: bls_multi_strat missing from $CONF" >&2; exit 1; }
+HOME="$GEN_HOME" "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --debug >"$WORK/gen_reload.txt"
+grep -qF "Convolution strategy:" "$WORK/gen_reload.txt" || { echo "FAIL: Convolution strategy missing in --debug after reload" >&2; exit 1; }
+
+# Backwards compatibility with legacy cpu_scaling.conf lacking conv keys
+LEGACY_HOME="$WORK/legacy_home"
+mkdir -p "$LEGACY_HOME/.ihsnpeaks"
+grep -v -E '^(gb_strat|bls_single_strat|bls_multi_strat)=' "$CONF" >"$LEGACY_HOME/.ihsnpeaks/cpu_scaling.conf"
+HOME="$LEGACY_HOME" "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --debug >"$WORK/legacy_reload.txt"
+grep -qF "Convolution strategy:" "$WORK/legacy_reload.txt" || { echo "FAIL: legacy cpu_scaling.conf failed to load cleanly" >&2; exit 1; }
+echo "PASS --generate=fast persistence and legacy config backwards compatibility"
 
 echo "verify_cli_flags.sh: PASS"

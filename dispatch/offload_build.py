@@ -29,6 +29,7 @@ def ensure_offload(
     foreign_bridge: bool = True,
     glibc_cc: str | None = None,
     glibc_strip: str | None = None,
+    jobs: int | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Build downstream/offload/libihsnpeaks_vk.a if glslc is available.
     Returns (offload_include_dir, offload_lib_path), or (None, None) if disabled."""
@@ -41,11 +42,12 @@ def ensure_offload(
     offload_dir = root / "downstream" / "offload"
     out_dir = build_root / "offload"
     out_dir.mkdir(parents=True, exist_ok=True)
+    make_jobs = jobs if (jobs is not None and jobs > 0) else (os.cpu_count() or 4)
     cmd = [
         "make",
         "-C",
         str(offload_dir),
-        f"-j{os.cpu_count() or 4}",
+        f"-j{make_jobs}",
         f"BUILD_DIR={out_dir}",
         f"CC={cc}",
         f"AR={ar}",
