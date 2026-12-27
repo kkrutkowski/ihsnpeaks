@@ -606,6 +606,7 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
     cfg->api_version = effective_api_version(props->apiVersion);
     cfg->vendor_id = props->vendorID;
     cfg->device_id = props->deviceID;
+    memcpy(cfg->pipeline_cache_uuid, props->pipelineCacheUUID, VK_UUID_SIZE);
     cfg->vk_device_type = props->deviceType;
     snprintf(cfg->device_name, sizeof(cfg->device_name), "%s", desc->name);
     snprintf(cfg->driver_version, sizeof(cfg->driver_version), "%s", desc->driver_version);
@@ -631,6 +632,7 @@ void vk_device_fft_config_query(const VkDeviceDescriptor* desc, VkDeviceFftConfi
     cfg->sub_group_size = sg_props.subgroupSize > 0 ? (size_t)sg_props.subgroupSize : 1u;
     cfg->has_subgroup_basic = (sg_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT);
     cfg->has_subgroup_shuffle = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT);
+    cfg->has_subgroup_shuffle_relative = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT);
     cfg->has_subgroup_arithmetic = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT);
     cfg->has_subgroup_ballot = cfg->has_subgroup_basic && (sg_props.supportedOperations & VK_SUBGROUP_FEATURE_BALLOT_BIT);
     cfg->has_nv_sm_builtins = has_device_ext(pdev, "VK_NV_shader_sm_builtins");
@@ -874,7 +876,7 @@ size_t vk_device_compute_l2_chunk_bytes(const VkDeviceFftConfig* cfg, size_t fft
     size_t max_l2_budget = (eff_l2 / 2u > base_budget) ? (eff_l2 / 2u) : base_budget;
 
     size_t target_waves = (min_waves_per_cu > 0) ? min_waves_per_cu : (!cfg->is_gpu ? 1u : (is_compute_heavy ? 8u : 2u));
-    size_t est_cus = cfg->is_discrete_gpu ? 24u : 4u;
+    size_t est_cus = (cfg->max_compute_units > 0u) ? cfg->max_compute_units : (cfg->is_discrete_gpu ? 24u : 4u);
     size_t target_wgs = est_cus * target_waves;
     size_t occ_chunk_bs = (n1 > 0) ? ((target_wgs + n1 - 1u) / n1) : 1u;
     size_t occ_budget = occ_chunk_bs * fft_bytes;

@@ -27,6 +27,8 @@ extern PFN_vkCreateInstance tls_pfn_vkCreateInstance;
     X(vkGetPhysicalDeviceMemoryProperties)      \
     X(vkGetPhysicalDeviceQueueFamilyProperties) \
     X(vkCreateDevice)                           \
+    X(vkDestroyDevice)                          \
+    X(vkDeviceWaitIdle)                         \
     X(vkGetDeviceProcAddr)                      \
     X(vkGetDeviceQueue)                         \
     X(vkCreateBuffer)                           \
@@ -54,10 +56,14 @@ extern PFN_vkCreateInstance tls_pfn_vkCreateInstance;
     X(vkAllocateDescriptorSets)                 \
     X(vkUpdateDescriptorSets)                   \
     X(vkCreateDescriptorSetLayout)              \
+    X(vkDestroyDescriptorSetLayout)             \
     X(vkCreatePipelineLayout)                   \
+    X(vkDestroyPipelineLayout)                  \
     X(vkCreatePipelineCache)                    \
+    X(vkDestroyPipelineCache)                   \
     X(vkGetPipelineCacheData)                   \
     X(vkCreateShaderModule)                     \
+    X(vkDestroyShaderModule)                    \
     X(vkCreateComputePipelines)                 \
     X(vkDestroyPipeline)                        \
     X(vkCmdBindPipeline)                        \
@@ -87,6 +93,8 @@ TLS_VK_INSTANCE_FUNCS(TLS_VK_DECL_PFN)
 #define vkGetPhysicalDeviceMemoryProperties tls_pfn_vkGetPhysicalDeviceMemoryProperties
 #define vkGetPhysicalDeviceQueueFamilyProperties tls_pfn_vkGetPhysicalDeviceQueueFamilyProperties
 #define vkCreateDevice tls_pfn_vkCreateDevice
+#define vkDestroyDevice tls_pfn_vkDestroyDevice
+#define vkDeviceWaitIdle tls_pfn_vkDeviceWaitIdle
 #define vkGetDeviceProcAddr tls_pfn_vkGetDeviceProcAddr
 #define vkGetDeviceQueue tls_pfn_vkGetDeviceQueue
 #define vkCreateBuffer tls_pfn_vkCreateBuffer
@@ -114,10 +122,14 @@ TLS_VK_INSTANCE_FUNCS(TLS_VK_DECL_PFN)
 #define vkAllocateDescriptorSets tls_pfn_vkAllocateDescriptorSets
 #define vkUpdateDescriptorSets tls_pfn_vkUpdateDescriptorSets
 #define vkCreateDescriptorSetLayout tls_pfn_vkCreateDescriptorSetLayout
+#define vkDestroyDescriptorSetLayout tls_pfn_vkDestroyDescriptorSetLayout
 #define vkCreatePipelineLayout tls_pfn_vkCreatePipelineLayout
+#define vkDestroyPipelineLayout tls_pfn_vkDestroyPipelineLayout
 #define vkCreatePipelineCache tls_pfn_vkCreatePipelineCache
+#define vkDestroyPipelineCache tls_pfn_vkDestroyPipelineCache
 #define vkGetPipelineCacheData tls_pfn_vkGetPipelineCacheData
 #define vkCreateShaderModule tls_pfn_vkCreateShaderModule
+#define vkDestroyShaderModule tls_pfn_vkDestroyShaderModule
 #define vkCreateComputePipelines tls_pfn_vkCreateComputePipelines
 #define vkDestroyPipeline tls_pfn_vkDestroyPipeline
 #define vkCmdBindPipeline tls_pfn_vkCmdBindPipeline

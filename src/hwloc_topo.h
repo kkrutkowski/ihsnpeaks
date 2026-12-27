@@ -1,6 +1,7 @@
 #ifndef HWLOC_TOPO_H
 #define HWLOC_TOPO_H
 
+#include <errno.h>
 #include <hwloc.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -338,34 +339,58 @@ static void print_topology_summary(const topo_config_t* cfg) {
     }
 }
 
-static int save_topology_config(const topo_config_t* cfg) {
+static int save_topology_config(const topo_config_t* cfg, bool verbose) {
     const char* home = getenv("HOME");
     if (!home || home[0] == '\0') {
-        fprintf(stderr, "HOME is unset; skipping hwloc topology export\n");
+        if (verbose) fprintf(stderr, "HOME is unset; skipping hwloc topology export\n");
         return -1;
     }
 
     char dirpath[PATH_MAX];
     int n = snprintf(dirpath, sizeof(dirpath), "%s/.ihsnpeaks", home);
     if (n < 0 || (size_t)n >= sizeof(dirpath)) {
-        fprintf(stderr, "Topology config directory path is too long\n");
+        if (verbose) fprintf(stderr, "Topology config directory path is too long\n");
         return -1;
     }
-    (void)mkdir(dirpath, 0755);
+    if (mkdir(dirpath, 0755) != 0 && errno != EEXIST) {
+        if (verbose) fprintf(stderr, "Failed to create %s: %s\n", dirpath, strerror(errno));
+        return -1;
+    }
 
     char xmlpath[PATH_MAX];
     n = snprintf(xmlpath, sizeof(xmlpath), "%s/hwloc_config", dirpath);
     if (n < 0 || (size_t)n >= sizeof(xmlpath)) {
-        fprintf(stderr, "Topology config file path is too long\n");
+        if (verbose) fprintf(stderr, "Topology config file path is too long\n");
         return -1;
     }
 
-    if (hwloc_topology_export_xml(cfg->topo, xmlpath, 0) != 0) {
-        fprintf(stderr, "Failed to export hwloc topology to %s\n", xmlpath);
+    char tmppath[PATH_MAX];
+    n = snprintf(tmppath, sizeof(tmppath), "%s/hwloc_config.tmp.%ld", dirpath, (long)getpid());
+    if (n < 0 || (size_t)n >= sizeof(tmppath)) {
+        if (verbose) fprintf(stderr, "Topology temp path is too long\n");
         return -1;
     }
-    printf("Hardware topology saved to %s\n", xmlpath);
-    print_topology_summary(cfg);
+
+    if (hwloc_topology_export_xml(cfg->topo, tmppath, 0) != 0) {
+        int saved_errno = errno;
+        unlink(tmppath);
+        if (verbose) {
+            fprintf(stderr, "Failed to export hwloc topology to %s (%s)\n", xmlpath, saved_errno ? strerror(saved_errno) : "export error");
+        }
+        return -1;
+    }
+    if (rename(tmppath, xmlpath) != 0) {
+        int saved_errno = errno;
+        unlink(tmppath);
+        if (verbose) {
+            fprintf(stderr, "Failed to install hwloc topology at %s (%s)\n", xmlpath, strerror(saved_errno));
+        }
+        return -1;
+    }
+    if (verbose) {
+        printf("Hardware topology saved to %s\n", xmlpath);
+        print_topology_summary(cfg);
+    }
     return 0;
 }
 
@@ -374,18 +399,18 @@ static topo_config_t* load_or_probe_topology(bool do_generate, int max_total_thr
     if (!cfg) return NULL;
 
     if (do_generate) {
-        save_topology_config(cfg);
+        (void)save_topology_config(cfg, true);
         return cfg;
     }
 
-    // If no cached config exists yet, auto-save one
+    // Best-effort silent auto-save when no cached config exists yet.
     const char* home = getenv("HOME");
     if (home && home[0] != '\0') {
         char xmlpath[PATH_MAX];
         int n = snprintf(xmlpath, sizeof(xmlpath), "%s/.ihsnpeaks/hwloc_config", home);
         struct stat st;
         if (n >= 0 && (size_t)n < sizeof(xmlpath) && stat(xmlpath, &st) != 0) {
-            save_topology_config(cfg);
+            (void)save_topology_config(cfg, false);
         }
     }
     return cfg;

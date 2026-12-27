@@ -47,6 +47,7 @@ def glsl_header(
     *,
     subgroups: bool = False,
     subgroup_shuffle: bool = False,
+    subgroup_shuffle_relative: bool = False,
     subgroup_arith: bool = False,
     subgroup_ballot: bool = False,
     atomic_f32: bool = False,
@@ -62,10 +63,12 @@ def glsl_header(
         lines.append("#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable")
         if fp16_storage:
             lines.append("#extension GL_EXT_shader_16bit_storage : enable")
-    if subgroups or subgroup_shuffle or subgroup_arith or subgroup_ballot:
+    if subgroups or subgroup_shuffle or subgroup_shuffle_relative or subgroup_arith or subgroup_ballot:
         lines.append("#extension GL_KHR_shader_subgroup_basic : enable")
     if subgroup_shuffle:
         lines.append("#extension GL_KHR_shader_subgroup_shuffle : enable")
+    if subgroup_shuffle_relative:
+        lines.append("#extension GL_KHR_shader_subgroup_shuffle_relative : enable")
     if subgroup_arith:
         lines.append("#extension GL_KHR_shader_subgroup_arithmetic : enable")
     if subgroup_ballot:

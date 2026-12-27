@@ -1024,7 +1024,7 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
     bool ok = true;
     const size_t need_gb = gb_scratch_elems((size_t)buffer->n);
     const size_t need_rh = rhsort_scratch_capacity((size_t)buffer->n);
-    bool can_reuse = (params->buffers != NULL && params->nbuffers >= nthreads);
+    bool can_reuse = (params->isFile && params->buffers != NULL && params->nbuffers >= nthreads);
     for (int t = 0; can_reuse && t < nthreads; ++t) {
         buffer_t *pb = params->buffers[t];
         if (!pb || !pb->buf || pb->gbBufElems < need_gb || !pb->rhAux || pb->rhAuxCap < need_rh) {
@@ -1176,11 +1176,26 @@ typedef struct {
      * buffer->nPeaks directly (modeling on-GPU top-K peak scanning) and skips
      * allocating/transferring/scanning buffer->power[nfreq] on the host. */
     bool returns_peaks;
+    /* Calibrated per-mode peak refinement routing bitmask:
+     *   bit0 (1): m2 on-GPU top-N binsearch (0 = CPU sortPeaks)
+     *   bit1 (2): m3 on-GPU all-peak eval   (0 = GPU NuFFT + CPU eval)
+     *   bit2 (4): m4 on-GPU all-peak refine (0 = GPU NuFFT + CPU refine)
+     *   bit3 (8): m6 on-GPU all-peak refine (0 = GPU grid + CPU refine) */
+    unsigned gpu_refine_mask;
     /* Returns 0 on success, non-zero on failure. When want_grid is true,
      * buffer->power[0..nfreq-1] is populated; when returns_peaks && !want_grid,
      * buffer->peaks[0..buffer->nPeaks-1] is populated directly. */
     int (*run_sweep)(void *user_ctx, int device_id, buffer_t *buffer, const parameters *params, double fmin, double fstep, uint32_t nfreq, double df,
                      float threshold, bool use_aov, bool want_grid);
+    /* Direct GB/BLS grid offload (modes m5 & m6). Populates buffer->peaks (and
+     * buffer->power when want_grid is true). Returns 0 on success, -10 to request
+     * CPU fallback (e.g. tiny-M wrap), or other negative error code. */
+    int (*run_eval_grid)(void *user_ctx, int device_id, buffer_t *buffer, const parameters *params, double fmin, double fstep, uint32_t nfreq, double df,
+                         float threshold, bool do_binsearch, bool want_grid);
+    /* Fused NuFFT + on-GPU peak GB/BLS evaluation/refinement (modes m2, m3 & m4).
+     * When top_n_before_eval > 0 (m2), filters top-N NuFFT peaks above threshold before GPU binsearch. */
+    int (*run_nufft_eval_peaks)(void *user_ctx, int device_id, buffer_t *buffer, const parameters *params, double fmin, double fstep, uint32_t nfreq, double df,
+                                float threshold, int top_n_before_eval, bool use_aov, bool do_binsearch, bool want_grid);
 } offload_backend_ops_t;
 
 static inline bool target_prepare_input(const char *in_file, const char *label, buffer_t *buffer, const parameters *params, target_grid_info_t *grid) {
@@ -1274,7 +1289,9 @@ static inline void target_scan_power_peaks(buffer_t *buffer, const parameters *p
 static inline void target_finalize_output(const char *in_file, const char *label, buffer_t *buffer, parameters *params, const target_grid_info_t *grid,
                                           bool batch, bool spectrum_prewhiten, const float *spectrum_matrix, uint32_t spectrum_columns, char *stringBuff) {
     if (!batch) {
-        print_peaks(buffer, params, grid->precision, stringBuff, label, params->mode, params->gbEvalMode);
+        if (!(params->outFile && strcmp(params->outFile, "/dev/null") == 0)) {
+            print_peaks(buffer, params, grid->precision, stringBuff, label, params->mode, params->gbEvalMode);
+        }
     } else {
         append_peaks(buffer, params, grid->precision, stringBuff, label, params->mode, params->gbEvalMode);
     }
@@ -1488,20 +1505,516 @@ cleanup:
     buffer->nPeaks = 0;
 }
 
-/* Unified offload execution path for modes m0-m2.
- * Modes m3-m6 never use partial offloading and fall back directly to process_target().
- * Keeps buffer_t 100% thread-local across parse -> detrend -> offload sweep -> scan -> m1/m2 -> output. */
-static inline void process_target_offload(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch,
-                                          const offload_backend_ops_t *ops, int device_id) {
-    if (!ops || !ops->run_sweep || params->mode < 0 || params->mode > 2) {
-        process_target(in_file, out_label, buffer, params, batch, NULL);
+typedef struct {
+    buffer_t *primary;
+    const parameters *params;
+    const eval_method_t *eval_method;
+    const offload_backend_ops_t *ops;
+    double fmin;
+    double fstep;
+    double df;
+    float threshold;
+    uint32_t nfreq;
+    uint32_t cpu_chunk;
+    uint32_t gpu_chunk;
+    int max_peaks;
+    bool do_binsearch;
+    bool want_grid;
+    uint32_t next_idx;
+    int failed;
+    int fallback_cpu;
+    buffer_t *cpu_scratch;
+    peak_t *cpu_peaks;
+    uint32_t *cpu_npeaks;
+} hybrid_eval_ctx_t;
+
+typedef struct {
+    hybrid_eval_ctx_t *ctx;
+    int device_id;
+    peak_t *peaks;
+    uint32_t npeaks;
+} hybrid_gpu_arg_t;
+
+static inline bool hybrid_claim_slice(uint32_t *cursor, uint32_t nfreq, uint32_t want, uint32_t *out_begin, uint32_t *out_end) {
+    uint32_t cur = __atomic_load_n(cursor, __ATOMIC_RELAXED);
+    for (;;) {
+        if (cur >= nfreq) return false;
+        uint32_t rem = nfreq - cur;
+        uint32_t take = (rem < want) ? rem : want;
+        if (take == 0U) return false;
+        uint32_t next = cur + take;
+        if (__atomic_compare_exchange_n(cursor, &cur, next, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            *out_begin = cur;
+            *out_end = next;
+            return true;
+        }
+    }
+}
+
+static void *hybrid_eval_gpu_thread(void *arg) {
+    hybrid_gpu_arg_t *ga = (hybrid_gpu_arg_t *)arg;
+    hybrid_eval_ctx_t *ctx = ga->ctx;
+    const parameters *params = ctx->params;
+    const buffer_t *src = ctx->primary;
+
+    buffer_t gbuf = {0};
+    gbuf.len = src->len;
+    gbuf.n = src->n;
+    gbuf.terms = src->terms;
+    gbuf.neff = src->neff;
+    gbuf.amp_neff = src->amp_neff;
+    gbuf.hasResolvedTargetConfig = src->hasResolvedTargetConfig;
+    gbuf.resolvedUseAov = src->resolvedUseAov;
+    gbuf.resolvedStatistic = src->resolvedStatistic;
+    gbuf.magnitude = src->magnitude;
+    gbuf.maxFreqCount = ctx->gpu_chunk + 4U;
+    gbuf.x = src->x;
+    gbuf.y = src->y;
+    gbuf.dy = src->dy;
+    gbuf.wy = src->wy;
+    gbuf.peaks = (ctx->max_peaks > 0) ? (peak_t *)calloc((size_t)ctx->max_peaks, sizeof(peak_t)) : NULL;
+    if (ctx->max_peaks > 0 && !gbuf.peaks) {
+        __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
+
+    for (;;) {
+        if (__atomic_load_n(&ctx->failed, __ATOMIC_RELAXED) || __atomic_load_n(&ctx->fallback_cpu, __ATOMIC_RELAXED)) break;
+        uint32_t cur = __atomic_load_n(&ctx->next_idx, __ATOMIC_RELAXED);
+        if (cur >= ctx->nfreq) break;
+        uint32_t rem = ctx->nfreq - cur;
+        uint32_t want = ctx->gpu_chunk;
+        if (rem < want * 2U) {
+            uint32_t half = rem / 2U;
+            uint32_t min_g = ctx->gpu_chunk / 4U;
+            if (min_g < 1024U) min_g = 1024U;
+            want = (half > min_g) ? half : min_g;
+        }
+        uint32_t core_begin = 0U, core_end = 0U;
+        if (!hybrid_claim_slice(&ctx->next_idx, ctx->nfreq, want, &core_begin, &core_end)) break;
+
+        uint32_t eval_begin = (core_begin > 0U) ? (core_begin - 1U) : 0U;
+        uint32_t eval_end = (core_end < ctx->nfreq) ? (core_end + 1U) : ctx->nfreq;
+        uint32_t eval_n = eval_end - eval_begin;
+        double slice_fmin = ctx->fmin + (double)eval_begin * ctx->fstep;
+
+        gbuf.nPeaks = 0U;
+        int rc = ctx->ops->run_eval_grid(ctx->ops->user_ctx, ga->device_id, &gbuf, params, slice_fmin, ctx->fstep, eval_n, ctx->df, ctx->threshold,
+                                         ctx->do_binsearch, ctx->want_grid);
+        if (rc == -10) {
+            __atomic_store_n(&ctx->fallback_cpu, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        if (rc != 0) {
+            __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        if (ctx->want_grid && gbuf.power) {
+            memcpy(ctx->primary->power + core_begin, gbuf.power + (core_begin - eval_begin), (size_t)(core_end - core_begin) * sizeof(float));
+        }
+        if (ctx->max_peaks > 0) {
+            for (uint32_t p = 0U; p < gbuf.nPeaks; ++p) {
+                direct_merge_peak_stable(ga->peaks, &ga->npeaks, ctx->max_peaks, &gbuf.peaks[p], params, ctx->eval_method);
+            }
+        }
+    }
+
+    free(gbuf.power);
+    free(gbuf.peaks);
+    return NULL;
+}
+
+static inline void hybrid_eval_cpu_worker(void *data, long i, int thread_id) {
+    (void)thread_id;
+    hybrid_eval_ctx_t *ctx = (hybrid_eval_ctx_t *)data;
+    buffer_t *scratch = &ctx->cpu_scratch[i];
+    const parameters *params = ctx->params;
+    const bool eval_all = mode_evaluates_all_local_peaks(params->mode);
+    const size_t val_cap = (size_t)ctx->cpu_chunk + 4U;
+    float *vals = (float *)malloc(val_cap * sizeof(float));
+    if (!vals) {
+        __atomic_store_n(&ctx->failed, 1, __ATOMIC_RELAXED);
         return;
     }
+
+    scratch->peaks = (ctx->max_peaks > 0) ? (ctx->cpu_peaks + (size_t)i * (size_t)ctx->max_peaks) : NULL;
+    scratch->nPeaks = 0U;
+
+    for (;;) {
+        if (__atomic_load_n(&ctx->failed, __ATOMIC_RELAXED) || __atomic_load_n(&ctx->fallback_cpu, __ATOMIC_RELAXED)) break;
+        uint32_t core_begin = 0U, core_end = 0U;
+        if (!hybrid_claim_slice(&ctx->next_idx, ctx->nfreq, ctx->cpu_chunk, &core_begin, &core_end)) break;
+
+        uint32_t eval_begin = (core_begin > 0U) ? (core_begin - 1U) : 0U;
+        uint32_t eval_end = (core_end < ctx->nfreq) ? (core_end + 1U) : ctx->nfreq;
+        for (uint32_t idx = eval_begin; idx < eval_end; ++idx) {
+            double freq = ctx->fmin + ((double)idx * ctx->fstep);
+            float v = direct_grid_scan_value(scratch, params, ctx->eval_method, freq);
+            vals[idx - eval_begin] = v;
+            if (ctx->want_grid && idx >= core_begin && idx < core_end) {
+                ctx->primary->power[idx] = v;
+            }
+        }
+        if (ctx->max_peaks > 0) {
+            for (uint32_t idx = core_begin; idx < core_end; ++idx) {
+                if (idx == 0U || idx + 1U >= ctx->nfreq) continue;
+                float left = vals[(idx - 1U) - eval_begin];
+                float center = vals[idx - eval_begin];
+                float right = vals[(idx + 1U) - eval_begin];
+                double freq = ctx->fmin + ((double)idx * ctx->fstep);
+                double peak_freq = freq;
+                float peak_mag = center;
+                if (!quadratic_peak_position(freq, ctx->fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_mag)) continue;
+                if (center > left && center > right && (center > ctx->threshold || eval_all)) {
+                    append_peak(scratch, params, peak_freq, peak_mag, ctx->df);
+                }
+            }
+        }
+    }
+
+    ctx->cpu_npeaks[i] = scratch->nPeaks;
+    free(vals);
+}
+
+/* Single-target m5/m6 dynamic frequency-chunk work-stealing across GPU(s) + CPU directPool.
+ * Returns 0 on success, -10 if GPU requested tiny-M CPU fallback, or -1 on error. */
+static inline int execute_direct_grid_hybrid(buffer_t *buffer, const parameters *params, const eval_method_t *eval_method, kt_forpool_t *direct_pool,
+                                             const offload_backend_ops_t *ops, const int *dev_ids, int num_devs, double fmin, double fstep, uint32_t nfreq,
+                                             double df, float threshold, bool do_binsearch, bool want_grid) {
+    if (!direct_pool || direct_pool->n_threads < 2 || !ops || !ops->run_eval_grid || !dev_ids || num_devs <= 0) {
+        return -1;
+    }
+    const int cpu_threads = direct_pool->n_threads;
+    const int max_peaks = (params->npeaks > 0) ? params->npeaks : 0;
+
+    uint32_t cpu_chunk = direct_grid_chunk_size(buffer->n);
+    if (cpu_chunk > 512U) cpu_chunk = 512U;
+    uint32_t target_cpu_ch = nfreq / (uint32_t)(cpu_threads * 8);
+    if (target_cpu_ch < cpu_chunk) cpu_chunk = target_cpu_ch;
+    if (cpu_chunk < 64U) cpu_chunk = 64U;
+
+    /* Scale GPU claim chunk by per-frequency work (especially dense all-width BLS where
+     * each frequency scans O(M) widths) so GPU claims stay ~60-120 ms with zero tail stall. */
+    uint64_t per_f_work = (uint64_t)(buffer->n > 0U ? buffer->n : 1U);
+    if (params->gbEvalMode == GB_EVAL_BLS) {
+        if (params->blsWidthCount == 0) {
+            double frac = params->blsMaxRelWidth - params->blsMinRelWidth;
+            if (frac < 0.05) frac = 0.05;
+            per_f_work *= (uint64_t)(frac * (double)buffer->n) / 4ULL + 4ULL;
+        } else {
+            per_f_work *= (uint64_t)(params->blsWidthCount > 0 ? params->blsWidthCount : 10) / 4ULL + 4ULL;
+        }
+    } else {
+        per_f_work *= 10ULL;
+    }
+    if (do_binsearch) per_f_work *= 4ULL;
+    if (per_f_work < 1024ULL) per_f_work = 1024ULL;
+    uint64_t gch_u64 = 1200000000ULL / per_f_work;
+    uint32_t gpu_chunk = (gch_u64 > 32768ULL) ? 32768U : (uint32_t)gch_u64;
+    uint32_t max_gpu_ch = nfreq / (uint32_t)(num_devs * 4 + 4);
+    if (gpu_chunk > max_gpu_ch) gpu_chunk = max_gpu_ch;
+    if (gpu_chunk < 512U) gpu_chunk = 512U;
+
+    hybrid_eval_ctx_t ctx = {0};
+    ctx.primary = buffer;
+    ctx.params = params;
+    ctx.eval_method = eval_method;
+    ctx.ops = ops;
+    ctx.fmin = fmin;
+    ctx.fstep = fstep;
+    ctx.df = df;
+    ctx.threshold = threshold;
+    ctx.nfreq = nfreq;
+    ctx.cpu_chunk = cpu_chunk;
+    ctx.gpu_chunk = gpu_chunk;
+    ctx.max_peaks = max_peaks;
+    ctx.do_binsearch = do_binsearch;
+    ctx.want_grid = want_grid;
+
+    ctx.cpu_scratch = (buffer_t *)calloc((size_t)cpu_threads, sizeof(buffer_t));
+    ctx.cpu_npeaks = (uint32_t *)calloc((size_t)cpu_threads, sizeof(uint32_t));
+    ctx.cpu_peaks = (max_peaks > 0) ? (peak_t *)calloc((size_t)cpu_threads * (size_t)max_peaks, sizeof(peak_t)) : NULL;
+    pthread_t *gpu_tids = (pthread_t *)calloc((size_t)num_devs, sizeof(pthread_t));
+    hybrid_gpu_arg_t *gpu_args = (hybrid_gpu_arg_t *)calloc((size_t)num_devs, sizeof(hybrid_gpu_arg_t));
+
+    bool ok = (ctx.cpu_scratch && ctx.cpu_npeaks && (max_peaks == 0 || ctx.cpu_peaks) && gpu_tids && gpu_args);
+    for (int t = 0; ok && t < cpu_threads; ++t) {
+        if (alloc_direct_scratch(&ctx.cpu_scratch[t], buffer, params, false) != 0) ok = false;
+    }
+    for (int g = 0; ok && g < num_devs; ++g) {
+        gpu_args[g].ctx = &ctx;
+        gpu_args[g].device_id = dev_ids[g];
+        gpu_args[g].peaks = (max_peaks > 0) ? (peak_t *)calloc((size_t)max_peaks, sizeof(peak_t)) : NULL;
+        if (max_peaks > 0 && !gpu_args[g].peaks) ok = false;
+    }
+
+    int spawned = 0;
+    if (ok) {
+        for (int g = 0; g < num_devs; ++g) {
+            if (pthread_create(&gpu_tids[g], NULL, hybrid_eval_gpu_thread, &gpu_args[g]) != 0) {
+                __atomic_store_n(&ctx.failed, 1, __ATOMIC_RELAXED);
+                break;
+            }
+            spawned++;
+        }
+        kt_forpool(direct_pool, hybrid_eval_cpu_worker, &ctx, (long)cpu_threads);
+        for (int g = 0; g < spawned; ++g) {
+            pthread_join(gpu_tids[g], NULL);
+        }
+    }
+
+    int rc = 0;
+    if (!ok || __atomic_load_n(&ctx.failed, __ATOMIC_RELAXED)) {
+        rc = -1;
+    } else if (__atomic_load_n(&ctx.fallback_cpu, __ATOMIC_RELAXED)) {
+        rc = -10;
+    } else {
+        buffer->nPeaks = 0U;
+        if (max_peaks > 0) {
+            for (int g = 0; g < num_devs; ++g) {
+                for (uint32_t p = 0U; p < gpu_args[g].npeaks; ++p) {
+                    direct_merge_peak_stable(buffer->peaks, &buffer->nPeaks, max_peaks, &gpu_args[g].peaks[p], params, eval_method);
+                }
+            }
+            for (int t = 0; t < cpu_threads; ++t) {
+                const peak_t *cp = ctx.cpu_peaks + (size_t)t * (size_t)max_peaks;
+                for (uint32_t p = 0U; p < ctx.cpu_npeaks[t]; ++p) {
+                    direct_merge_peak_stable(buffer->peaks, &buffer->nPeaks, max_peaks, &cp[p], params, eval_method);
+                }
+            }
+        }
+    }
+
+    if (gpu_args) {
+        for (int g = 0; g < num_devs; ++g) free(gpu_args[g].peaks);
+    }
+    if (ctx.cpu_scratch) {
+        for (int t = 0; t < cpu_threads; ++t) free_direct_scratch(&ctx.cpu_scratch[t]);
+    }
+    free(gpu_args);
+    free(gpu_tids);
+    free(ctx.cpu_peaks);
+    free(ctx.cpu_npeaks);
+    free(ctx.cpu_scratch);
+    return rc;
+}
+
+/* Scan an already-populated buffer->power[0..nfreq-1] for local maxima and evaluate/refine
+ * them on CPU (used when GPU computes the NuFFT or direct grid and CPU refines peaks in m3/m4/m6).
+ * Parallelizes across direct_pool when available for multi-core single-target speed. */
+typedef struct {
+    const buffer_t *primary;
+    const parameters *params;
+    const target_grid_info_t *grid;
+    const eval_method_t *eval_method;
+    buffer_t *scratch;
+    peak_t *worker_peaks;
+    uint32_t *worker_npeaks;
+    int max_peaks;
+    int nworkers;
+    int failed;
+} power_peak_refine_ctx_t;
+
+static inline void power_peak_refine_worker(void *data, long w, int thread_id) {
+    (void)thread_id;
+    power_peak_refine_ctx_t *ctx = (power_peak_refine_ctx_t *)data;
+    const target_grid_info_t *grid = ctx->grid;
+    const parameters *params = ctx->params;
+    const float *pow = ctx->primary->power;
+    buffer_t *scratch = &ctx->scratch[w];
+    scratch->peaks = (ctx->max_peaks > 0) ? (ctx->worker_peaks + (size_t)w * (size_t)ctx->max_peaks) : NULL;
+    scratch->nPeaks = 0U;
+
+    const uint32_t total = (grid->nfreq > 2U) ? (grid->nfreq - 2U) : 0U;
+    const uint32_t chunk = (total + (uint32_t)ctx->nworkers - 1U) / (uint32_t)ctx->nworkers;
+    const uint32_t begin = 1U + (uint32_t)w * chunk;
+    uint32_t end = begin + chunk;
+    if (end > grid->nfreq - 1U) end = grid->nfreq - 1U;
+    const bool eval_all = grid->threshold_valid && mode_evaluates_all_local_peaks(params->mode);
+
+    for (uint32_t i = begin; i < end; ++i) {
+        float left = pow[i - 1U];
+        float center = pow[i];
+        float right = pow[i + 1U];
+        double freq = grid->fmin + ((double)i * grid->fstep);
+        double peak_freq = freq;
+        float peak_mag = center;
+        if (!quadratic_peak_position(freq, grid->fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_mag)) continue;
+        if (center > left && center > right && (center > grid->threshold || eval_all)) {
+            if (grid->use_aov && !grid->direct_eval_grid) {
+                aov_append_peak(scratch, params, peak_freq, peak_mag, peak_mag, grid->df);
+            } else {
+                append_peak(scratch, params, peak_freq, peak_mag, grid->df);
+            }
+        }
+    }
+    ctx->worker_npeaks[w] = scratch->nPeaks;
+}
+
+static inline void target_scan_power_peaks_from_power(buffer_t *buffer, const parameters *params, const target_grid_info_t *grid, kt_forpool_t *direct_pool) {
+    if (!buffer || !buffer->power || grid->nfreq <= 2U) return;
+    const eval_method_t *eval_method = eval_method_for_params(params);
+    const int nthreads = (direct_pool && direct_pool->n_threads > 1 && grid->nfreq >= 256U) ? direct_pool->n_threads : 1;
+    if (nthreads <= 1) {
+        const bool eval_all = grid->threshold_valid && mode_evaluates_all_local_peaks(params->mode);
+        for (uint32_t i = 1U; i + 1U < grid->nfreq; ++i) {
+            float left = buffer->power[i - 1U];
+            float center = buffer->power[i];
+            float right = buffer->power[i + 1U];
+            double freq = grid->fmin + ((double)i * grid->fstep);
+            double peak_freq = freq;
+            float peak_mag = center;
+            if (!quadratic_peak_position(freq, grid->fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_mag)) continue;
+            if (center > left && center > right && (center > grid->threshold || eval_all)) {
+                if (grid->use_aov && !grid->direct_eval_grid) {
+                    aov_append_peak(buffer, params, peak_freq, peak_mag, peak_mag, grid->df);
+                } else {
+                    append_peak(buffer, params, peak_freq, peak_mag, grid->df);
+                }
+            }
+        }
+        return;
+    }
+
+    const int max_peaks = (params->npeaks > 0) ? params->npeaks : 0;
+    buffer_t *scratch = (buffer_t *)calloc((size_t)nthreads, sizeof(buffer_t));
+    uint32_t *wnp = (uint32_t *)calloc((size_t)nthreads, sizeof(uint32_t));
+    peak_t *wpk = (max_peaks > 0) ? (peak_t *)calloc((size_t)nthreads * (size_t)max_peaks, sizeof(peak_t)) : NULL;
+    bool ok = (scratch && wnp && (max_peaks == 0 || wpk));
+    for (int t = 0; ok && t < nthreads; ++t) {
+        if (alloc_direct_scratch(&scratch[t], buffer, params, grid->use_aov && !grid->direct_eval_grid) != 0) ok = false;
+    }
+    if (ok) {
+        power_peak_refine_ctx_t ctx = {.primary = buffer,
+                                       .params = params,
+                                       .grid = grid,
+                                       .eval_method = eval_method,
+                                       .scratch = scratch,
+                                       .worker_peaks = wpk,
+                                       .worker_npeaks = wnp,
+                                       .max_peaks = max_peaks,
+                                       .nworkers = nthreads,
+                                       .failed = 0};
+        kt_forpool(direct_pool, power_peak_refine_worker, &ctx, (long)nthreads);
+        buffer->nPeaks = 0U;
+        if (max_peaks > 0) {
+            for (int t = 0; t < nthreads; ++t) {
+                const peak_t *cp = wpk + (size_t)t * (size_t)max_peaks;
+                for (uint32_t p = 0U; p < wnp[t]; ++p) {
+                    direct_merge_peak_stable(buffer->peaks, &buffer->nPeaks, max_peaks, &cp[p], params, eval_method);
+                }
+            }
+        }
+    }
+    if (scratch) {
+        for (int t = 0; t < nthreads; ++t) free_direct_scratch(&scratch[t]);
+    }
+    free(wpk);
+    free(wnp);
+    free(scratch);
+    if (!ok) {
+        target_scan_power_peaks_from_power(buffer, params, grid, NULL);
+    }
+}
+
+/* Parallelize CPU m1/m2 sortPeaks reevaluation across direct_pool when nPeaks >= 4. */
+typedef struct {
+    peak_t *peaks;
+    int npeaks;
+    const buffer_t *primary;
+    const parameters *params;
+    const eval_method_t *eval_method;
+    double df;
+    buffer_t *scratch;
+} parallel_m2_ctx_t;
+
+static inline void parallel_m2_worker(void *data, long i, int thread_id) {
+    parallel_m2_ctx_t *ctx = (parallel_m2_ctx_t *)data;
+    buffer_t *sc = &ctx->scratch[thread_id];
+    peak_t *pk = &ctx->peaks[i];
+    if (mode_defers_peak_evaluation(ctx->params->mode)) {
+        evaluate_peak_at_current_frequency(pk, sc, ctx->params, ctx->eval_method);
+    }
+    if (mode_refines_retained_peaks(ctx->params->mode)) {
+        binsearch_peak(pk, sc, ctx->params, ctx->eval_method, ctx->df);
+    } else if (eval_peak_needs_result(pk)) {
+        evaluate_peak_at_current_frequency(pk, sc, ctx->params, ctx->eval_method);
+    }
+}
+
+static inline void sort_peaks_offload_cpu(buffer_t *buffer, int count, const parameters *params, double df, bool use_aov, kt_forpool_t *direct_pool) {
+    if (count <= 0) return;
+    if (direct_pool && direct_pool->n_threads > 1 && count >= 4 && params->mode != 0) {
+        const eval_method_t *eval_method = eval_method_for_params(params);
+        const int nthreads = direct_pool->n_threads;
+        buffer_t *scratch = (buffer_t *)calloc((size_t)nthreads, sizeof(buffer_t));
+        bool ok = (scratch != NULL);
+        for (int t = 0; ok && t < nthreads; ++t) {
+            if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) ok = false;
+        }
+        if (ok) {
+            parallel_m2_ctx_t ctx = {
+                .peaks = buffer->peaks, .npeaks = count, .primary = buffer, .params = params, .eval_method = eval_method, .df = df, .scratch = scratch};
+            kt_forpool(direct_pool, parallel_m2_worker, &ctx, (long)count);
+            /* Insertion sort descending by eval_peak_rank (count is small, <= npeaks). */
+            for (int a = 1; a < count; ++a) {
+                peak_t key = buffer->peaks[a];
+                float kr = eval_peak_rank(eval_method, &key);
+                int b = a - 1;
+                while (b >= 0 && eval_peak_rank(eval_method, &buffer->peaks[b]) < kr) {
+                    buffer->peaks[b + 1] = buffer->peaks[b];
+                    --b;
+                }
+                buffer->peaks[b + 1] = key;
+            }
+            for (int t = 0; t < nthreads; ++t) free_direct_scratch(&scratch[t]);
+            free(scratch);
+            return;
+        }
+        if (scratch) {
+            for (int t = 0; t < nthreads; ++t) free_direct_scratch(&scratch[t]);
+            free(scratch);
+        }
+    }
+    if (use_aov) {
+        aov_sort_peaks(buffer->peaks, count, buffer, params, df);
+    } else {
+        sortPeaks(buffer->peaks, count, buffer, params, df);
+    }
+}
+
+/* Unified offload execution path for modes m0-m6.
+ * Falls back cleanly to CPU process_target() when an unsupported mode/norm combination
+ * (e.g. --norm l1 in m3/m4/m6) or tiny-M wrap edge case is encountered.
+ * Keeps buffer_t 100% thread-local across parse -> detrend -> offload -> refine -> output.
+ * Routes peak refinement (on-GPU vs on-CPU) according to ops->gpu_refine_mask calibrated
+ * by --generate for m2, m3, m4, and m6. */
+static inline void process_target_offload_ex(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch,
+                                             const offload_backend_ops_t *ops, const int *dev_ids, int num_devs, kt_forpool_t *hybrid_pool) {
+    const int device_id = (dev_ids && num_devs > 0) ? dev_ids[0] : -1;
+    const bool is_m2 = (params->mode == 2);
+    const bool is_m34 = (params->mode == 3 || params->mode == 4);
+    const bool is_m56 = (params->mode == 5 || params->mode == 6);
+    const bool l1_gbls = (params->norm == NORM_L1 && params->gbEvalMode == GB_EVAL_GBLS);
+    const bool l1_gbls_cpu_only = l1_gbls && (params->mode == 3 || params->mode == 4 || params->mode == 6);
+    if (!ops || !ops->run_sweep || num_devs <= 0 || l1_gbls_cpu_only || (is_m34 && !ops->run_nufft_eval_peaks) || (is_m56 && !ops->run_eval_grid)) {
+        process_target(in_file, out_label, buffer, params, batch, hybrid_pool);
+        return;
+    }
+
+    const bool gpu_refine_m2 = is_m2 && !l1_gbls && ops->run_nufft_eval_peaks != NULL && ((ops->gpu_refine_mask & 1u) != 0u);
+    const bool gpu_refine_m34 = is_m34 && ((ops->gpu_refine_mask & (params->mode == 3 ? 2u : 4u)) != 0u);
+    const bool gpu_refine_m6 = (params->mode == 6) && ((ops->gpu_refine_mask & 8u) != 0u);
+    const bool cpu_refine_from_power = (is_m34 && !gpu_refine_m34) || (params->mode == 6 && !gpu_refine_m6);
 
     const char *label = out_label ? out_label : in_file;
     target_grid_info_t grid = {0};
     if (!target_prepare_input(in_file, label, buffer, params, &grid)) {
         return;
+    }
+
+    if (!batch && params->debug) {
+        printf("\tNumber of target frequencies: %u\n\n", grid.nfreq);
     }
 
     peak_t *peak_base = buffer->peaks;
@@ -1511,7 +2024,7 @@ static inline void process_target_offload(const char *in_file, const char *out_l
 
     const eval_method_t *eval_method = eval_method_for_params(params);
     const bool spectrum_prewhiten = params->spectrum && params->prewhiten;
-    const bool want_grid = params->spectrum || !ops->returns_peaks;
+    const bool want_grid = params->spectrum || cpu_refine_from_power || (!gpu_refine_m2 && !gpu_refine_m34 && !is_m56 && !ops->returns_peaks);
     float *spectrum_matrix = NULL;
     uint32_t spectrum_columns = 0U;
     uint32_t spectrum_capacity = 0U;
@@ -1538,9 +2051,56 @@ static inline void process_target_offload(const char *in_file, const char *out_l
     do {
         buffer->peaks = candidate_peaks;
         buffer->nPeaks = 0;
+        bool gpu_peaks_final = false;
         if (grid.nfreq > 0U) {
-            if (ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov, want_grid) !=
-                0) {
+            int rc = 0;
+            if (is_m56) {
+                const bool use_gpu_bs = (params->mode == 6) && gpu_refine_m6;
+                const bool use_hybrid =
+                    (!batch && !cpu_refine_from_power && hybrid_pool != NULL && hybrid_pool->n_threads >= 2 && grid.nfreq >= 4096U && !params->sweepObserver);
+                if (use_hybrid) {
+                    rc = execute_direct_grid_hybrid(buffer, params, eval_method, hybrid_pool, ops, dev_ids, num_devs, grid.fmin, grid.fstep, grid.nfreq,
+                                                    grid.df, grid.threshold, use_gpu_bs, want_grid);
+                } else {
+                    rc = ops->run_eval_grid(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, use_gpu_bs,
+                                            want_grid);
+                }
+                if (rc == -10) {
+                    /* Tiny-M wrap fallback to CPU */
+                    free(spectrum_matrix);
+                    buffer->peaks = peak_base;
+                    buffer->nPeaks = 0;
+                    process_target(in_file, out_label, buffer, params, batch, hybrid_pool);
+                    return;
+                }
+                gpu_peaks_final = use_gpu_bs;
+            } else if (gpu_refine_m2) {
+                rc = ops->run_nufft_eval_peaks(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold,
+                                               params->npeaks > 0 ? params->npeaks : 10, grid.use_aov, true, want_grid);
+                if (rc == -10) {
+                    free(spectrum_matrix);
+                    buffer->peaks = peak_base;
+                    buffer->nPeaks = 0;
+                    process_target(in_file, out_label, buffer, params, batch, hybrid_pool);
+                    return;
+                }
+                gpu_peaks_final = true;
+            } else if (gpu_refine_m34) {
+                rc = ops->run_nufft_eval_peaks(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, -3.4e38f, 0, grid.use_aov,
+                                               params->mode == 4, want_grid);
+                if (rc == -10) {
+                    free(spectrum_matrix);
+                    buffer->peaks = peak_base;
+                    buffer->nPeaks = 0;
+                    process_target(in_file, out_label, buffer, params, batch, hybrid_pool);
+                    return;
+                }
+                gpu_peaks_final = (params->mode == 4);
+            } else {
+                rc = ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov,
+                                    want_grid);
+            }
+            if (rc != 0) {
                 fprintf(stderr, "Offload periodogram failed for %s\n", in_file);
                 goto cleanup;
             }
@@ -1548,39 +2108,51 @@ static inline void process_target_offload(const char *in_file, const char *out_l
 
         if (spectrum_prewhiten) {
             if (spectrum_columns < spectrum_capacity) {
-                capture_spectrum_column(buffer, params, eval_method, grid.use_aov, false, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
+                capture_spectrum_column(buffer, params, eval_method, grid.use_aov, is_m56, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
                                         spectrum_matrix, spectrum_columns++);
             }
         } else if (params->spectrum) {
             sdsclear(buffer->spectrum);
             for (uint32_t i = 0; i < grid.nfreq; ++i) {
                 double freq = grid.fmin + ((double)i * grid.fstep);
-                float magnitude = grid.use_aov ? ((target_statistic(buffer, params) == STATISTIC_BAYES)
-                                                      ? buffer->power[i]
-                                                      : aov_likelihood_from_r2(buffer->power[i], params->nterms, grid.aov_n_eff))
-                                               : correct_ihs_res(buffer->power[i], params->nterms);
+                float magnitude;
+                if (is_m56) {
+                    magnitude = direct_grid_spectrum_value(buffer->power[i]);
+                } else if (grid.use_aov) {
+                    magnitude = (target_statistic(buffer, params) == STATISTIC_BAYES)
+                                    ? buffer->power[i]
+                                    : aov_likelihood_from_r2(buffer->power[i], params->nterms, grid.aov_n_eff);
+                } else {
+                    magnitude = correct_ihs_res(buffer->power[i], params->nterms);
+                }
                 if (!float_is_finite_bits(magnitude)) magnitude = 0.0f;
                 appendFreq(freq, magnitude, grid.precision, params->outputPeriod, &buffer->spectrum, &stringBuff[0]);
             }
         }
 
-        if (!ops->returns_peaks || want_grid) {
-            if (!ops->returns_peaks) {
-                target_scan_power_peaks(buffer, params, &grid);
-            }
+        if (cpu_refine_from_power) {
+            buffer->nPeaks = 0U;
+            target_scan_power_peaks_from_power(buffer, params, &grid, batch ? NULL : hybrid_pool);
+        } else if (!gpu_refine_m2 && !gpu_refine_m34 && !is_m56 && !ops->returns_peaks) {
+            target_scan_power_peaks(buffer, params, &grid);
         }
 
         int candidate_count = (int)buffer->nPeaks;
-        if (grid.use_aov) {
-            aov_sort_peaks(buffer->peaks, candidate_count, buffer, params, grid.df);
-            if (params->mode == 0 && target_statistic(buffer, params) == STATISTIC_BAYES) {
-                for (int k = 0; k < candidate_count; ++k) {
-                    float r2 = aov_get_stat(buffer, params, buffer->peaks[k].freq);
-                    buffer->peaks[k].r2 = float_is_finite_bits(r2) ? r2 : 0.0f;
+        if (!gpu_peaks_final) {
+            if (is_m56) {
+                /* m5 / m6-CPU-refine: CPU reevaluation/sort on retained peaks */
+                sort_peaks_offload_cpu(buffer, candidate_count, params, grid.df, false, batch ? NULL : hybrid_pool);
+            } else if (grid.use_aov) {
+                sort_peaks_offload_cpu(buffer, candidate_count, params, grid.df, true, batch ? NULL : hybrid_pool);
+                if (params->mode == 0 && target_statistic(buffer, params) == STATISTIC_BAYES) {
+                    for (int k = 0; k < candidate_count; ++k) {
+                        float r2 = aov_get_stat(buffer, params, buffer->peaks[k].freq);
+                        buffer->peaks[k].r2 = float_is_finite_bits(r2) ? r2 : 0.0f;
+                    }
                 }
+            } else {
+                sort_peaks_offload_cpu(buffer, candidate_count, params, grid.df, false, batch ? NULL : hybrid_pool);
             }
-        } else {
-            sortPeaks(buffer->peaks, candidate_count, buffer, params, grid.df);
         }
 
         if (!params->prewhiten) break;
@@ -1598,12 +2170,17 @@ static inline void process_target_offload(const char *in_file, const char *out_l
     } while (params->prewhiten && selected_count < params->npeaks);
 
     if (spectrum_prewhiten && selected_count > 0 && spectrum_columns == (uint32_t)selected_count && spectrum_columns < spectrum_capacity) {
-        if (grid.nfreq > 0U &&
-            ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov, true) != 0) {
-            fprintf(stderr, "Offload final spectrum pass failed for %s\n", in_file);
-            goto cleanup;
+        if (grid.nfreq > 0U) {
+            int frc =
+                is_m56
+                    ? ops->run_eval_grid(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, false, true)
+                    : ops->run_sweep(ops->user_ctx, device_id, buffer, params, grid.fmin, grid.fstep, grid.nfreq, grid.df, grid.threshold, grid.use_aov, true);
+            if (frc != 0) {
+                fprintf(stderr, "Offload final spectrum pass failed for %s\n", in_file);
+                goto cleanup;
+            }
         }
-        capture_spectrum_column(buffer, params, eval_method, grid.use_aov, false, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
+        capture_spectrum_column(buffer, params, eval_method, grid.use_aov, is_m56, grid.aov_n_eff, grid.fmin, grid.fstep, grid.nfreq, params->nterms,
                                 spectrum_matrix, spectrum_columns++);
     }
 
@@ -1622,6 +2199,11 @@ cleanup:
     free(spectrum_matrix);
     buffer->peaks = peak_base;
     buffer->nPeaks = 0;
+}
+
+static inline void process_target_offload(const char *in_file, const char *out_label, buffer_t *buffer, parameters *params, const bool batch,
+                                          const offload_backend_ops_t *ops, int device_id) {
+    process_target_offload_ex(in_file, out_label, buffer, params, batch, ops, &device_id, 1, NULL);
 }
 
 void process_targets(void *data, long i, int thread_id) {

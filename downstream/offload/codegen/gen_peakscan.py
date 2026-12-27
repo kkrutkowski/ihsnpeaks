@@ -105,6 +105,7 @@ layout(push_constant) uniform PC {
     float oversampling;
     uint  buf_base;
     uint  global_base;
+    uint  flags; /* bit 0: eval_all (extract all local maxima regardless of threshold) */
 } pc;
 """
         + twiddle
@@ -114,6 +115,7 @@ void main() {
     bool is_peak = false;
     float vy = 0.0f;
     float du = 0.0f;
+    bool eval_all = (pc.flags & 1u) != 0u;
 
     if (i + 1u < pc.nfreq) {
         uint bi      = pc.buf_base + i;
@@ -121,7 +123,7 @@ void main() {
         float center = d_power[bi];
         float right  = d_power[bi + 1u];
         if (f_is_finite(left) && f_is_finite(center) && f_is_finite(right)) {
-            if (center > left && center > right && center > pc.threshold) {
+            if (center > left && center > right && (eval_all || center > pc.threshold)) {
                 is_peak = true;
                 vy = center;
                 if (pc.oversampling >= 3.0f) {

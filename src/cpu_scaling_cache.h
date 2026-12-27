@@ -122,6 +122,8 @@ typedef struct {
 typedef struct {
     char best_variant[64];
     double cpu_lc_per_s;
+    double cpu_bls_pts_per_s; /* weighted M * nfreq * widths / s across host CPUs */
+    double cpu_gb_pts_per_s;  /* weighted M * nfreq / s across host CPUs */
     cpu_scaling_entry_t entries[32];
     int n_entries;
 } cpu_scaling_cache_t;
@@ -163,6 +165,10 @@ static inline bool cpu_scaling_cache_load(cpu_scaling_cache_t *cache) {
                 snprintf(cache->best_variant, sizeof(cache->best_variant), "%s", v);
             } else if (strcmp(k, "cpu_lc_per_s") == 0) {
                 cache->cpu_lc_per_s = strtod(v, NULL);
+            } else if (strcmp(k, "cpu_bls_pts_per_s") == 0) {
+                cache->cpu_bls_pts_per_s = strtod(v, NULL);
+            } else if (strcmp(k, "cpu_gb_pts_per_s") == 0) {
+                cache->cpu_gb_pts_per_s = strtod(v, NULL);
             }
             continue;
         }
@@ -229,14 +235,21 @@ static inline void cpu_scaling_cache_upsert(cpu_scaling_cache_t *cache, const ch
     }
 }
 
-static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s);
+static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s,
+                                               double cpu_bls_pts_per_s, double cpu_gb_pts_per_s);
 
 static inline bool cpu_scaling_cache_save(const cpu_scaling_cache_t *cache) {
     if (!cache) return false;
-    return cpu_scaling_save_entries(cache->entries, cache->n_entries, cache->best_variant, cache->cpu_lc_per_s);
+    return cpu_scaling_save_entries_ex(cache->entries, cache->n_entries, cache->best_variant, cache->cpu_lc_per_s, cache->cpu_bls_pts_per_s,
+                                       cache->cpu_gb_pts_per_s);
 }
 
 static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s) {
+    return cpu_scaling_save_entries_ex(entries, n_entries, best_variant, cpu_lc_per_s, 0.0, 0.0);
+}
+
+static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s,
+                                               double cpu_bls_pts_per_s, double cpu_gb_pts_per_s) {
     const char *home = getenv("HOME");
     if (!home || home[0] == '\0') return false;
     char dir[512], path[576], tmp[600];
@@ -249,7 +262,10 @@ static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, 
     if (!fp) return false;
     fprintf(fp, "# ihsnpeaks host CPU NuFFT + convolution scaling constants v2\n");
     fprintf(fp, "best_variant=%s\n", (best_variant && best_variant[0]) ? best_variant : IHSNPEAKS_VARIANT_NAME);
-    fprintf(fp, "cpu_lc_per_s=%.3f\n\n", cpu_lc_per_s);
+    fprintf(fp, "cpu_lc_per_s=%.3f\n", cpu_lc_per_s);
+    if (cpu_bls_pts_per_s > 0.0) fprintf(fp, "cpu_bls_pts_per_s=%.3f\n", cpu_bls_pts_per_s);
+    if (cpu_gb_pts_per_s > 0.0) fprintf(fp, "cpu_gb_pts_per_s=%.3f\n", cpu_gb_pts_per_s);
+    fprintf(fp, "\n");
     for (int i = 0; i < n_entries; ++i) {
         const nufft1_scaling_t *s = &entries[i].scaling;
         const conv_scaling_t *c = &entries[i].conv;

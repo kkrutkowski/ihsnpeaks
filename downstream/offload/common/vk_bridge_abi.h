@@ -34,6 +34,10 @@ enum {
     IHS_VK_OP_IHS_PEAKS_F16 = 10,
     IHS_VK_OP_GENERATE_CACHE = 11,
     IHS_VK_OP_SET_DEVICE_STREAMS = 12,
+    IHS_VK_OP_EVAL_GRID = 13,
+    IHS_VK_OP_NUFFT_EVAL_PEAKS = 14,
+    IHS_VK_OP_QUERY_EVAL_FP64 = 15,
+    IHS_VK_OP_MEASURE_LATENCIES = 16,
     IHS_VK_OP_SHUTDOWN = 99,
 };
 
@@ -67,6 +71,13 @@ typedef struct ihs_vk_bridge_slot_t {
     ihs_vk_peak_out_t *peaks_out;
     int *out_npeaks;
     int *out_overflow;
+
+    /* GB / BLS evaluation arguments (modes m3-m6) */
+    int eval_fp16;
+    int eval_use_aov;
+    const VkCEvalConfig *eval_cfg;
+    VkCEvalPeakOut *eval_peaks_out;
+    VkCDeviceLatencyInfo *latency_out;
 
     char err_msg[512];
 } ihs_vk_bridge_slot_t;

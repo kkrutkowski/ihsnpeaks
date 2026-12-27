@@ -72,6 +72,7 @@ typedef struct VkDeviceFftConfig {
     uint32_t api_version;
     uint32_t vendor_id;
     uint32_t device_id;
+    uint8_t pipeline_cache_uuid[VK_UUID_SIZE];
     VkPhysicalDeviceType vk_device_type;
 
     size_t max_compute_units;
@@ -103,6 +104,7 @@ typedef struct VkDeviceFftConfig {
     bool has_fp16;
     bool has_subgroup_basic;
     bool has_subgroup_shuffle;
+    bool has_subgroup_shuffle_relative;
     bool has_subgroup_arithmetic;
     bool has_subgroup_ballot;
     bool has_subgroup_size_control;

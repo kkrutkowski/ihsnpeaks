@@ -122,9 +122,9 @@ void vk_peakscan_record_reset(VkCmdBatch *batch, VkPeakScanScratch *ps) {
     vk_batch_barrier_tc2c(batch);
 }
 
-bool vk_peakscan_record_chunk_extract(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
-                                      VkBufferSlice d_power, uint32_t buf_base, uint32_t global_base, int scan_nfreq, float threshold, float oversampling,
-                                      uint32_t max_cap) {
+bool vk_peakscan_record_chunk_extract_ex(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
+                                         VkBufferSlice d_power, uint32_t buf_base, uint32_t global_base, int scan_nfreq, float threshold, float oversampling,
+                                         uint32_t max_cap, uint32_t flags) {
     if (!ctx || !batch || !ps || !sc) return false;
     if (scan_nfreq <= 2) return true;
 
@@ -136,7 +136,8 @@ bool vk_peakscan_record_chunk_extract(VkDeviceContext *ctx, VkCmdBatch *batch, V
         float oversampling;
         uint32_t buf_base;
         uint32_t global_base;
-    } pc_ex = {(uint32_t)scan_nfreq, max_cap, threshold, oversampling, buf_base, global_base};
+        uint32_t flags;
+    } pc_ex = {(uint32_t)scan_nfreq, max_cap, threshold, oversampling, buf_base, global_base, flags};
 
     const VkCompiledPipeline *p_ex = vk_ctx_get_pipeline(ctx, VK_SHADER_peak_extract, 5u, sizeof(pc_ex), sp_ex, 1u, 0u);
     if (!p_ex) return false;
@@ -150,6 +151,12 @@ bool vk_peakscan_record_chunk_extract(VkDeviceContext *ctx, VkCmdBatch *batch, V
     uint32_t interior = (uint32_t)(scan_nfreq - 2);
     uint32_t gx_ex = (interior + sc->extract_wg - 1u) / sc->extract_wg;
     return vk_batch_dispatch(batch, p_ex, b_ex, 5u, &pc_ex, sizeof(pc_ex), gx_ex, 1u, 1u);
+}
+
+bool vk_peakscan_record_chunk_extract(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
+                                      VkBufferSlice d_power, uint32_t buf_base, uint32_t global_base, int scan_nfreq, float threshold, float oversampling,
+                                      uint32_t max_cap) {
+    return vk_peakscan_record_chunk_extract_ex(ctx, batch, ps, sc, d_power, buf_base, global_base, scan_nfreq, threshold, oversampling, max_cap, 0u);
 }
 
 bool vk_peakscan_record_sort_tail(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc, uint32_t max_cap,
@@ -348,6 +355,95 @@ bool vk_peakscan_finish_fused(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakSca
     if (!vk_batch_submit_and_wait(batch)) return false;
 
     if (out_uvec4_ptr) *out_uvec4_ptr = (const uint32_t *)ps->h_out.mapped;
+    if (out_n) *out_n = k;
+    return true;
+}
+
+bool vk_peakscan_record_eval_sort_fastpath(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
+                                           VkBufferSlice d_eval_res, VkBufferSlice d_eval_out, VkBufferSlice h_eval_out, uint32_t max_cap, uint32_t max_k) {
+    if (!ctx || !batch || !ps || !sc || max_k == 0u) return false;
+    VkBufferSlice s_hdr = vk_buf_slice(&ps->d_hdr, 0, 16u);
+    VkBufferSlice s_ka = vk_buf_slice(&ps->d_keys_a, 0, (size_t)max_cap * 4u);
+    VkBufferSlice s_va = vk_buf_slice(&ps->d_vals_a, 0, (size_t)max_cap * 4u);
+
+    /* Stage 2a (speculative): single-WG BlockRadixSort */
+    vk_batch_barrier_c2c(batch);
+    VkSpecConstEntry sp_blk[3] = {
+        {0u, sc->sort_wg},
+        {1u, sc->block_ipt},
+        {2u, sc->sort_wg / sc->sg_size},
+    };
+    struct {
+        uint32_t max_cap;
+    } pc_blk = {max_cap};
+    const VkCompiledPipeline *p_blk = vk_ctx_get_pipeline(ctx, VK_SHADER_peak_block_radix_sort, 3u, sizeof(pc_blk), sp_blk, 3u, 0u);
+    if (!p_blk) return false;
+    VkBufferSlice b_blk[3] = {s_hdr, s_ka, s_va};
+    if (!vk_batch_dispatch(batch, p_blk, b_blk, 3u, &pc_blk, sizeof(pc_blk), 1u, 1u, 1u)) return false;
+
+    /* Stage 3 (speculative): gather top-K 32B eval records */
+    vk_batch_barrier_c2c(batch);
+    VkSpecConstEntry sp_ex[1] = {{0u, sc->extract_wg}};
+    struct {
+        uint32_t max_k;
+        uint32_t max_cap;
+    } pc_g = {max_k, max_cap};
+    const VkCompiledPipeline *p_g = vk_ctx_get_pipeline(ctx, VK_SHADER_eval_peak_gather_topk, 5u, sizeof(pc_g), sp_ex, 1u, 0u);
+    if (!p_g) return false;
+    VkBufferSlice b_g[5] = {s_hdr, s_ka, s_va, d_eval_res, d_eval_out};
+    uint32_t gx_g = (max_k + sc->extract_wg - 1u) / sc->extract_wg;
+    if (!vk_batch_dispatch(batch, p_g, b_g, 5u, &pc_g, sizeof(pc_g), gx_g, 1u, 1u)) return false;
+
+    vk_batch_barrier_c2t(batch);
+    vk_batch_copy(batch, s_hdr, vk_buf_slice(&ps->h_hdr, 0, 16u), 16u);
+    vk_batch_copy(batch, d_eval_out, h_eval_out, (size_t)max_k * 32u);
+    return true;
+}
+
+bool vk_peakscan_finish_eval_fused(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc, VkBufferSlice d_eval_res,
+                                   VkBufferSlice d_eval_out, VkBufferSlice h_eval_out, uint32_t max_cap, uint32_t max_k, uint32_t *out_n,
+                                   int *out_overflow) {
+    const uint32_t *hdr = (const uint32_t *)ps->h_hdr.mapped;
+    uint32_t count = hdr[0];
+    uint32_t overflow = hdr[1];
+    if (out_overflow) *out_overflow = (overflow != 0u) ? 1 : 0;
+    if (overflow != 0u || count == 0u) {
+        if (out_n) *out_n = 0u;
+        return true;
+    }
+    if (count > max_cap) count = max_cap;
+    uint32_t k = (count < max_k) ? count : max_k;
+
+    if (count <= sc->block_sort_cap) {
+        if (out_n) *out_n = k;
+        return true;
+    }
+
+    if (!vk_batch_begin(batch)) return false;
+    if (!record_sort_passes(ctx, batch, ps, sc, count, max_cap, 0u)) return false;
+    vk_batch_barrier_c2c(batch);
+
+    VkSpecConstEntry sp[1] = {{0u, sc->extract_wg}};
+    struct {
+        uint32_t max_k;
+        uint32_t max_cap;
+    } pc = {max_k, max_cap};
+    const VkCompiledPipeline *p_g = vk_ctx_get_pipeline(ctx, VK_SHADER_eval_peak_gather_topk, 5u, sizeof(pc), sp, 1u, 0u);
+    if (!p_g) return false;
+    VkBufferSlice b_g[5] = {
+        vk_buf_slice(&ps->d_hdr, 0, 16u),
+        vk_buf_slice(&ps->d_keys_a, 0, (size_t)max_cap * 4u),
+        vk_buf_slice(&ps->d_vals_a, 0, (size_t)max_cap * 4u),
+        d_eval_res,
+        d_eval_out,
+    };
+    uint32_t gx = (k + sc->extract_wg - 1u) / sc->extract_wg;
+    if (!vk_batch_dispatch(batch, p_g, b_g, 5u, &pc, sizeof(pc), gx, 1u, 1u)) return false;
+
+    vk_batch_barrier_c2t(batch);
+    vk_batch_copy(batch, d_eval_out, h_eval_out, (size_t)k * 32u);
+    if (!vk_batch_submit_and_wait(batch)) return false;
+
     if (out_n) *out_n = k;
     return true;
 }

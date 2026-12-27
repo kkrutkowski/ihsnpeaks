@@ -526,6 +526,78 @@ int ihs_vk_set_device_streams(int device_id, int n_streams) {
     return rc;
 }
 
+int ihs_vk_run_eval_grid(const double *t, const float *y, int M, double f0, double fstep, int N, const VkCEvalConfig *eval_cfg, int device_id,
+                         float *power_out, VkCEvalPeakOut *peaks_out, int *out_npeaks, int *out_overflow) {
+    if (!bridge_ensure()) return -7;
+    int idx = acquire_slot();
+    ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
+    s->t = t;
+    s->y = y;
+    s->M = M;
+    s->f0 = f0;
+    s->df = fstep;
+    s->N = N;
+    s->eval_cfg = eval_cfg;
+    s->device_id = device_id;
+    s->power_out = power_out;
+    s->eval_peaks_out = peaks_out;
+    s->out_npeaks = out_npeaks;
+    s->out_overflow = out_overflow;
+    int rc = dispatch_slot(idx, IHS_VK_OP_EVAL_GRID);
+    release_slot(idx);
+    return rc;
+}
+
+int ihs_vk_run_nufft_eval_peaks(bool fp16, bool use_aov, const double *t, const float *y, const float *dy, int M, double f0, double df, int N, int degree,
+                                int backend, int normalization, const VkCEvalConfig *eval_cfg, int device_id, float *power_out, VkCEvalPeakOut *peaks_out,
+                                int *out_npeaks, int *out_overflow) {
+    if (!bridge_ensure()) return -7;
+    int idx = acquire_slot();
+    ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
+    s->eval_fp16 = fp16 ? 1 : 0;
+    s->eval_use_aov = use_aov ? 1 : 0;
+    s->t = t;
+    s->y = y;
+    s->dy = dy;
+    s->M = M;
+    s->f0 = f0;
+    s->df = df;
+    s->N = N;
+    s->degree = degree;
+    s->backend = backend;
+    s->normalization = normalization;
+    s->eval_cfg = eval_cfg;
+    s->device_id = device_id;
+    s->power_out = power_out;
+    s->eval_peaks_out = peaks_out;
+    s->out_npeaks = out_npeaks;
+    s->out_overflow = out_overflow;
+    int rc = dispatch_slot(idx, IHS_VK_OP_NUFFT_EVAL_PEAKS);
+    release_slot(idx);
+    return rc;
+}
+
+int ihs_vk_query_eval_fp64(int device_id) {
+    if (!bridge_ensure()) return -7;
+    int idx = acquire_slot();
+    ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
+    s->device_id = device_id;
+    int rc = dispatch_slot(idx, IHS_VK_OP_QUERY_EVAL_FP64);
+    release_slot(idx);
+    return rc;
+}
+
+int ihs_vk_measure_device_latencies(int device_id, VkCDeviceLatencyInfo *out) {
+    if (!bridge_ensure()) return -7;
+    int idx = acquire_slot();
+    ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
+    s->device_id = device_id;
+    s->latency_out = out;
+    int rc = dispatch_slot(idx, IHS_VK_OP_MEASURE_LATENCIES);
+    release_slot(idx);
+    return rc;
+}
+
 void ihs_vk_shutdown(void) {
     if (!g_bridge_ok) return;
     __atomic_store_n(&g_handoff.shutdown, 1, __ATOMIC_RELEASE);
@@ -582,6 +654,26 @@ int ihs_vk_set_device_streams(int device_id, int n_streams) {
     return vk_engine_set_device_streams(device_id, n_streams);
 }
 
-void ihs_vk_shutdown(void) {}
+int ihs_vk_run_eval_grid(const double *t, const float *y, int M, double f0, double fstep, int N, const VkCEvalConfig *eval_cfg, int device_id,
+                         float *power_out, VkCEvalPeakOut *peaks_out, int *out_npeaks, int *out_overflow) {
+    return vk_engine_run_eval_grid(t, y, M, f0, fstep, N, eval_cfg, device_id, power_out, peaks_out, out_npeaks, out_overflow);
+}
+
+int ihs_vk_run_nufft_eval_peaks(bool fp16, bool use_aov, const double *t, const float *y, const float *dy, int M, double f0, double df, int N, int degree,
+                                int backend, int normalization, const VkCEvalConfig *eval_cfg, int device_id, float *power_out, VkCEvalPeakOut *peaks_out,
+                                int *out_npeaks, int *out_overflow) {
+    return vk_engine_run_nufft_eval_peaks(fp16, use_aov, t, y, dy, M, f0, df, N, degree, backend, normalization, eval_cfg, device_id, power_out, peaks_out,
+                                          out_npeaks, out_overflow);
+}
+
+int ihs_vk_query_eval_fp64(int device_id) {
+    return vk_engine_query_eval_fp64(device_id);
+}
+
+int ihs_vk_measure_device_latencies(int device_id, VkCDeviceLatencyInfo *out) {
+    return vk_engine_measure_device_latencies(device_id, out);
+}
+
+void ihs_vk_shutdown(void) { vk_engine_shutdown(); }
 
 #endif

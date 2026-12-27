@@ -32,6 +32,7 @@ ENGINE_SRCS := \
 	periodogram/vk_subgrid.c \
 	linalg/vk_levinson.c \
 	periodogram/vk_peakscan.c \
+	periodogram/vk_eval.c \
 	periodogram/vk_engine.c
 
 ENGINE_HDRS := $(wildcard $(SELF_DIR)/common/*.h $(SELF_DIR)/bitrev/*.h $(SELF_DIR)/fft/*.h $(SELF_DIR)/nufft/*.h $(SELF_DIR)/periodogram/*.h $(SELF_DIR)/linalg/*.h)

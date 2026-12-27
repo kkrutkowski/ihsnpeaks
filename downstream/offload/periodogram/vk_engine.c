@@ -11,6 +11,7 @@
 #include "linalg/vk_levinson.h"
 #include "nufft/vk_nufft1.h"
 #include "periodogram/vk_engine.h"
+#include "periodogram/vk_eval.h"
 #include "periodogram/vk_peakscan.h"
 #include "periodogram/vk_planner.h"
 #include "periodogram/vk_preprocess.h"
@@ -152,6 +153,7 @@ typedef struct VkStreamSlot {
     VkGrowBuf d_cond;
 
     VkPeakScanScratch peak_scratch;
+    VkEvalScratch eval_scratch;
 
     VkPlanCacheEntry* plans;
     size_t plan_count;
@@ -307,6 +309,9 @@ typedef struct VkDeviceRuntime {
     double fp64_to_fp32_ratio;
     bool precomp_probed[4];
     bool precomp_use_fp64[4];
+    bool eval_prec_probed;
+    bool eval_use_fp64;
+    bool eval_df_veltkamp;
 } VkDeviceRuntime;
 
 static vk_mutex_t g_rt_mgr_mtx = VK_MUTEX_INITIALIZER;
@@ -350,6 +355,7 @@ static void destroy_device_runtime_locked(int device_id) {
         grow_buf_reset(&s->h_power);
         grow_buf_reset(&s->h_cond);
         vk_peakscan_scratch_destroy(&s->peak_scratch);
+        vk_eval_scratch_destroy(&s->eval_scratch);
         vk_batch_destroy(&s->batch);
     }
     free(rt->slots);
@@ -514,6 +520,7 @@ static bool slot_ensure_workspace_slabs(VkDeviceRuntime* rt, VkStreamSlot* slot,
         }
         if (attempt == 0) {
             slot_clear_slabs(slot);
+            vk_eval_scratch_destroy(&slot->eval_scratch);
             rt_evict_idle_slots(rt, slot);
         }
     }
@@ -530,6 +537,18 @@ static double rt_query_fp64_ratio(VkDeviceRuntime* rt) {
     double r = rt->fp64_to_fp32_ratio;
     vk_mutex_unlock(&rt->fp64_probe_mtx);
     return r;
+}
+
+static bool rt_query_eval_fp64(VkDeviceRuntime* rt, bool* out_df_veltkamp) {
+    vk_mutex_lock(&rt->fp64_probe_mtx);
+    if (!rt->eval_prec_probed) {
+        rt->eval_use_fp64 = vk_eval_query_use_fp64(rt->ctx, &rt->eval_df_veltkamp);
+        rt->eval_prec_probed = true;
+    }
+    bool v = rt->eval_use_fp64;
+    if (out_df_veltkamp) *out_df_veltkamp = rt->eval_df_veltkamp;
+    vk_mutex_unlock(&rt->fp64_probe_mtx);
+    return v;
 }
 
 typedef struct PrecompBenchCtx {
@@ -734,7 +753,181 @@ typedef struct VkPeakScanReq {
     VkPeakOut* peaks_out;
     int* out_npeaks;
     int* out_overflow;
+    /* Optional m3/m4 on-GPU GB/BLS evaluation of all local peaks from d_power. */
+    const VkEvalConfig* eval_cfg;
+    const double* raw_t;
+    const float* raw_y;
+    VkEvalPeakOut* eval_peaks_out;
+    float* eval_power_out;
 } VkPeakScanReq;
+
+static int run_gpu_nufft_eval_tail(VkDeviceRuntime* rt, VkStreamSlot* slot, const VkDeviceFftConfig* dev_cfg, VkPrecKind prec, VkBufferSlice d_power,
+                                   size_t out_bytes, int M, int Nf, double f0, double df, const VkPeakScanReq* req) {
+    if (!req || !req->eval_cfg || !req->raw_t || !req->raw_y || !req->eval_peaks_out || req->eval_cfg->max_peaks <= 0) {
+        return TLS_VK_ERR_ARGUMENT;
+    }
+    const bool want_grid = (req->eval_cfg->want_grid != 0 && req->eval_power_out != nullptr);
+    const bool uma_dn = (slot->d_power.kind == VK_MEM_UMA_READBACK);
+
+    /* Finish the in-flight NuFFT sweep batch (and copy power_out if -s requested). */
+    if (want_grid && !uma_dn) {
+        vk_batch_barrier_c2t(&slot->batch);
+        vk_batch_copy(&slot->batch, d_power, vk_buf_slice(&slot->h_power.buf, 0, out_bytes), out_bytes);
+    }
+    if (!vk_batch_submit_and_wait(&slot->batch)) {
+        set_last_error("Vulkan command submission failed during NuFFT sweep for m3/m4");
+        return TLS_VK_ERR_RUNTIME;
+    }
+    if (want_grid) {
+        copy_dev_out_to_host(prec, uma_dn ? slot->d_power.buf.mapped : slot->h_power.buf.mapped, req->eval_power_out, Nf);
+    }
+
+    if (req->out_npeaks) *req->out_npeaks = 0;
+    if (req->out_overflow) *req->out_overflow = 0;
+    if (Nf <= 2) return TLS_VK_OK;
+
+    bool df_vk = false;
+    bool use_fp64 = rt_query_eval_fp64(rt, &df_vk);
+    VkEvalPreparedJob job;
+    int rc = vk_eval_prepare_and_upload(rt->ctx, &slot->batch, &slot->eval_scratch, rt->slot_mem_budget, use_fp64, df_vk, req->raw_t, req->raw_y, M, f0, df,
+                                        req->eval_cfg, &job);
+    if (rc != TLS_VK_OK) {
+        if (rc == -10) {
+            set_last_error("Tiny-M GB wrap requires CPU fallback");
+        } else {
+            set_last_error("Vulkan GB/BLS peak evaluation prep failed");
+        }
+        return rc;
+    }
+
+    const VkPeakScanConfig sc = vk_peakscan_select_config(dev_cfg);
+    /* Window d_power in chunks of <= 65536 bins so peak count per chunk is <= 32768 (zero overflow). */
+    const uint32_t win_nf = (Nf > 65536) ? 65536u : (uint32_t)Nf;
+    const uint32_t max_cap = (win_nf / 2u + 64u > sc.block_sort_cap) ? (win_nf / 2u + 64u) : sc.block_sort_cap;
+    const uint32_t max_k = (uint32_t)req->eval_cfg->max_peaks;
+    const uint32_t top_n_pre = (req->eval_cfg->top_n_before_eval > 0) ? (uint32_t)req->eval_cfg->top_n_before_eval : 0u;
+    const uint32_t ps_k = (top_n_pre > max_k) ? top_n_pre : max_k;
+    if (!vk_peakscan_scratch_ensure(&slot->peak_scratch, rt->ctx, max_cap, ps_k, &sc)) {
+        set_last_error("Vulkan m2/m3/m4 peak-scan scratch allocation failed");
+        return TLS_VK_ERR_ALLOC;
+    }
+
+    int n_merged = 0;
+    int any_ovf = 0;
+    const bool do_bs = (req->eval_cfg->do_binsearch != 0);
+
+    if (top_n_pre > 0u) {
+        /* -m2 on-GPU peak refinement: extract above-threshold NuFFT peaks across windows,
+         * merge top-top_n_pre by NuFFT power, upload compact (grid_idx, du) metadata,
+         * and run 12-step GPU GB/BLS binsearch on ONLY those retained top-N candidates. */
+        uint32_t* top_meta = (uint32_t*)malloc((size_t)top_n_pre * 2u * sizeof(uint32_t));
+        float* top_pow = (float*)malloc((size_t)top_n_pre * sizeof(float));
+        if (!top_meta || !top_pow) {
+            free(top_meta);
+            free(top_pow);
+            return TLS_VK_ERR_ALLOC;
+        }
+        uint32_t n_top = 0u;
+        for (uint32_t start = 0u; start < (uint32_t)Nf; start += win_nf) {
+            uint32_t valid = (uint32_t)Nf - start;
+            if (valid > win_nf) valid = win_nf;
+            uint32_t buf_base = (start > 0u) ? (start - 2u) : 0u;
+            int scan_n = (int)((start > 0u) ? (valid + 2u) : valid);
+            if (scan_n <= 2) continue;
+            if (!vk_batch_begin(&slot->batch)) {
+                free(top_meta);
+                free(top_pow);
+                return TLS_VK_ERR_RUNTIME;
+            }
+            vk_peakscan_record_reset(&slot->batch, &slot->peak_scratch);
+            if (!vk_peakscan_record_chunk_extract_ex(rt->ctx, &slot->batch, &slot->peak_scratch, &sc, d_power, buf_base, buf_base, scan_n,
+                                                     req->eval_cfg->threshold, req->eval_cfg->oversampling, max_cap, 0u) ||
+                !vk_peakscan_record_sort_tail(rt->ctx, &slot->batch, &slot->peak_scratch, &sc, max_cap, top_n_pre) ||
+                !vk_batch_submit_and_wait(&slot->batch)) {
+                free(top_meta);
+                free(top_pow);
+                return TLS_VK_ERR_RUNTIME;
+            }
+            const uint32_t* raw_out = nullptr;
+            uint32_t n_out = 0u;
+            int ovf = 0;
+            if (!vk_peakscan_finish_fused(rt->ctx, &slot->batch, &slot->peak_scratch, &sc, max_cap, top_n_pre, &raw_out, &n_out, &ovf)) {
+                free(top_meta);
+                free(top_pow);
+                return TLS_VK_ERR_RUNTIME;
+            }
+            if (ovf) any_ovf = 1;
+            if (!any_ovf && raw_out) {
+                for (uint32_t j = 0u; j < n_out; ++j) {
+                    uint32_t gidx = raw_out[j * 4u + 0u];
+                    uint32_t du_b = raw_out[j * 4u + 1u];
+                    uint32_t vy_b = raw_out[j * 4u + 2u];
+                    float vy = 0.0f;
+                    memcpy(&vy, &vy_b, sizeof(float));
+                    if (n_top == top_n_pre && vy <= top_pow[n_top - 1u]) continue;
+                    uint32_t pos = (n_top < top_n_pre) ? n_top++ : (top_n_pre - 1u);
+                    while (pos > 0u && vy > top_pow[pos - 1u]) {
+                        top_pow[pos] = top_pow[pos - 1u];
+                        top_meta[pos * 2u + 0u] = top_meta[(pos - 1u) * 2u + 0u];
+                        top_meta[pos * 2u + 1u] = top_meta[(pos - 1u) * 2u + 1u];
+                        --pos;
+                    }
+                    top_pow[pos] = vy;
+                    top_meta[pos * 2u + 0u] = gidx;
+                    top_meta[pos * 2u + 1u] = du_b;
+                }
+            }
+        }
+        free(top_pow);
+        if (!any_ovf && n_top > 0u) {
+            uint32_t hdr_u[4] = {n_top, 0u, 0u, 0u};
+            bool up_ok = vk_batch_upload_sync(&slot->batch, top_meta, vk_buf_slice(&slot->peak_scratch.d_meta, 0, (size_t)n_top * 8u), (size_t)n_top * 8u) &&
+                         vk_batch_upload_sync(&slot->batch, hdr_u, vk_buf_slice(&slot->peak_scratch.d_hdr, 0, 16u), 16u);
+            free(top_meta);
+            if (!up_ok || !vk_batch_begin(&slot->batch)) return TLS_VK_ERR_RUNTIME;
+            rc = vk_eval_execute_extracted_peaks(rt->ctx, &slot->batch, &slot->eval_scratch, &slot->peak_scratch, &sc, &job, do_bs, max_cap, max_k,
+                                                 req->eval_peaks_out, &n_merged, &any_ovf);
+            if (rc != TLS_VK_OK) {
+                set_last_error("Vulkan m2 GPU peak refinement failed");
+                return rc;
+            }
+        } else {
+            free(top_meta);
+        }
+        if (req->out_npeaks) *req->out_npeaks = any_ovf ? 0 : n_merged;
+        if (req->out_overflow) *req->out_overflow = any_ovf;
+        return TLS_VK_OK;
+    }
+
+    for (uint32_t start = 0u; start < (uint32_t)Nf; start += win_nf) {
+        uint32_t valid = (uint32_t)Nf - start;
+        if (valid > win_nf) valid = win_nf;
+        uint32_t buf_base = (start > 0u) ? (start - 2u) : 0u;
+        int scan_n = (int)((start > 0u) ? (valid + 2u) : valid);
+        if (scan_n <= 2) continue;
+
+        if (!vk_batch_begin(&slot->batch)) {
+            set_last_error("Vulkan m3/m4 batch begin failed");
+            return TLS_VK_ERR_RUNTIME;
+        }
+        vk_peakscan_record_reset(&slot->batch, &slot->peak_scratch);
+        if (!vk_peakscan_record_chunk_extract_ex(rt->ctx, &slot->batch, &slot->peak_scratch, &sc, d_power, buf_base, buf_base, scan_n, -3.4e38f,
+                                                 req->eval_cfg->oversampling, max_cap, 1u /* eval_all */)) {
+            set_last_error("Vulkan m3/m4 peak_extract failed");
+            return TLS_VK_ERR_RUNTIME;
+        }
+        rc = vk_eval_execute_extracted_peaks(rt->ctx, &slot->batch, &slot->eval_scratch, &slot->peak_scratch, &sc, &job, do_bs, max_cap, max_k,
+                                             req->eval_peaks_out, &n_merged, &any_ovf);
+        if (rc != TLS_VK_OK) {
+            set_last_error("Vulkan m3/m4 GPU peak evaluation failed");
+            return rc;
+        }
+    }
+
+    if (req->out_npeaks) *req->out_npeaks = any_ovf ? 0 : n_merged;
+    if (req->out_overflow) *req->out_overflow = any_ovf;
+    return TLS_VK_OK;
+}
 
 static int run_gpu_peakscan_tail(VkDeviceContext* ctx, VkStreamSlot* slot, const VkDeviceFftConfig* dev_cfg, VkBufferSlice d_power, int Nf, double f0,
                                  double df, const VkPeakScanReq* req) {
@@ -903,7 +1096,7 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     clear_last_error();
     const void* y_any = y_d ? (const void*)y_d : (const void*)y_f;
     const void* dy_any = dy_d ? (const void*)dy_d : (const void*)dy_f;
-    const void* out_check = ps_req ? (const void*)ps_req->peaks_out : power_out;
+    const void* out_check = ps_req ? (ps_req->eval_peaks_out ? (const void*)ps_req->eval_peaks_out : (const void*)ps_req->peaks_out) : power_out;
     int st = validate_common_args(t, y_any, dy_any, out_check, M, f0, df, Nf, degree);
     if (st != TLS_VK_OK) return st;
 
@@ -981,8 +1174,8 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     const size_t chunk_bins_max = (size_t)choice.B_chunk * (size_t)choice.nout;
     const size_t trig_bytes =
         choice.use_flat ? (((size_t)choice.flat_nout_w + (size_t)choice.flat_nout_y) * cbytes) : ((size_t)(3 * degree) * chunk_bins_max * cbytes);
-    const bool use_streaming =
-        (ps_req != nullptr && !choice.use_flat && choice.B_total > choice.B_chunk && vk_env_int_or("IHSNPEAKS_GPU_STREAMING_PEAKS", 1) != 0);
+    const bool use_streaming = (ps_req != nullptr && ps_req->eval_cfg == nullptr && !choice.use_flat && choice.B_total > choice.B_chunk &&
+                                vk_env_int_or("IHSNPEAKS_GPU_STREAMING_PEAKS", 1) != 0);
     const size_t out_bytes = use_streaming ? ((chunk_bins_max + (size_t)VK_STREAM_POW_PAD_FLOATS) * obytes) : ((size_t)Nf * obytes);
     const size_t cond_bytes = has_cond ? ((size_t)Nf * obytes) : 0u;
     const size_t chunk_items_max = choice.use_flat ? (size_t)Nf : (is_half ? (chunk_bins_max >> 1) : chunk_bins_max);
@@ -1235,6 +1428,10 @@ static int execute_fastchi2_common(VkPrecKind prec, const double* t, const float
     if (use_streaming) {
         goto cleanup;
     }
+    if (ps_req && ps_req->eval_cfg) {
+        ret = run_gpu_nufft_eval_tail(rt, slot, dev_cfg, prec, vk_buf_slice(&slot->d_power.buf, 0, out_bytes), out_bytes, M, Nf, f0, df, ps_req);
+        goto cleanup;
+    }
     if (ps_req) {
         ret = run_gpu_peakscan_tail(rt->ctx, slot, dev_cfg, vk_buf_slice(&slot->d_power.buf, 0, out_bytes), Nf, f0, df, ps_req);
         goto cleanup;
@@ -1272,7 +1469,7 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     clear_last_error();
     const void* y_any = y_d ? (const void*)y_d : (const void*)y_f;
     const void* dy_any = dy_d ? (const void*)dy_d : (const void*)dy_f;
-    const void* out_check = ps_req ? (const void*)ps_req->peaks_out : power_out;
+    const void* out_check = ps_req ? (ps_req->eval_peaks_out ? (const void*)ps_req->eval_peaks_out : (const void*)ps_req->peaks_out) : power_out;
     int st = validate_common_args(t, y_any, dy_any, out_check, M, f0, df, Nf, degree);
     if (st != TLS_VK_OK) return st;
 
@@ -1346,7 +1543,8 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     const size_t chunk_bins_max = (size_t)choice.B_chunk * (size_t)choice.nout;
     const size_t z_bytes = chunk_bins_max * cbytes;
     const size_t acc_bytes = (degree > 1) ? (chunk_bins_max * obytes) : 0u;
-    const bool use_streaming = (ps_req != nullptr && choice.B_total > choice.B_chunk && vk_env_int_or("IHSNPEAKS_GPU_STREAMING_PEAKS", 1) != 0);
+    const bool use_streaming =
+        (ps_req != nullptr && ps_req->eval_cfg == nullptr && choice.B_total > choice.B_chunk && vk_env_int_or("IHSNPEAKS_GPU_STREAMING_PEAKS", 1) != 0);
     const size_t out_bytes = use_streaming ? ((chunk_bins_max + (size_t)VK_STREAM_POW_PAD_FLOATS) * obytes) : ((size_t)Nf * obytes);
     const size_t max_alloc = vk_device_safe_max_alloc_bytes(dev_cfg);
     const size_t cap_limit = (rt->slot_mem_budget < max_alloc) ? rt->slot_mem_budget : max_alloc;
@@ -1508,6 +1706,10 @@ static int execute_ihs_common(VkPrecKind prec, const double* t, const float* y_f
     if (use_streaming) {
         goto cleanup;
     }
+    if (ps_req && ps_req->eval_cfg) {
+        ret = run_gpu_nufft_eval_tail(rt, slot, dev_cfg, prec, vk_buf_slice(&slot->d_power.buf, 0, out_bytes), out_bytes, M, Nf, f0, df, ps_req);
+        goto cleanup;
+    }
     if (ps_req) {
         ret = run_gpu_peakscan_tail(rt->ctx, slot, dev_cfg, vk_buf_slice(&slot->d_power.buf, 0, out_bytes), Nf, f0, df, ps_req);
         goto cleanup;
@@ -1620,28 +1822,48 @@ int vk_engine_run_ihs_double(const double* t, const double* y, const double* dy,
 int vk_engine_run_fastchi2_peaks_float(const double* t, const float* y, const float* dy, int M, double f0, double df, int N, int degree, int backend,
                                        int normalization, int device_id, float threshold, float oversampling, int max_peaks, VkPeakOut* peaks_out,
                                        int* out_npeaks, int* out_overflow) {
-    VkPeakScanReq req = {threshold, oversampling, max_peaks, peaks_out, out_npeaks, out_overflow};
+    VkPeakScanReq req = {.threshold = threshold,
+                         .oversampling = oversampling,
+                         .max_peaks = max_peaks,
+                         .peaks_out = peaks_out,
+                         .out_npeaks = out_npeaks,
+                         .out_overflow = out_overflow};
     return execute_fastchi2_common(VK_PREC_FLOAT, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, nullptr, &req);
 }
 
 int vk_engine_run_fastchi2_peaks_half(const double* t, const float* y, const float* dy, int M, double f0, double df, int N, int degree, int backend,
                                       int normalization, int device_id, float threshold, float oversampling, int max_peaks, VkPeakOut* peaks_out,
                                       int* out_npeaks, int* out_overflow) {
-    VkPeakScanReq req = {threshold, oversampling, max_peaks, peaks_out, out_npeaks, out_overflow};
+    VkPeakScanReq req = {.threshold = threshold,
+                         .oversampling = oversampling,
+                         .max_peaks = max_peaks,
+                         .peaks_out = peaks_out,
+                         .out_npeaks = out_npeaks,
+                         .out_overflow = out_overflow};
     return execute_fastchi2_common(VK_PREC_HALF, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, nullptr, &req);
 }
 
 int vk_engine_run_ihs_peaks_float(const double* t, const float* y, const float* dy, int M, double f0, double df, int N, int degree, int backend,
                                   int normalization, int device_id, float threshold, float oversampling, int max_peaks, VkPeakOut* peaks_out,
                                   int* out_npeaks, int* out_overflow) {
-    VkPeakScanReq req = {threshold, oversampling, max_peaks, peaks_out, out_npeaks, out_overflow};
+    VkPeakScanReq req = {.threshold = threshold,
+                         .oversampling = oversampling,
+                         .max_peaks = max_peaks,
+                         .peaks_out = peaks_out,
+                         .out_npeaks = out_npeaks,
+                         .out_overflow = out_overflow};
     return execute_ihs_common(VK_PREC_FLOAT, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, &req);
 }
 
 int vk_engine_run_ihs_peaks_half(const double* t, const float* y, const float* dy, int M, double f0, double df, int N, int degree, int backend,
                                  int normalization, int device_id, float threshold, float oversampling, int max_peaks, VkPeakOut* peaks_out,
                                  int* out_npeaks, int* out_overflow) {
-    VkPeakScanReq req = {threshold, oversampling, max_peaks, peaks_out, out_npeaks, out_overflow};
+    VkPeakScanReq req = {.threshold = threshold,
+                         .oversampling = oversampling,
+                         .max_peaks = max_peaks,
+                         .peaks_out = peaks_out,
+                         .out_npeaks = out_npeaks,
+                         .out_overflow = out_overflow};
     return execute_ihs_common(VK_PREC_HALF, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, &req);
 }
 
@@ -1706,7 +1928,121 @@ int vk_engine_generate_device_cache(int device_id, int level) {
         }
     }
     printf("\n");
+    (void)vk_eval_warm_device_cache(rt->ctx, level);
     vk_ctx_save_pipeline_cache(rt->ctx);
+    return TLS_VK_OK;
+}
+
+static void c_eval_cfg_to_internal(const VkCEvalConfig* src, VkEvalConfig* dst) {
+    dst->method = src->method;
+    dst->sort_bits = src->sort_bits;
+    dst->gb_alpha = src->gb_alpha;
+    dst->gb_clamp = src->gb_clamp;
+    dst->bls_min_rel_width = src->bls_min_rel_width;
+    dst->bls_max_rel_width = src->bls_max_rel_width;
+    dst->bls_width_count = src->bls_width_count;
+    dst->threshold = src->threshold;
+    dst->oversampling = src->oversampling;
+    dst->df_step = src->df_step;
+    dst->max_peaks = src->max_peaks;
+    dst->want_grid = src->want_grid;
+    dst->do_binsearch = src->do_binsearch;
+    dst->top_n_before_eval = src->top_n_before_eval;
+}
+
+static_assert(sizeof(VkCEvalPeakOut) == sizeof(VkEvalPeakOut), "VkCEvalPeakOut ABI mismatch");
+
+int vk_engine_run_eval_grid(const double* t, const float* y, int M, double f0, double fstep, int N, const VkCEvalConfig* eval_cfg, int device_id,
+                            float* power_out, VkCEvalPeakOut* peaks_out, int* out_npeaks, int* out_overflow) {
+    clear_last_error();
+    if (!t || !y || !eval_cfg || M <= 2 || N < 0 || !isfinite(f0) || !isfinite(fstep) || f0 < 0.0 || fstep <= 0.0) {
+        set_last_error("Invalid eval grid argument");
+        return TLS_VK_ERR_ARGUMENT;
+    }
+    VkDeviceRuntime* rt = get_device_runtime(device_id);
+    if (!rt) return TLS_VK_ERR_DEVICE;
+
+    bool df_vk = false;
+    bool use_fp64 = rt_query_eval_fp64(rt, &df_vk);
+    VkEvalConfig cfg;
+    c_eval_cfg_to_internal(eval_cfg, &cfg);
+
+    int slot_idx = rt_acquire_slot(rt);
+    VkStreamSlot* slot = &rt->slots[slot_idx];
+    int ret = vk_eval_run_direct_grid(rt->ctx, &slot->batch, &slot->eval_scratch, &slot->peak_scratch, rt->slot_mem_budget, use_fp64, df_vk, t, y, M, f0,
+                                      fstep, N, &cfg, power_out, (VkEvalPeakOut*)peaks_out, out_npeaks, out_overflow);
+    rt_release_slot(rt, slot_idx);
+    if (ret != TLS_VK_OK && ret != -10 && g_tls_vk_last_err[0] == '\0') {
+        set_last_error("Vulkan GB/BLS direct grid evaluation failed");
+    }
+    return ret;
+}
+
+int vk_engine_run_nufft_eval_peaks(bool fp16, bool use_aov, const double* t, const float* y, const float* dy, int M, double f0, double df, int N, int degree,
+                                   int backend, int normalization, const VkCEvalConfig* eval_cfg, int device_id, float* power_out, VkCEvalPeakOut* peaks_out,
+                                   int* out_npeaks, int* out_overflow) {
+    clear_last_error();
+    if (!eval_cfg || !peaks_out) {
+        set_last_error("Invalid m3/m4 eval arguments");
+        return TLS_VK_ERR_ARGUMENT;
+    }
+    VkEvalConfig cfg;
+    c_eval_cfg_to_internal(eval_cfg, &cfg);
+    VkPeakScanReq req = {0};
+    req.threshold = (eval_cfg->top_n_before_eval > 0) ? eval_cfg->threshold : -3.4e38f;
+    req.oversampling = eval_cfg->oversampling;
+    req.max_peaks = eval_cfg->max_peaks;
+    req.out_npeaks = out_npeaks;
+    req.out_overflow = out_overflow;
+    req.eval_cfg = &cfg;
+    req.raw_t = t;
+    req.raw_y = y;
+    req.eval_peaks_out = (VkEvalPeakOut*)peaks_out;
+    req.eval_power_out = power_out;
+
+    VkPrecKind prec = fp16 ? VK_PREC_HALF : VK_PREC_FLOAT;
+    if (use_aov) {
+        return execute_fastchi2_common(prec, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, nullptr, &req);
+    }
+    return execute_ihs_common(prec, t, y, nullptr, dy, nullptr, M, f0, df, N, degree, backend, normalization, device_id, nullptr, &req);
+}
+
+int vk_engine_query_eval_fp64(int device_id) {
+    clear_last_error();
+    VkDeviceRuntime* rt = get_device_runtime(device_id);
+    if (!rt) return TLS_VK_ERR_DEVICE;
+    bool df_vk = false;
+    return rt_query_eval_fp64(rt, &df_vk) ? 1 : 0;
+}
+
+int vk_engine_measure_device_latencies(int device_id, VkCDeviceLatencyInfo* out) {
+    clear_last_error();
+    if (!out) return TLS_VK_ERR_ARGUMENT;
+    memset(out, 0, sizeof(*out));
+    VkDeviceRuntime* rt = get_device_runtime(device_id);
+    if (!rt || !rt->ctx) return TLS_VK_ERR_DEVICE;
+
+    out->vk_init_ms = vk_ctx_init_ms(rt->ctx);
+    out->eval_waves_per_cu = (int)vk_eval_query_waves_per_cu(rt->ctx);
+
+    size_t cache_bytes = 0u;
+    int cache_valid = 0;
+    (void)vk_ctx_benchmark_pipeline_cache(rt->ctx, 0, &out->nufft_cold_compile_ms, &out->nufft_warm_load_ms, &cache_bytes, &cache_valid);
+    size_t eval_cache_bytes = 0u;
+    int eval_cache_valid = 0;
+    (void)vk_ctx_benchmark_pipeline_cache(rt->ctx, 1, &out->eval_cold_compile_ms, &out->eval_warm_load_ms, &eval_cache_bytes, &eval_cache_valid);
+
+    out->pipe_cache_bytes = (uint64_t)((cache_bytes > 0u) ? cache_bytes : eval_cache_bytes);
+    out->pipe_cache_valid = (cache_valid || eval_cache_valid) ? 1 : 0;
+
+    const char* full_path = vk_ctx_pipe_cache_path(rt->ctx);
+    if (full_path && full_path[0] != '\0') {
+        const char* base = strrchr(full_path, '/');
+        base = base ? (base + 1) : full_path;
+        snprintf(out->pipe_cache_file, sizeof(out->pipe_cache_file), "%.127s", base);
+    }
+
+    (void)vk_ctx_benchmark_readback_latency(rt->ctx, &out->readback_ms, &out->readback_gb_s);
     return TLS_VK_OK;
 }
 
@@ -1721,4 +2057,15 @@ int vk_engine_set_device_streams(int device_id, int n_streams) {
     }
     vk_mutex_unlock(&g_rt_mgr_mtx);
     return TLS_VK_OK;
+}
+
+void vk_engine_shutdown(void) {
+    vk_mutex_lock(&g_rt_mgr_mtx);
+    for (int i = 0; i < 32; ++i) {
+        if (g_runtimes[i]) {
+            destroy_device_runtime_locked(i);
+        }
+    }
+    vk_mutex_unlock(&g_rt_mgr_mtx);
+    vk_ctx_shutdown_all();
 }

@@ -113,6 +113,7 @@ bool vk_batch_download_sync(VkCmdBatch* b, VkBufferSlice dev_src, void* host_dst
 
 /* Device Context API */
 VkDeviceContext* vk_ctx_get_shared(int device_id, char* err_out, size_t err_cap);
+void vk_ctx_shutdown_all(void);
 const VkDeviceDescriptor* vk_ctx_desc(const VkDeviceContext* ctx);
 const VkDeviceFftConfig* vk_ctx_config(const VkDeviceContext* ctx);
 VkDevice vk_ctx_device(const VkDeviceContext* ctx);
@@ -131,5 +132,19 @@ VkDeviceProbeResult vk_ctx_probe_fp16_kat(VkDeviceContext* ctx);
 VkDeviceProbeResult vk_ctx_probe_fp64_ratio(VkDeviceContext* ctx);
 void vk_ctx_save_pipeline_cache(VkDeviceContext* ctx);
 void vk_ctx_save_probes(VkDeviceContext* ctx);
+double vk_ctx_init_ms(const VkDeviceContext* ctx);
+bool vk_ctx_pipe_cache_loaded_valid(const VkDeviceContext* ctx);
+const char* vk_ctx_pipe_cache_path(const VkDeviceContext* ctx);
+
+/* Benchmark true SPIR-V compile latency (empty VkPipelineCache) vs cached load latency
+ * (VkPipelineCache initialized from saved file via pInitialData + VkPipelineCacheHeaderVersionOne
+ * validation) over representative compiled pipelines from this context.
+ * category: 0 = NuFFT/AoV/IHS/peakscan core set, 1 = eval_* (GB/BLS) core set. */
+bool vk_ctx_benchmark_pipeline_cache(VkDeviceContext* ctx, int category, double* out_cold_ms, double* out_warm_ms, size_t* out_cache_bytes,
+                                     int* out_cache_valid);
+
+/* Benchmark synchronous upload + dispatch + readback fence round-trip latency (ms) and
+ * sustained device->host readback bandwidth (GB/s). */
+bool vk_ctx_benchmark_readback_latency(VkDeviceContext* ctx, double* out_readback_ms, double* out_readback_gb_s);
 
 #endif /* TLS_VK_CONTEXT_H */

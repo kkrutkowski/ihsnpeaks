@@ -40,6 +40,7 @@ def collect_all_shaders() -> dict[str, dict]:
         ("gen_nufft", "generate_nufft_shaders"),
         ("gen_periodogram", "generate_periodogram_shaders"),
         ("gen_peakscan", "generate_peakscan_shaders"),
+        ("gen_eval", "generate_eval_shaders"),
     ):
         if (SCRIPT_DIR / f"{mod_name}.py").is_file():
             mod = __import__(mod_name)
@@ -49,9 +50,10 @@ def collect_all_shaders() -> dict[str, dict]:
 
 
 def _is_omitted_precision_shader(name: str) -> bool:
-    """Skip FP64 (d) and Dekker (df) compute shaders in FP16+FP32-only builds.
-    Keeps all h/f shaders (including optional *_fp64 precomp helpers) and probes."""
-    if name.startswith("probe_"):
+    """Skip FP64 (d) and Dekker (df) NuFFT/FFT/AoV/IHS compute shaders in FP16+FP32-only builds.
+    Keeps all h/f shaders (including optional *_fp64 precomp helpers), probes, and eval_* (GB/BLS)
+    shaders (which auto-switch between Dekker DF and native FP64 at runtime)."""
+    if name.startswith("probe_") or name.startswith("eval_"):
         return False
     tokens = name.split("_")
     return ("df" in tokens) or ("d" in tokens)
@@ -67,10 +69,17 @@ def _compile_one(task: tuple[str, dict, str, str, str, str, str, str, str]) -> t
     src = spec["source"]
     target_env = spec.get("target_env", "vulkan1.1")
     check_nocontract = bool(spec.get("check_nocontract", False))
+    opt_level = spec.get("opt_level", "default")
+    eval_ov = os.environ.get("IHSNPEAKS_EVAL_OPT_OVERRIDE", "").strip()
+    fft_ov = os.environ.get("IHSNPEAKS_FFT_OPT_OVERRIDE", "").strip()
+    if eval_ov and name.startswith("eval_"):
+        opt_level = eval_ov
+    elif fft_ov and not name.startswith("eval_") and not name.startswith("probe_"):
+        opt_level = fft_ov
 
     # Avoid unnecessary rewrites if source & compiled spv are up-to-date
     src_hash_path = Path(spv_dir) / f"{name}.sha256"
-    src_digest = hashlib.sha256(("v4_noinline_df_os_strip\n" + target_env + "\n" + src).encode("utf-8")).hexdigest()
+    src_digest = hashlib.sha256(("v6_opt_profiles\n" + target_env + "\n" + opt_level + "\n" + src).encode("utf-8")).hexdigest()
     if opt_spv.is_file() and src_hash_path.is_file() and src_hash_path.read_text(encoding="utf-8").strip() == src_digest:
         return name, opt_spv.read_bytes(), 1
 
@@ -129,7 +138,17 @@ def _compile_one(task: tuple[str, dict, str, str, str, str, str, str, str]) -> t
     #    every df_add/df_mul/df_log/df_exp call into main() bloats SPIR-V 5x-7x
     #    (13.5 MiB -> 2.5 MiB) and slows cold vkCreateComputePipelines without
     #    helping runtime (drivers specialize DF_USE_VELTKAMP first, then inline).
-    if check_nocontract:
+    if opt_level == "O0":
+        opt_args = [
+            spirv_opt,
+            "--strip-debug",
+            "--strip-nonsemantic",
+            "--compact-ids",
+            str(opt_in),
+            "-o",
+            str(opt_spv),
+        ]
+    elif opt_level == "light_opt" or (opt_level == "default" and check_nocontract):
         opt_args = [
             spirv_opt,
             "--strip-debug",
@@ -152,10 +171,21 @@ def _compile_one(task: tuple[str, dict, str, str, str, str, str, str, str]) -> t
             "-o",
             str(opt_spv),
         ]
-    else:
+    elif opt_level == "Os":
         opt_args = [
             spirv_opt,
             "-Os",
+            "--strip-debug",
+            "--strip-nonsemantic",
+            "--compact-ids",
+            str(opt_in),
+            "-o",
+            str(opt_spv),
+        ]
+    else:
+        opt_args = [
+            spirv_opt,
+            "-O",
             "--strip-debug",
             "--strip-nonsemantic",
             "--compact-ids",

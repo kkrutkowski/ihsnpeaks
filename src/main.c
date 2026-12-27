@@ -118,6 +118,155 @@ static double bench_dispatcher_synthetic(const char *dat_path, int n_lcs, double
     free_parameters(&p);
     return (ok && dt > 1e-6) ? ((double)n_lcs / dt) : 0.0;
 }
+
+static int write_synth_eval_dat(const char *path, int M, double span) {
+    FILE *f = fopen(path, "w");
+    if (!f) return -1;
+    const double P = 2.3456;
+    for (int k = 0; k < M; ++k) {
+        double t = (double)k * (span / (double)M) + 0.0017 * sin((double)k * 1.3);
+        double ph = fmod(t / P, 1.0);
+        if (ph < 0.0) ph += 1.0;
+        double y = 12.0 + 0.002 * sin((double)k * 3.1) - ((ph < 0.05) ? 0.015 : 0.0);
+        fprintf(f, "%.6f %.6f 0.002000\n", t, y);
+    }
+    fclose(f);
+    return 0;
+}
+
+static double bench_eval_synthetic(const char *dat_path, int M, double span, int n_lcs, double fmax_val, bool is_bls, int bls_widths, topo_config_t *topo,
+                                   int nThreads, int effective_bind_mode, const offload_device_desc_t *devs, int ndevs, const offload_backend_ops_t *ops) {
+    char *fake_argv[4] = {(char *)"ihsnpeaks", (char *)dat_path, (char *)"5.0", NULL};
+    parameters p = init_parameters(3, fake_argv);
+    p.fmin = 0.0;
+    p.fmax = fmax_val;
+    p.mode = 5;
+    p.gbEvalMode = is_bls ? GB_EVAL_BLS : GB_EVAL_GBLS;
+    p.blsMinRelWidth = 0.01;
+    p.blsMaxRelWidth = 0.15;
+    p.blsWidthCount = bls_widths;
+    p.gbAlpha = 0.125f;
+    p.oversamplingFactor = 5.0;
+    p.threshold = 10.0;
+    p.npeaks = 10;
+    p.isFile = (n_lcs == 1);
+    p.maxLen = (uint32_t)M;
+    p.avgLen = (uint32_t)M;
+    p.maxSize = (size_t)M * 48U;
+    double step_est = is_bls ? bls_direct_frequency_step(span, p.oversamplingFactor, p.blsMinRelWidth)
+                             : gb_direct_frequency_step((uint32_t)M, span, p.oversamplingFactor, p.gbAlpha);
+    double nfreq_est = (step_est > 0.0) ? (fmax_val / step_est) : 2000.0;
+    if (nfreq_est < 64.0) nfreq_est = 64.0;
+    p.maxFreqCount = (uint32_t)nfreq_est + 64U;
+    p.outFile = (char *)"/dev/null";
+    pthread_mutex_init(&p.mutex, NULL);
+    p.mutex_initialized = true;
+
+    for (int i = 0; i < n_lcs; ++i) {
+        target_t t = {.path = strdup(dat_path), .label = strdup("gen_eval")};
+        kv_push(target_t, p.targets, t);
+    }
+
+    size_t cache_bytes = (nThreads > 1) ? topo_l2_l3_bytes_per_thread(topo, nThreads, effective_bind_mode != BIND_FALSE) : 0U;
+    initialize_nufft_plan(&p, cache_bytes);
+
+    struct timespec t0, t1;
+    bool ok = false;
+    if (n_lcs == 1) {
+        buffer_t buf = {0};
+        if (alloc_buffer(&buf, &p) == 0) {
+            kt_forpool_t *dp = (!ops && nThreads > 1) ? kt_forpool_init_ex(nThreads, batch_default_compute_sched(&p)) : NULL;
+            clock_gettime(CLOCK_MONOTONIC, &t0);
+            if (ops && devs && ndevs > 0) {
+                process_target_offload(dat_path, "gen_eval", &buf, &p, true, ops, devs[0].device_id);
+            } else {
+                process_target(dat_path, "gen_eval", &buf, &p, true, dp);
+            }
+            clock_gettime(CLOCK_MONOTONIC, &t1);
+            ok = true;
+            if (dp) kt_forpool_destroy(dp);
+            free_buffer(&buf);
+        }
+    } else {
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        l3_dispatcher_t *d = l3_dispatcher_create_ex(&p, topo, effective_bind_mode, nThreads, devs, ndevs, ops);
+        if (d) {
+            d->silent_progress = true;
+            ok = l3_dispatcher_run(d);
+            l3_dispatcher_destroy(d);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+    }
+
+    double dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    double work = (double)n_lcs * (double)M * nfreq_est * (double)(is_bls ? bls_widths : 1);
+    p.outFile = NULL;
+    free_parameters(&p);
+    return (ok && dt > 1e-6) ? (work / dt) : 0.0;
+}
+
+/* Measure single-target wall time (seconds) for m2/m3/m4/m6 with on-GPU vs on-CPU peak refinement. */
+static double bench_refine_mode(const char *dat_path, int M, double span, int mode, double fmax_val, bool is_bls, int bls_widths, int npeaks,
+                                topo_config_t *topo, int nThreads, int effective_bind_mode, int device_id, const offload_backend_ops_t *base_ops,
+                                bool gpu_refine) {
+    char *fake_argv[4] = {(char *)"ihsnpeaks", (char *)dat_path, (char *)"5.0", NULL};
+    parameters p = init_parameters(3, fake_argv);
+    p.fmin = 0.0;
+    p.fmax = fmax_val;
+    p.mode = mode;
+    p.nterms = 3;
+    p.periodogramMethod = PERIODOGRAM_AUTO;
+    p.gbEvalMode = is_bls ? GB_EVAL_BLS : GB_EVAL_GBLS;
+    p.blsMinRelWidth = 0.01;
+    p.blsMaxRelWidth = 0.15;
+    p.blsWidthCount = bls_widths;
+    p.gbAlpha = 0.05f;
+    p.oversamplingFactor = 5.0;
+    p.threshold = 2.0;
+    p.npeaks = npeaks;
+    p.isFile = true;
+    p.maxLen = (uint32_t)M;
+    p.avgLen = (uint32_t)M;
+    p.maxSize = (size_t)M * 48U;
+    double step_est = mode_uses_direct_eval_grid(mode) ? (is_bls ? bls_direct_frequency_step(span, p.oversamplingFactor, p.blsMinRelWidth)
+                                                                 : gb_direct_frequency_step((uint32_t)M, span, p.oversamplingFactor, p.gbAlpha))
+                                                       : (1.0 / ((double)p.nterms * (double)p.oversamplingFactor * span * 0.5));
+    double nfreq_est = (step_est > 0.0) ? (fmax_val / step_est) : 2000.0;
+    if (nfreq_est < 64.0) nfreq_est = 64.0;
+    p.maxFreqCount = (uint32_t)nfreq_est + 64U;
+    p.outFile = (char *)"/dev/null";
+    pthread_mutex_init(&p.mutex, NULL);
+    p.mutex_initialized = true;
+    target_t tgt = {.path = strdup(dat_path), .label = strdup("gen_ref")};
+    kv_push(target_t, p.targets, tgt);
+
+    size_t cache_bytes = (nThreads > 1) ? topo_l2_l3_bytes_per_thread(topo, nThreads, effective_bind_mode != BIND_FALSE) : 0U;
+    initialize_nufft_plan(&p, cache_bytes);
+
+    offload_backend_ops_t ops = *base_ops;
+    ops.gpu_refine_mask = gpu_refine ? 0xFu : 0x0u;
+
+    double dt = 1e9;
+    buffer_t buf = {0};
+    if (alloc_buffer(&buf, &p) == 0) {
+        kt_forpool_t *dp = NULL;
+        if (!gpu_refine && nThreads > 1) {
+            dp = kt_forpool_init_ex(nThreads, batch_default_compute_sched(&p));
+        } else if (gpu_refine && mode == 6 && nThreads >= 4) {
+            dp = kt_forpool_init_ex(nThreads - 1, kt_sched_idle());
+        }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        process_target_offload_ex(dat_path, "gen_ref", &buf, &p, false, &ops, &device_id, 1, dp);
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        dt = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+        if (dp) kt_forpool_destroy(dp);
+        free_buffer(&buf);
+    }
+    p.outFile = NULL;
+    free_parameters(&p);
+    return dt;
+}
 #endif
 
 static int run_generate_mode(int level) {
@@ -136,7 +285,7 @@ static int run_generate_mode(int level) {
         fprintf(stderr, "Failed to probe hardware topology\n");
         return 1;
     }
-    int saved_topo = save_topology_config(topo);
+    int saved_topo = save_topology_config(topo, true);
 
     /* [2/4] CPU NuFFT + convolution/BLS scaling calibration */
     const char *cpu_done = getenv("IHSNPEAKS_GEN_CPU_DONE");
@@ -176,21 +325,12 @@ static int run_generate_mode(int level) {
             if (ihs_vk_device_info(i, &info) == 0 && info.is_gpu) n_gpus++;
         }
         if (n_gpus > 0) {
-            printf("[3/4] Warming Vulkan pipeline caches, capability probes & autotune (%d GPU%s)...\n", n_gpus, n_gpus == 1 ? "" : "s");
-            fflush(stdout);
-            for (int i = 0; i < ndevs; ++i) {
-                VkCDeviceInfo info;
-                memset(&info, 0, sizeof(info));
-                if (ihs_vk_device_info(i, &info) != 0 || !info.is_gpu) continue;
-                offload_vk_generate_device_cache(i, level);
-            }
-
-            /* [4/4] Empirical CPU vs GPU vs GPU+spares benchmark */
-            printf("[4/4] Benchmarking CPU vs GPU vs GPU+spares throughput...\n");
-            fflush(stdout);
+            /* Prepare synthetic benchmarks & measure CPU baselines FIRST so weak iGPUs can
+             * early drop-out in [3/4] without wasting 20+ seconds warming unused plans. */
             char tmp_path[128];
             snprintf(tmp_path, sizeof(tmp_path), "/tmp/ihsnpeaks_gen_%d.dat", (int)getpid());
             FILE *tf = fopen(tmp_path, "w");
+            bool has_tmp = false;
             if (tf) {
                 const int M = 500;
                 for (int k = 0; k < M; ++k) {
@@ -199,19 +339,148 @@ static int run_generate_mode(int level) {
                     fprintf(tf, "%.6f %.6f 0.010000\n", t, y);
                 }
                 fclose(tf);
+                has_tmp = true;
+            }
 
-                int eff_bind = (topo->num_numa_nodes > 1) ? BIND_STRICT : BIND_FALSE;
-                int min_cpu_lcs = (topo->total_workers > 0) ? topo->total_workers : 16;
-                int cpu_lcs = (level == 0) ? min_cpu_lcs : (level >= 2 ? min_cpu_lcs * 4 : min_cpu_lcs * 2);
+            int eff_bind = (topo->num_numa_nodes > 1) ? BIND_STRICT : BIND_FALSE;
+            int min_cpu_lcs = (topo->total_workers > 0) ? topo->total_workers : 16;
+            /* Match Step 4b d=3 AoV probe count (128 fast, 256 standard, 512 exhaustive)
+             * so CPU vs GPU vs GPU+spares rates are strictly apples-to-apples. */
+            int cpu_lcs = (level == 0) ? 128 : (level >= 2 ? 512 : 256);
+            if (cpu_lcs < min_cpu_lcs * 4) cpu_lcs = min_cpu_lcs * 4;
 
-                double cpu_rate = bench_dispatcher_synthetic(tmp_path, cpu_lcs, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, NULL, 0, NULL, NULL);
-                /* Persist measured CPU throughput into cpu_scaling.conf */
-                cpu_scaling_cache_t csc;
-                if (cpu_scaling_cache_load(&csc)) {
-                    csc.cpu_lc_per_s = cpu_rate;
-                    cpu_scaling_cache_save(&csc);
+            double cpu_rate = 0.0;
+            if (has_tmp) {
+                (void)bench_dispatcher_synthetic(tmp_path, min_cpu_lcs * 2, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, NULL, 0, NULL, NULL);
+                cpu_rate = bench_dispatcher_synthetic(tmp_path, cpu_lcs, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, NULL, 0, NULL, NULL);
+            }
+
+            char eval_dat_2k[128], eval_dat_16k[128], eval_dat_43k[128];
+            snprintf(eval_dat_2k, sizeof(eval_dat_2k), "/tmp/ihsnpeaks_gen_eval2k_%d.dat", (int)getpid());
+            snprintf(eval_dat_16k, sizeof(eval_dat_16k), "/tmp/ihsnpeaks_gen_eval16k_%d.dat", (int)getpid());
+            snprintf(eval_dat_43k, sizeof(eval_dat_43k), "/tmp/ihsnpeaks_gen_eval43k_%d.dat", (int)getpid());
+            int m_fast = (level == 0) ? 8192 : 2048;
+            bool has_2k = (write_synth_eval_dat(eval_dat_2k, m_fast, 100.0) == 0);
+            bool has_16k = (level >= 1) && (write_synth_eval_dat(eval_dat_16k, 16384, 100.0) == 0);
+            bool has_43k = (level >= 1) && (write_synth_eval_dat(eval_dat_43k, 43600, 100.0) == 0);
+
+            double cpu_bls_2k = 0.0, cpu_gb_2k = 0.0;
+            double cpu_bls_16k = 0.0, cpu_gb_16k = 0.0;
+            double cpu_bls_43k = 0.0, cpu_gb_43k = 0.0;
+            if (has_2k) {
+                cpu_bls_2k = bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.4, true, 24, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+                cpu_gb_2k = bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 4.0, false, 0, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+            }
+            if (has_16k) {
+                cpu_bls_16k = bench_eval_synthetic(eval_dat_16k, 16384, 100.0, 1, 0.3, true, 24, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+                cpu_gb_16k = bench_eval_synthetic(eval_dat_16k, 16384, 100.0, 1, 3.0, false, 0, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+            }
+            if (has_43k) {
+                cpu_bls_43k = bench_eval_synthetic(eval_dat_43k, 43600, 100.0, 1, 0.4, true, 24, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+                cpu_gb_43k = bench_eval_synthetic(eval_dat_43k, 43600, 100.0, 1, 4.0, false, 0, topo, topo->total_workers, eff_bind, NULL, 0, NULL);
+            }
+            double cpu_bls_rate = (cpu_bls_43k > 0.0) ? cpu_bls_43k : ((cpu_bls_16k > 0.0) ? cpu_bls_16k : cpu_bls_2k);
+            double cpu_gb_rate = (cpu_gb_43k > 0.0) ? cpu_gb_43k : ((cpu_gb_16k > 0.0) ? cpu_gb_16k : cpu_gb_2k);
+
+            /* Persist measured CPU throughput into cpu_scaling.conf */
+            cpu_scaling_cache_t csc;
+            if (cpu_scaling_cache_load(&csc)) {
+                csc.cpu_lc_per_s = cpu_rate;
+                if (cpu_bls_rate > 1e3) csc.cpu_bls_pts_per_s = cpu_bls_rate;
+                if (cpu_gb_rate > 1e3) csc.cpu_gb_pts_per_s = cpu_gb_rate;
+                cpu_scaling_cache_save(&csc);
+            }
+
+            printf("[3/4] Warming Vulkan pipeline caches, capability probes & autotune (%d GPU%s)...\n", n_gpus, n_gpus == 1 ? "" : "s");
+            fflush(stdout);
+            VkCDeviceLatencyInfo lat_info[32];
+            memset(lat_info, 0, sizeof(lat_info));
+            bool early_dropped[32];
+            memset(early_dropped, 0, sizeof(early_dropped));
+
+            for (int i = 0; i < ndevs && i < 32; ++i) {
+                VkCDeviceInfo info;
+                memset(&info, 0, sizeof(info));
+                if (ihs_vk_device_info(i, &info) != 0 || !info.is_gpu) continue;
+
+                /* Early drop-out screen for integrated GPUs: warm minimal 1-plan cache (level 0)
+                 * and run a fast AoV + BLS check vs CPU. Weak iGPUs (<0.50x CPU on both) skip
+                 * exhaustive warming, stream/spares sweeps, and refinement benchmarks! */
+                if (!info.is_discrete_gpu && has_tmp && cpu_rate > 1.0) {
+                    offload_vk_generate_device_cache(i, 0);
+                    offload_device_desc_t sdesc;
+                    offload_vk_fill_desc(&info, topo, &sdesc);
+                    sdesc.spares_beneficial = -1;
+                    offload_vk_ctx_t sctx = {.use_fp16 = false, .use_gpu_peakscan = true};
+                    offload_backend_ops_t sops = {
+                        .run_sweep = offload_vk_run_sweep,
+                        .run_eval_grid = offload_vk_run_eval_grid,
+                        .run_nufft_eval_peaks = offload_vk_run_nufft_eval_peaks,
+                        .user_ctx = &sctx,
+                        .returns_peaks = true,
+                        .gpu_refine_mask = 0xEu,
+                    };
+                    double ig_aov = bench_dispatcher_synthetic(tmp_path, 32, 50.0, 3, 5.0, true, topo, topo->total_workers, eff_bind, &sdesc, 1, &sops, NULL);
+                    double ig_bls =
+                        has_2k ? bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.15, true, 24, topo, topo->total_workers, eff_bind, &sdesc, 1, &sops)
+                               : 0.0;
+                    double r_aov = ig_aov / cpu_rate;
+                    double r_bls = (cpu_bls_2k > 1e3) ? (ig_bls / cpu_bls_2k) : 0.0;
+                    if (r_aov < 0.50 && r_bls < 0.50) {
+                        early_dropped[i] = true;
+                        (void)offload_vk_measure_device_latencies(i, &lat_info[i]);
+                        offload_vk_device_tuning_t tun = {
+                            .optimal_streams = (sdesc.recommended_streams > 0) ? sdesc.recommended_streams : 4,
+                            .min_spares_work_aov = UINT64_MAX,
+                            .min_spares_work_ihs = UINT64_MAX,
+                            .max_spares_M = 20000U,
+                            .gpu_vs_cpu_ratio = (r_aov > 0.01) ? r_aov : 0.05,
+                            .gpu_spares_vs_cpu_ratio = (r_aov > 0.01) ? r_aov : 0.05,
+                            .auto_offload = 0,
+                            .eval_calibrated = 1,
+                            .bls_gpu_vs_cpu_ratio = (r_bls > 0.01) ? r_bls : 0.05,
+                            .gb_gpu_vs_cpu_ratio = (r_bls > 0.01) ? (r_bls * 0.6) : 0.03,
+                            .bls_spares_beneficial = 1,
+                            .gb_spares_beneficial = 1,
+                            .eval_auto_offload = 0,
+                            .bls_refine_mask = 0x0u,
+                            .gb_refine_mask = 0x0u,
+                            .latency_calibrated = 1,
+                            .vk_init_ms = lat_info[i].vk_init_ms,
+                            .nufft_cold_compile_ms = lat_info[i].nufft_cold_compile_ms,
+                            .nufft_warm_load_ms = lat_info[i].nufft_warm_load_ms,
+                            .eval_cold_compile_ms = lat_info[i].eval_cold_compile_ms,
+                            .eval_warm_load_ms = lat_info[i].eval_warm_load_ms,
+                            .readback_ms = lat_info[i].readback_ms,
+                            .readback_gb_s = lat_info[i].readback_gb_s,
+                            .eval_waves_per_cu = lat_info[i].eval_waves_per_cu,
+                        };
+                        if (lat_info[i].pipe_cache_file[0] != '\0') {
+                            snprintf(tun.pipe_cache_file, sizeof(tun.pipe_cache_file), "%.127s", lat_info[i].pipe_cache_file);
+                        }
+                        offload_vk_save_device_tuning(info.name, &tun);
+                        printf("    Device [%d] %s: weak iGPU (AoV=%.2fx, BLS=%.2fx CPU) — early drop-out, auto=off\n", i, info.name, r_aov, r_bls);
+                        fflush(stdout);
+                        continue;
+                    }
                 }
 
+                offload_vk_generate_device_cache(i, level);
+                if (offload_vk_measure_device_latencies(i, &lat_info[i]) == 0) {
+                    printf(
+                        "    Device [%d] %s: init=%.1f ms, NuFFT compile=%.1f ms -> cached=%.1f ms, GB/BLS compile=%.1f ms -> cached=%.1f ms, "
+                        "readback=%.2f ms (%.1f GB/s), cache=%.1f KiB (%s), waves/CU=%d\n",
+                        i, info.name, lat_info[i].vk_init_ms, lat_info[i].nufft_cold_compile_ms, lat_info[i].nufft_warm_load_ms,
+                        lat_info[i].eval_cold_compile_ms, lat_info[i].eval_warm_load_ms, lat_info[i].readback_ms, lat_info[i].readback_gb_s,
+                        (double)lat_info[i].pipe_cache_bytes / 1024.0, lat_info[i].pipe_cache_valid ? "valid" : "none", lat_info[i].eval_waves_per_cu);
+                    fflush(stdout);
+                }
+            }
+
+            /* [4/4] Empirical CPU vs GPU vs GPU+spares & m2/m3/m4/m6 refinement benchmark */
+            printf("[4/4] Benchmarking CPU vs GPU vs GPU+spares throughput & peak refinement...\n");
+            fflush(stdout);
+            if (has_tmp) {
                 typedef struct {
                     double fmax;
                     int d;
@@ -219,14 +488,15 @@ static int run_generate_mode(int level) {
                     bool is_aov;
                     int n_lcs;
                 } spares_probe_t;
-                const spares_probe_t probes_fast[] = {{50.0, 3, 5.0, true, 24}};
+                const spares_probe_t probes_fast[] = {{50.0, 3, 5.0, true, 128}};
                 const spares_probe_t probes_full[] = {
-                    {5.0, 1, 10.0, true, 128}, {50.0, 3, 5.0, true, 64}, {50.0, 8, 5.0, true, 32}, {50.0, 3, 5.0, false, 64}, {50.0, 8, 5.0, false, 48},
+                    {5.0, 1, 10.0, true, 256}, {50.0, 3, 5.0, true, 256}, {50.0, 8, 5.0, true, 64}, {50.0, 3, 5.0, false, 256}, {50.0, 8, 5.0, false, 96},
                 };
                 const spares_probe_t *probes = (level == 0) ? probes_fast : probes_full;
                 const int n_probes = (level == 0) ? 1 : (int)(sizeof(probes_full) / sizeof(probes_full[0]));
 
                 for (int i = 0; i < ndevs; ++i) {
+                    if (i < 32 && early_dropped[i]) continue;
                     VkCDeviceInfo info;
                     memset(&info, 0, sizeof(info));
                     if (ihs_vk_device_info(i, &info) != 0 || !info.is_gpu) continue;
@@ -234,7 +504,14 @@ static int run_generate_mode(int level) {
                     offload_vk_fill_desc(&info, topo, &desc);
 
                     offload_vk_ctx_t vctx = {.use_fp16 = false, .use_gpu_peakscan = true};
-                    offload_backend_ops_t vops = {.run_sweep = offload_vk_run_sweep, .user_ctx = &vctx, .returns_peaks = true};
+                    offload_backend_ops_t vops = {
+                        .run_sweep = offload_vk_run_sweep,
+                        .run_eval_grid = offload_vk_run_eval_grid,
+                        .run_nufft_eval_peaks = offload_vk_run_nufft_eval_peaks,
+                        .user_ctx = &vctx,
+                        .returns_peaks = true,
+                        .gpu_refine_mask = 0xEu,
+                    };
 
                     /* 4a. Probe optimal stream count for default & exhaustive levels (skip in fast) */
                     int opt_streams = (desc.recommended_streams > 0) ? desc.recommended_streams : 8;
@@ -251,7 +528,8 @@ static int run_generate_mode(int level) {
                             offload_vk_set_device_streams(info.id, s);
                             desc.optimal_streams = s;
                             desc.spares_beneficial = -1;
-                            (void)bench_dispatcher_synthetic(tmp_path, s, 5.0, 1, 10.0, true, topo, topo->total_workers, eff_bind, &desc, 1, &vops, NULL);
+                            int warm_s = (s * 2 > 16) ? (s * 2) : 16;
+                            (void)bench_dispatcher_synthetic(tmp_path, warm_s, 5.0, 1, 10.0, true, topo, topo->total_workers, eff_bind, &desc, 1, &vops, NULL);
                             double r = bench_dispatcher_synthetic(tmp_path, stream_lcs, 5.0, 1, 10.0, true, topo, topo->total_workers, eff_bind, &desc, 1,
                                                                   &vops, NULL);
                             if (r > best_rate * 1.02) {
@@ -275,8 +553,9 @@ static int run_generate_mode(int level) {
                         uint64_t wscore = 0ULL;
 
                         desc.spares_beneficial = -1;
-                        (void)bench_dispatcher_synthetic(tmp_path, 8, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers, eff_bind, &desc, 1,
-                                                         &vops, &wscore);
+                        int warm_n = (opt_streams * 3 > 32) ? (opt_streams * 3) : 32;
+                        (void)bench_dispatcher_synthetic(tmp_path, warm_n, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers, eff_bind,
+                                                         &desc, 1, &vops, &wscore);
                         double gpu_rate = bench_dispatcher_synthetic(tmp_path, nl, pr->fmax, pr->d, pr->oversamp, pr->is_aov, topo, topo->total_workers,
                                                                      eff_bind, &desc, 1, &vops, NULL);
                         if (pr->is_aov && pr->d == 3) ref_gpu_rate = gpu_rate;
@@ -294,8 +573,128 @@ static int run_generate_mode(int level) {
                         }
                     }
 
+                    /* 4c. GB/BLS (modes m3-m6) GPU throughput & spares calibration */
+                    double bls_ratio_sum = 0.0, gb_ratio_sum = 0.0;
+                    int bls_ratio_n = 0, gb_ratio_n = 0;
+                    double best_bls_ratio = 0.0, best_gb_ratio = 0.0;
+                    if (has_2k) {
+                        /* Warmup + timed */
+                        (void)bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.05, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        double g_bls = bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.4, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        (void)bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.5, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        double g_gb = bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 4.0, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        if (cpu_bls_2k > 1e3 && g_bls > 0.0) {
+                            double r = g_bls / cpu_bls_2k;
+                            bls_ratio_sum += r;
+                            bls_ratio_n++;
+                            if (r > best_bls_ratio) best_bls_ratio = r;
+                        }
+                        if (cpu_gb_2k > 1e3 && g_gb > 0.0) {
+                            double r = g_gb / cpu_gb_2k;
+                            gb_ratio_sum += r;
+                            gb_ratio_n++;
+                            if (r > best_gb_ratio) best_gb_ratio = r;
+                        }
+                    }
+                    if (has_16k) {
+                        double g_bls = bench_eval_synthetic(eval_dat_16k, 16384, 100.0, 1, 0.3, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        double g_gb = bench_eval_synthetic(eval_dat_16k, 16384, 100.0, 1, 3.0, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        if (cpu_bls_16k > 1e3 && g_bls > 0.0) {
+                            double r = g_bls / cpu_bls_16k;
+                            bls_ratio_sum += r;
+                            bls_ratio_n++;
+                            if (r > best_bls_ratio) best_bls_ratio = r;
+                        }
+                        if (cpu_gb_16k > 1e3 && g_gb > 0.0) {
+                            double r = g_gb / cpu_gb_16k;
+                            gb_ratio_sum += r;
+                            gb_ratio_n++;
+                            if (r > best_gb_ratio) best_gb_ratio = r;
+                        }
+                    }
+                    if (has_43k) {
+                        double g_bls = bench_eval_synthetic(eval_dat_43k, 43600, 100.0, 1, 0.4, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        double g_gb = bench_eval_synthetic(eval_dat_43k, 43600, 100.0, 1, 4.0, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        if (cpu_bls_43k > 1e3 && g_bls > 0.0) {
+                            double r = g_bls / cpu_bls_43k;
+                            bls_ratio_sum += r;
+                            bls_ratio_n++;
+                            if (r > best_bls_ratio) best_bls_ratio = r;
+                        }
+                        if (cpu_gb_43k > 1e3 && g_gb > 0.0) {
+                            double r = g_gb / cpu_gb_43k;
+                            gb_ratio_sum += r;
+                            gb_ratio_n++;
+                            if (r > best_gb_ratio) best_gb_ratio = r;
+                        }
+                    }
+                    double bls_ratio = (bls_ratio_n > 0) ? (bls_ratio_sum / (double)bls_ratio_n) : 0.0;
+                    double gb_ratio = (gb_ratio_n > 0) ? (gb_ratio_sum / (double)gb_ratio_n) : 0.0;
+
+                    int bls_spares_ok = -1;
+                    int gb_spares_ok = -1;
+                    const char *sp_dat = has_43k ? eval_dat_43k : (has_16k ? eval_dat_16k : (has_2k ? eval_dat_2k : NULL));
+                    int sp_M = has_43k ? 43600 : (has_16k ? 16384 : m_fast);
+                    if (sp_dat && topo->total_workers >= 4) {
+                        int n_batch = (level >= 2) ? 10 : 8;
+                        double bls_fmax = has_43k ? 0.45 : (has_16k ? 0.60 : 0.80);
+                        double gb_fmax = has_43k ? 4.0 : (has_16k ? 4.0 : 5.0);
+                        desc.eval_calibrated = 1;
+                        desc.bls_gpu_vs_cpu_ratio = (bls_ratio > 0.1) ? bls_ratio : 1.0;
+                        desc.gb_gpu_vs_cpu_ratio = (gb_ratio > 0.1) ? gb_ratio : 1.0;
+
+                        /* Measure spares first then GPU-only to avoid cold-boost bias favoring GPU-only. */
+                        desc.bls_spares_beneficial = 1;
+                        double g_sp_bls =
+                            bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, bls_fmax, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        desc.bls_spares_beneficial = -1;
+                        double g_only_bls =
+                            bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, bls_fmax, true, 24, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        if (g_sp_bls > g_only_bls * 1.02) bls_spares_ok = 1;
+
+                        desc.gb_spares_beneficial = 1;
+                        double g_sp_gb =
+                            bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, gb_fmax, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        desc.gb_spares_beneficial = -1;
+                        double g_only_gb =
+                            bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, gb_fmax, false, 0, topo, topo->total_workers, eff_bind, &desc, 1, &vops);
+                        if (g_sp_gb > g_only_gb * 1.02) gb_spares_ok = 1;
+                    }
+                    /* 4d. Calibrate on-GPU vs on-CPU peak refinement for m2, m3, m4, m6 (BLS & GB) */
+                    unsigned bls_rm = 0xEu, gb_rm = 0xEu; /* default: m3/m4/m6 on GPU, m2 on CPU */
+                    const char *ref_dat = has_16k ? eval_dat_16k : (has_2k ? eval_dat_2k : NULL);
+                    int ref_M = has_16k ? 16384 : m_fast;
+                    if (ref_dat) {
+                        const int ref_modes[4] = {2, 3, 4, 6};
+                        const int ref_npeaks[4] = {64, 10, 10, 10};
+                        const double ref_fmax_bls[4] = {10.0, 15.0, 4.0, 0.25};
+                        const double ref_fmax_gb[4] = {10.0, 15.0, 4.0, 2.0};
+                        bls_rm = 0u;
+                        gb_rm = 0u;
+                        for (int mi = 0; mi < 4; ++mi) {
+                            int md = ref_modes[mi];
+                            int npk = ref_npeaks[mi];
+                            double t_gpu_b = bench_refine_mode(ref_dat, ref_M, 100.0, md, ref_fmax_bls[mi], true, 24, npk, topo, topo->total_workers, eff_bind,
+                                                               info.id, &vops, true);
+                            double t_cpu_b = bench_refine_mode(ref_dat, ref_M, 100.0, md, ref_fmax_bls[mi], true, 24, npk, topo, topo->total_workers, eff_bind,
+                                                               info.id, &vops, false);
+                            if (t_gpu_b <= t_cpu_b * 1.02) bls_rm |= (1u << mi);
+
+                            double t_gpu_g = bench_refine_mode(ref_dat, ref_M, 100.0, md, ref_fmax_gb[mi], false, 0, npk, topo, topo->total_workers, eff_bind,
+                                                               info.id, &vops, true);
+                            double t_cpu_g = bench_refine_mode(ref_dat, ref_M, 100.0, md, ref_fmax_gb[mi], false, 0, npk, topo, topo->total_workers, eff_bind,
+                                                               info.id, &vops, false);
+                            if (t_gpu_g <= t_cpu_g * 1.02) gb_rm |= (1u << mi);
+                        }
+                    }
+
+                    double min_auto_r = info.is_discrete_gpu ? 0.20 : 0.35;
+                    int eval_auto_ok = (best_bls_ratio >= min_auto_r || best_gb_ratio >= min_auto_r) ? 1 : 0;
+                    int eval_fp64 = offload_vk_query_eval_fp64(info.id);
+
                     double ratio = (cpu_rate > 1e-6 && ref_gpu_rate > 0.0) ? (ref_gpu_rate / cpu_rate) : 8.0;
                     double best_dev_rate = (ref_gs_rate > ref_gpu_rate) ? ref_gs_rate : ref_gpu_rate;
+                    double gs_ratio = (cpu_rate > 1e-6 && best_dev_rate > 0.0) ? (best_dev_rate / cpu_rate) : ratio;
                     /* Discrete GPUs always stay auto-eligible; integrated GPUs are auto-enabled
                      * only when empirically faster than CPU-only by >= 5% (e.g. Vega 11 / Radeon 780M APUs). */
                     int auto_ok = (info.is_discrete_gpu || best_dev_rate >= cpu_rate * 1.05) ? 1 : 0;
@@ -305,8 +704,29 @@ static int run_generate_mode(int level) {
                         .min_spares_work_ihs = min_ihs,
                         .max_spares_M = 20000U,
                         .gpu_vs_cpu_ratio = ratio,
+                        .gpu_spares_vs_cpu_ratio = gs_ratio,
                         .auto_offload = auto_ok,
+                        .eval_calibrated = (bls_ratio_n > 0 || gb_ratio_n > 0) ? 1 : 0,
+                        .bls_gpu_vs_cpu_ratio = bls_ratio,
+                        .gb_gpu_vs_cpu_ratio = gb_ratio,
+                        .bls_spares_beneficial = bls_spares_ok,
+                        .gb_spares_beneficial = gb_spares_ok,
+                        .eval_auto_offload = eval_auto_ok,
+                        .bls_refine_mask = bls_rm,
+                        .gb_refine_mask = gb_rm,
+                        .latency_calibrated = (i < 32) ? 1 : 0,
+                        .vk_init_ms = (i < 32) ? lat_info[i].vk_init_ms : 0.0,
+                        .nufft_cold_compile_ms = (i < 32) ? lat_info[i].nufft_cold_compile_ms : 0.0,
+                        .nufft_warm_load_ms = (i < 32) ? lat_info[i].nufft_warm_load_ms : 0.0,
+                        .eval_cold_compile_ms = (i < 32) ? lat_info[i].eval_cold_compile_ms : 0.0,
+                        .eval_warm_load_ms = (i < 32) ? lat_info[i].eval_warm_load_ms : 0.0,
+                        .readback_ms = (i < 32) ? lat_info[i].readback_ms : 0.0,
+                        .readback_gb_s = (i < 32) ? lat_info[i].readback_gb_s : 0.0,
+                        .eval_waves_per_cu = (i < 32) ? lat_info[i].eval_waves_per_cu : 0,
                     };
+                    if (i < 32 && lat_info[i].pipe_cache_file[0] != '\0') {
+                        snprintf(tun.pipe_cache_file, sizeof(tun.pipe_cache_file), "%.127s", lat_info[i].pipe_cache_file);
+                    }
                     offload_vk_save_device_tuning(info.name, &tun);
 
                     char aov_s[32], ihs_s[32];
@@ -318,12 +738,20 @@ static int run_generate_mode(int level) {
                         snprintf(ihs_s, sizeof(ihs_s), "off");
                     else
                         snprintf(ihs_s, sizeof(ihs_s), ">=%llu", (unsigned long long)min_ihs);
-                    printf("      [%d] %s: streams=%d, CPU=%.0f lc/s, GPU(d3)=%.0f lc/s (%.1fx), spares(AoV:%s, IHS:%s), auto=%s\n", info.id, info.name,
-                           opt_streams, cpu_rate, ref_gpu_rate, ratio, aov_s, ihs_s, auto_ok ? "on" : "off");
+                    printf("      [%d] %s: streams=%d, CPU=%.0f lc/s, GPU(d3)=%.0f lc/s (%.2fx, +spares=%.2fx), spares(AoV:%s, IHS:%s), auto=%s\n", info.id,
+                           info.name, opt_streams, cpu_rate, ref_gpu_rate, ratio, gs_ratio, aov_s, ihs_s, auto_ok ? "on" : "off");
+                    printf("          GB/BLS(m3-m6): prec=%s, BLS=%.2fx (spares:%s), GB=%.2fx (spares:%s), auto=%s\n", eval_fp64 ? "fp64" : "df", bls_ratio,
+                           bls_spares_ok > 0 ? "on" : "off", gb_ratio, gb_spares_ok > 0 ? "on" : "off", eval_auto_ok ? "on" : "off");
+                    printf("          Peak refine (BLS): m2=%s m3=%s m4=%s m6=%s | (GB): m2=%s m3=%s m4=%s m6=%s\n", (bls_rm & 1u) ? "GPU" : "CPU",
+                           (bls_rm & 2u) ? "GPU" : "CPU", (bls_rm & 4u) ? "GPU" : "CPU", (bls_rm & 8u) ? "GPU" : "CPU", (gb_rm & 1u) ? "GPU" : "CPU",
+                           (gb_rm & 2u) ? "GPU" : "CPU", (gb_rm & 4u) ? "GPU" : "CPU", (gb_rm & 8u) ? "GPU" : "CPU");
                     fflush(stdout);
                 }
                 unlink(tmp_path);
             }
+            if (has_2k) unlink(eval_dat_2k);
+            if (has_16k) unlink(eval_dat_16k);
+            if (has_43k) unlink(eval_dat_43k);
         } else {
             printf("[3/4] No Vulkan GPU detected — skipping GPU calibration.\n");
             printf("[4/4] Skipped (CPU-only host).\n");
@@ -469,8 +897,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     offload_vk_ctx_t vk_ctx = {0};
+    unsigned refine_mask = offload_vk_resolve_refine_mask(&params, offload_devs, num_offload_devs);
     /* Use on-GPU peak-scan + CUB-parity KV radix sort when -s spectrum output is disabled. */
-    offload_backend_ops_t vk_ops = offload_vk_make_ops(&vk_ctx, &params, !params.spectrum);
+    offload_backend_ops_t vk_ops = offload_vk_make_ops(&vk_ctx, &params, !params.spectrum, refine_mask);
     const offload_backend_ops_t *active_offload_ops = (num_offload_devs > 0 && vk_ops.run_sweep != NULL) ? &vk_ops : NULL;
 
     int planned_workers = nThreads;
@@ -519,6 +948,13 @@ int main(int argc, char *argv[]) {
                        offload_devs[d].numa_node_idx);
             }
             printf("\n");
+            if (params.mode >= 3) {
+                printf("\tOffload GB/BLS precision: %s\n", offload_vk_query_eval_fp64(offload_devs[0].device_id) ? "fp64" : "df");
+            }
+            if (params.mode == 2 || params.mode == 3 || params.mode == 4 || params.mode == 6) {
+                unsigned bit = (params.mode == 2) ? 1u : ((params.mode == 3) ? 2u : ((params.mode == 4) ? 4u : 8u));
+                printf("\tPeak refinement (-m%d): %s\n", params.mode, (refine_mask & bit) ? "on-GPU" : "on-CPU");
+            }
         } else {
             printf("\tActive offload devices: none (CPU only)\n");
         }
@@ -535,9 +971,23 @@ int main(int argc, char *argv[]) {
             free_parameters(&params);
             return 1;
         }
+        const bool single_offload = (active_offload_ops != NULL && params.mode >= 0 && params.mode <= 6);
+        const char *no_sp_env = getenv("IHSNPEAKS_NO_SPARES");
+        const bool m6_cpu_refine = (params.mode == 6) && ((vk_ops.gpu_refine_mask & 8u) == 0u);
+        const bool single_cpu_refine_pool =
+            single_offload && nThreads > 1 &&
+            ((params.mode == 1) || (params.mode == 2 && ((vk_ops.gpu_refine_mask & 1u) == 0u)) || (params.mode == 3 && ((vk_ops.gpu_refine_mask & 2u) == 0u)) ||
+             (params.mode == 4 && ((vk_ops.gpu_refine_mask & 4u) == 0u)) || m6_cpu_refine);
+        const bool allow_hybrid_single = single_offload && !m6_cpu_refine && mode_uses_direct_eval_grid(params.mode) && nThreads >= 4 && !params.idle &&
+                                         !params.sweepObserver && !(no_sp_env && no_sp_env[0] != '\0' && strcmp(no_sp_env, "0") != 0) &&
+                                         (nThreads - num_offload_devs >= 2);
         kt_forpool_t *directPool = NULL;
         kt_thread_sched_t direct_sched = batch_default_compute_sched(&params);
-        if (nThreads > 1) {
+        if (allow_hybrid_single) {
+            directPool = kt_forpool_init_ex(nThreads - num_offload_devs, kt_sched_idle());
+        } else if (single_cpu_refine_pool) {
+            directPool = kt_forpool_init_ex(nThreads, direct_sched);
+        } else if (!single_offload && nThreads > 1) {
             if (mode_uses_direct_eval_grid(params.mode)) {
                 directPool = kt_forpool_init_ex(nThreads, direct_sched);
             } else if (!mode_uses_direct_gb_grid(params.mode)) {
@@ -567,9 +1017,11 @@ int main(int argc, char *argv[]) {
                 directPool = kt_forpool_init_ex(nThreads, direct_sched);
             }
         }
-        if (active_offload_ops && params.mode >= 0 && params.mode <= 2) {
-            process_target_offload(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, active_offload_ops,
-                                   offload_devs[0].device_id);
+        if (single_offload) {
+            int dev_ids[MAX_OFFLOAD_DEVICES];
+            for (int d = 0; d < num_offload_devs; ++d) dev_ids[d] = offload_devs[d].device_id;
+            process_target_offload_ex(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, active_offload_ops, dev_ids,
+                                      num_offload_devs, (allow_hybrid_single || single_cpu_refine_pool) ? directPool : NULL);
         } else {
             process_target(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, directPool);
         }
@@ -641,7 +1093,7 @@ int main(int argc, char *argv[]) {
         params.iter_count = 0;
 
         bool splitDirectBatch = false;
-        if (mode_uses_direct_eval_grid(params.mode) && nThreads > 0) {
+        if (!active_offload_ops && mode_uses_direct_eval_grid(params.mode) && nThreads > 0) {
             size_t filesPerWorker = (targetCount + (size_t)nThreads - 1U) / (size_t)nThreads;
             splitDirectBatch = filesPerWorker < 5U;
         }

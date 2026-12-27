@@ -16,7 +16,7 @@
 //   process_target(), process_target_offload(), offload_backend_ops_t are
 //   declared before pool.h (via process.h).
 
-typedef enum { WORKER_ROLE_COMPUTE = 0, WORKER_ROLE_OFFLOAD = 1, WORKER_ROLE_COMPUTE_SPARE = 2 } worker_role_t;
+typedef enum { WORKER_ROLE_COMPUTE = 0, WORKER_ROLE_OFFLOAD = 1, WORKER_ROLE_COMPUTE_SPARE = 2, WORKER_ROLE_COMPUTE_SPARE_GROUP = 3 } worker_role_t;
 
 typedef struct {
     int device_id;
@@ -26,11 +26,20 @@ typedef struct {
     bool is_discrete;
     bool has_fp16;
     bool supports_gpu_peak_scan;
-    int spares_beneficial;        /* 0 = heuristic, 1 = empirically enabled (conditional), -1 = disabled */
-    uint64_t min_spares_work_aov; /* 0 = default (350000); UINT64_MAX = never use spares for AoV */
-    uint64_t min_spares_work_ihs; /* 0 = default (1000000); UINT64_MAX = never use spares for IHS */
-    uint32_t max_spares_M;        /* 0 = default (20000); upper avgLen bound for same-NUMA spares */
-    double gpu_vs_cpu_ratio;      /* >0: measured GPU/CPU throughput ratio for tail-guard */
+    int spares_beneficial;          /* 0 = heuristic, 1 = empirically enabled (conditional), -1 = disabled */
+    uint64_t min_spares_work_aov;   /* 0 = default (350000); UINT64_MAX = never use spares for AoV */
+    uint64_t min_spares_work_ihs;   /* 0 = default (1000000); UINT64_MAX = never use spares for IHS */
+    uint32_t max_spares_M;          /* 0 = default (20000); upper avgLen bound for same-NUMA spares */
+    double gpu_vs_cpu_ratio;        /* >0: measured GPU/CPU throughput ratio for tail-guard */
+    double gpu_spares_vs_cpu_ratio; /* >0: measured max(GPU, GPU+spares)/CPU ratio */
+    /* GB/BLS calibration fields (modes m3-m6, populated by --generate) */
+    int eval_calibrated;
+    double bls_gpu_vs_cpu_ratio;
+    double gb_gpu_vs_cpu_ratio;
+    int bls_spares_beneficial; /* 1 = enabled, -1 = disabled, 0 = uncalibrated */
+    int gb_spares_beneficial;  /* 1 = enabled, -1 = disabled, 0 = uncalibrated */
+    unsigned bls_refine_mask;  /* bit0=m2, bit1=m3, bit2=m4, bit3=m6: 1=GPU refine, 0=CPU refine */
+    unsigned gb_refine_mask;   /* bit0=m2, bit1=m3, bit2=m4, bit3=m6: 1=GPU refine, 0=CPU refine */
 } offload_device_desc_t;
 
 typedef struct {
@@ -42,6 +51,7 @@ typedef struct {
     int os_pu_index;
     int bind_mode;
     int offload_device_id;
+    int group_threads; /* >0 for WORKER_ROLE_COMPUTE_SPARE_GROUP: directPool worker count */
 } worker_plan_t;
 
 typedef struct {
@@ -61,6 +71,8 @@ static inline const char* worker_role_name(worker_role_t role) {
             return "OFFLOAD";
         case WORKER_ROLE_COMPUTE_SPARE:
             return "COMPUTE_SPARE";
+        case WORKER_ROLE_COMPUTE_SPARE_GROUP:
+            return "COMPUTE_SPARE_GROUP";
     }
     return "UNKNOWN";
 }
@@ -117,6 +129,21 @@ static inline uint64_t batch_spares_work_score(const parameters* params) {
  * In -m1/-m2, all local cores act as offload+reevaluation workers instead of spares. */
 static inline bool batch_workload_wants_spares(const parameters* params, const offload_device_desc_t* dev) {
     if (!params || !dev || params->idle) return false;
+    const char* no_sp = getenv("IHSNPEAKS_NO_SPARES");
+    if (no_sp && no_sp[0] != '\0' && strcmp(no_sp, "0") != 0) return false;
+    if (params->mode >= 3) {
+        /* m5/m6: multi-threaded CPU directPool co-worker runs on remaining disjoint cores
+         * alongside GPU feeders with zero tail-stall unless calibration explicitly disabled it. */
+        if (mode_uses_direct_eval_grid(params->mode)) {
+            if (!dev->eval_calibrated) return true;
+            int flag = (params->gbEvalMode == GB_EVAL_BLS) ? dev->bls_spares_beneficial : dev->gb_spares_beneficial;
+            return flag != -1;
+        }
+        /* m3/m4: 1-thread SCHED_IDLE spares on disjoint cores only when --generate proved benefit. */
+        if (!dev->eval_calibrated) return false;
+        int flag = (params->gbEvalMode == GB_EVAL_BLS) ? dev->bls_spares_beneficial : dev->gb_spares_beneficial;
+        return flag > 0;
+    }
     if (params->mode >= 1) return false; /* -m1/-m2 use all local PUs for parallel GBLS reevaluation */
     if (dev->spares_beneficial < 0) return false;
     uint32_t m_cap = (dev->max_spares_M > 0U) ? dev->max_spares_M : 20000U;
@@ -142,6 +169,10 @@ static inline kt_thread_sched_t batch_offload_sched(const parameters* params, in
         if (strcmp(ov, "other:19") == 0) return kt_sched_other(KT_NICE_19);
         if (strcmp(ov, "batch:14") == 0) return kt_sched_batch(KT_NICE_14);
         if (strcmp(ov, "batch:19") == 0) return kt_sched_batch(KT_NICE_19);
+    }
+    if (params && params->mode >= 3) {
+        /* m3-m6: GPU feeder threads double-buffer detrend+submit while spares (if any) run SCHED_IDLE. */
+        return (local_spares > 0) ? kt_sched_other(KT_NICE_9) : kt_sched_other(KT_NICE_14);
     }
     if (params && params->mode >= 2) {
         /* -m2: full GBLS + binary search dominates CPU across all logical PUs. */
@@ -169,7 +200,7 @@ static bool batch_plan_append(batch_role_plan_t* plan, int* cap, const worker_pl
         plan->n_compute++;
     } else if (wp->role == WORKER_ROLE_OFFLOAD) {
         plan->n_offload++;
-    } else if (wp->role == WORKER_ROLE_COMPUTE_SPARE) {
+    } else if (wp->role == WORKER_ROLE_COMPUTE_SPARE || wp->role == WORKER_ROLE_COMPUTE_SPARE_GROUP) {
         plan->n_spare++;
     }
     return true;
@@ -181,8 +212,8 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
     memset(&plan, 0, sizeof(plan));
     if (!params) return plan;
 
-    // Hard mode gate: m3-m6 never support partial offloading.
-    bool offload_allowed = (devs != NULL && ndevs > 0 && params->mode <= 2);
+    // Offload enabled across modes m0-m6 (m3/m4/m6 with --norm l1 GBLS already filtered in offload_vk_resolve_devices).
+    bool offload_allowed = (devs != NULL && ndevs > 0 && params->mode >= 0 && params->mode <= 6);
     if (!offload_allowed) {
         devs = NULL;
         ndevs = 0;
@@ -219,10 +250,19 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             int s = (devs[g].optimal_streams > 0) ? devs[g].optimal_streams : devs[g].recommended_streams;
             total_streams += (s > 0) ? s : 8;
         }
-        int k_offload = (params->mode >= 1) ? total : total_streams;
+        int k_offload = (params->mode >= 3) ? (2 * ndevs) : ((params->mode >= 1) ? total : total_streams);
         if (k_offload > total) k_offload = total;
         if (k_offload < 1) k_offload = 1;
-        kt_thread_sched_t off_sched = batch_offload_sched(params, ndevs, 0);
+        bool want_group_spare = false;
+        if (mode_uses_direct_eval_grid(params->mode) && !params->idle && total - k_offload >= 2) {
+            for (int g = 0; g < ndevs; g++) {
+                if (batch_workload_wants_spares(params, &devs[g])) {
+                    want_group_spare = true;
+                    break;
+                }
+            }
+        }
+        kt_thread_sched_t off_sched = batch_offload_sched(params, ndevs, want_group_spare ? 1 : 0);
         for (int i = 0; i < k_offload; i++) {
             const offload_device_desc_t* dev = &devs[i % ndevs];
             worker_plan_t wp = {
@@ -234,6 +274,24 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                 .os_pu_index = -1,
                 .bind_mode = BIND_FALSE,
                 .offload_device_id = dev->device_id,
+                .group_threads = 0,
+            };
+            if (!batch_plan_append(&plan, &cap, &wp)) {
+                batch_role_plan_free(&plan);
+                return plan;
+            }
+        }
+        if (want_group_spare) {
+            worker_plan_t wp = {
+                .role = WORKER_ROLE_COMPUTE_SPARE_GROUP,
+                .sched = kt_sched_idle(),
+                .pool_idx = 0,
+                .numa_node_idx = 0,
+                .core_idx = -1,
+                .os_pu_index = -1,
+                .bind_mode = BIND_FALSE,
+                .offload_device_id = -1,
+                .group_threads = total - k_offload,
             };
             if (!batch_plan_append(&plan, &cap, &wp)) {
                 batch_role_plan_free(&plan);
@@ -403,27 +461,40 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             total_rec_streams += rec_s;
             total_streams += opt_s;
         }
-        if (any_explicit_no || params->mode >= 1) {
-            wants_spares = false;
-        } else if (!all_discrete && !(local_ndevs == 1 && local_devs[0]->spares_beneficial > 0)) {
-            wants_spares = false;
-        }
-
         int k_offload = 0;
-        if (params->mode >= 1) {
-            /* -m1/-m2: use all local_budget workers for parallel GBLS reevaluation;
-             * GPU submission concurrency stays bounded by VkDeviceRuntime::num_slots. */
-            k_offload = local_budget;
-        } else if (wants_spares) {
-            /* Heavy -m0 grids: cap offload workers to recommended_streams (e.g. 8 on dGPU),
-             * or 2 per weak iGPU (gpu_vs_cpu_ratio < 0.5) so CPU spares keep most cores. */
-            k_offload = (total_rec_streams < total_streams) ? total_rec_streams : total_streams;
-            if (all_weak && k_offload > 2 * local_ndevs) k_offload = 2 * local_ndevs;
-            if (k_offload > local_budget) k_offload = local_budget;
-            if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
+        if (params->mode >= 3) {
+            /* m3-m6: 2 feeder threads per GPU double-buffer I/O & detrend without VRAM bloat;
+             * remaining disjoint cores can run SCHED_IDLE CPU spares when --generate proved beneficial. */
+            if (!wants_spares) {
+                k_offload = 2 * local_ndevs;
+                if (k_offload > local_budget) k_offload = local_budget;
+            } else {
+                k_offload = 2 * local_ndevs;
+                if (k_offload > local_budget) k_offload = local_budget;
+                if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
+            }
         } else {
-            k_offload = total_streams;
-            if (k_offload > local_budget) k_offload = local_budget;
+            if (any_explicit_no || params->mode >= 1) {
+                wants_spares = false;
+            } else if (!all_discrete && !(local_ndevs == 1 && local_devs[0]->spares_beneficial > 0)) {
+                wants_spares = false;
+            }
+
+            if (params->mode >= 1) {
+                /* -m1/-m2: use all local_budget workers for parallel GBLS reevaluation;
+                 * GPU submission concurrency stays bounded by VkDeviceRuntime::num_slots. */
+                k_offload = local_budget;
+            } else if (wants_spares) {
+                /* Heavy -m0 grids: cap offload workers to recommended_streams (e.g. 8 on dGPU),
+                 * or 2 per weak iGPU (gpu_vs_cpu_ratio < 0.5) so CPU spares keep most cores. */
+                k_offload = (total_rec_streams < total_streams) ? total_rec_streams : total_streams;
+                if (all_weak && k_offload > 2 * local_ndevs) k_offload = 2 * local_ndevs;
+                if (k_offload > local_budget) k_offload = local_budget;
+                if (k_offload > local_phys_budget && local_phys_budget > 0) k_offload = local_phys_budget;
+            } else {
+                k_offload = total_streams;
+                if (k_offload > local_budget) k_offload = local_budget;
+            }
         }
         if (k_offload < 1) k_offload = 1;
 
@@ -513,57 +584,101 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             }
         }
 
-        // Pass 3: place WORKER_ROLE_COMPUTE_SPARE strictly on disjoint physical cores
-        // (both phase1 and phase2 SMT siblings of non-offload cores, preserving zero SMT
-        // overlap with WORKER_ROLE_OFFLOAD while maximizing spare CPU throughput).
+        // Pass 3: place spare CPU compute strictly on disjoint physical cores.
+        // For m5/m6 (direct evaluation grids), coalesce all remaining disjoint PUs into
+        // ONE multi-threaded WORKER_ROLE_COMPUTE_SPARE_GROUP (directPool) so CPU finishes
+        // 1 file at full multi-core speed with zero tail-stall even on small/medium batches.
+        // For m0/m3/m4, spawn individual 1-thread SCHED_IDLE spares on disjoint physical cores.
         int local_spares = 0;
         if (wants_spares && !params->idle) {
-            for (int di = 0; di < n_local_doms; di++) {
-                int p = local_doms[di];
-                const l3_domain_t* dom = &topo->domains[p];
-                while (p1_cursor[p] < dom->phase1_count && dom_used[p] < dom_cap[p]) {
-                    const pu_binding_t* b = &dom->phase1[p1_cursor[p]++];
-                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
-                        continue;
+            if (mode_uses_direct_eval_grid(params->mode)) {
+                int avail_pus = 0;
+                int first_pool = (n_local_doms > 0) ? local_doms[0] : 0;
+                for (int di = 0; di < n_local_doms; di++) {
+                    int p = local_doms[di];
+                    const l3_domain_t* dom = &topo->domains[p];
+                    int rem_cap = dom_cap[p] - dom_used[p];
+                    int count_here = 0;
+                    for (int k = p1_cursor[p]; k < dom->phase1_count && count_here < rem_cap; k++) {
+                        const pu_binding_t* b = &dom->phase1[k];
+                        if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) continue;
+                        count_here++;
                     }
-                    worker_plan_t wp = {
-                        .role = WORKER_ROLE_COMPUTE_SPARE,
-                        .sched = kt_sched_idle(),
-                        .pool_idx = p,
-                        .numa_node_idx = n,
-                        .core_idx = b->core_idx,
-                        .os_pu_index = b->os_pu_index,
-                        .bind_mode = bind_mode,
-                        .offload_device_id = -1,
-                    };
-                    if (!batch_plan_append(&plan, &cap, &wp)) {
-                        batch_role_plan_free(&plan);
-                        return plan;
+                    for (int k = p2_cursor[p]; k < dom->phase2_count && count_here < rem_cap; k++) {
+                        const pu_binding_t* b = &dom->phase2[k];
+                        if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) continue;
+                        count_here++;
                     }
-                    dom_used[p]++;
-                    local_spares++;
+                    avail_pus += count_here;
                 }
-                while (p2_cursor[p] < dom->phase2_count && dom_used[p] < dom_cap[p]) {
-                    const pu_binding_t* b = &dom->phase2[p2_cursor[p]++];
-                    if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
-                        continue;
-                    }
+                if (avail_pus >= 2) {
                     worker_plan_t wp = {
-                        .role = WORKER_ROLE_COMPUTE_SPARE,
+                        .role = WORKER_ROLE_COMPUTE_SPARE_GROUP,
                         .sched = kt_sched_idle(),
-                        .pool_idx = p,
+                        .pool_idx = first_pool,
                         .numa_node_idx = n,
-                        .core_idx = b->core_idx,
-                        .os_pu_index = b->os_pu_index,
-                        .bind_mode = bind_mode,
+                        .core_idx = -1,
+                        .os_pu_index = -1,
+                        .bind_mode = BIND_FALSE,
                         .offload_device_id = -1,
+                        .group_threads = avail_pus,
                     };
                     if (!batch_plan_append(&plan, &cap, &wp)) {
                         batch_role_plan_free(&plan);
                         return plan;
                     }
-                    dom_used[p]++;
-                    local_spares++;
+                    local_spares = avail_pus;
+                }
+            } else {
+                for (int di = 0; di < n_local_doms; di++) {
+                    int p = local_doms[di];
+                    const l3_domain_t* dom = &topo->domains[p];
+                    while (p1_cursor[p] < dom->phase1_count && dom_used[p] < dom_cap[p]) {
+                        const pu_binding_t* b = &dom->phase1[p1_cursor[p]++];
+                        if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
+                            continue;
+                        }
+                        worker_plan_t wp = {
+                            .role = WORKER_ROLE_COMPUTE_SPARE,
+                            .sched = kt_sched_idle(),
+                            .pool_idx = p,
+                            .numa_node_idx = n,
+                            .core_idx = b->core_idx,
+                            .os_pu_index = b->os_pu_index,
+                            .bind_mode = bind_mode,
+                            .offload_device_id = -1,
+                            .group_threads = 0,
+                        };
+                        if (!batch_plan_append(&plan, &cap, &wp)) {
+                            batch_role_plan_free(&plan);
+                            return plan;
+                        }
+                        dom_used[p]++;
+                        local_spares++;
+                    }
+                    while (p2_cursor[p] < dom->phase2_count && dom_used[p] < dom_cap[p]) {
+                        const pu_binding_t* b = &dom->phase2[p2_cursor[p]++];
+                        if (b->core_idx >= 0 && b->core_idx < MAX_CORES_PER_POOL && core_used_by_offload[p][b->core_idx]) {
+                            continue;
+                        }
+                        worker_plan_t wp = {
+                            .role = WORKER_ROLE_COMPUTE_SPARE,
+                            .sched = kt_sched_idle(),
+                            .pool_idx = p,
+                            .numa_node_idx = n,
+                            .core_idx = b->core_idx,
+                            .os_pu_index = b->os_pu_index,
+                            .bind_mode = bind_mode,
+                            .offload_device_id = -1,
+                            .group_threads = 0,
+                        };
+                        if (!batch_plan_append(&plan, &cap, &wp)) {
+                            batch_role_plan_free(&plan);
+                            return plan;
+                        }
+                        dom_used[p]++;
+                        local_spares++;
+                    }
                 }
             }
         }
@@ -599,6 +714,7 @@ struct l3_dispatcher {
     long total_files;
     long next_target;
     long spare_tail_guard;
+    long spare_group_tail_guard;
     parameters* params;
     const topo_config_t* topo;
     const offload_backend_ops_t* offload_ops;
@@ -635,12 +751,20 @@ static void* l3_worker_main(void* arg) {
         }
     }
 
+    kt_forpool_t* group_pool = NULL;
+    if (w->plan.role == WORKER_ROLE_COMPUTE_SPARE_GROUP && w->plan.group_threads > 1) {
+        group_pool = kt_forpool_init_ex(w->plan.group_threads, w->plan.sched);
+    }
+
     // 4. Barrier-free atomic work pull loop.
     for (;;) {
         if (__atomic_load_n(&d->failed, __ATOMIC_RELAXED)) break;
         if (w->plan.role == WORKER_ROLE_COMPUTE_SPARE && d->spare_tail_guard > 0) {
             long cur = __atomic_load_n(&d->next_target, __ATOMIC_RELAXED);
             if (cur + d->spare_tail_guard >= d->total_files) break;
+        } else if (w->plan.role == WORKER_ROLE_COMPUTE_SPARE_GROUP && d->spare_group_tail_guard > 0) {
+            long cur = __atomic_load_n(&d->next_target, __ATOMIC_RELAXED);
+            if (cur + d->spare_group_tail_guard >= d->total_files) break;
         }
         long idx = __atomic_fetch_add(&d->next_target, 1L, __ATOMIC_RELAXED);
         if (idx >= d->total_files) break;
@@ -649,6 +773,8 @@ static void* l3_worker_main(void* arg) {
         const char* label = kv_A(d->params->targets, idx).label;
         if (w->plan.role == WORKER_ROLE_OFFLOAD && d->offload_ops != NULL) {
             process_target_offload(path, label, w->buffer, d->params, true, d->offload_ops, w->plan.offload_device_id);
+        } else if (w->plan.role == WORKER_ROLE_COMPUTE_SPARE_GROUP) {
+            process_target(path, label, w->buffer, d->params, true, group_pool);
         } else {
             process_target(path, label, w->buffer, d->params, true, NULL);
         }
@@ -673,6 +799,7 @@ static void* l3_worker_main(void* arg) {
             }
         }
     }
+    if (group_pool) kt_forpool_destroy(group_pool);
     return NULL;
 }
 
@@ -691,7 +818,8 @@ static l3_dispatcher_t* l3_dispatcher_create_ex(parameters* params, const topo_c
     d->silent_progress = false;
 
     int job_cap = effective_jobs;
-    if (d->total_files > 0 && (job_cap <= 0 || (long)job_cap > d->total_files)) {
+    const bool keep_full_cpu_for_group = (ndevs > 0 && mode_uses_direct_eval_grid(params->mode));
+    if (!keep_full_cpu_for_group && d->total_files > 0 && (job_cap <= 0 || (long)job_cap > d->total_files)) {
         job_cap = (d->total_files > INT32_MAX) ? INT32_MAX : (int)d->total_files;
     }
     if (job_cap < 1) job_cap = 1;
@@ -703,20 +831,38 @@ static l3_dispatcher_t* l3_dispatcher_create_ex(parameters* params, const topo_c
     }
 
     if (d->plan.n_spare > 0 && d->plan.n_offload > 0) {
-        double max_ratio = 0.0;
+        double sum_ratio = 0.0;
         bool has_ratio = false;
         for (int g = 0; g < ndevs; g++) {
-            if (devs && devs[g].gpu_vs_cpu_ratio > 0.0) {
+            double r = 0.0;
+            if (devs) {
+                if (params->mode >= 3) {
+                    r = (params->gbEvalMode == GB_EVAL_BLS) ? devs[g].bls_gpu_vs_cpu_ratio : devs[g].gb_gpu_vs_cpu_ratio;
+                } else {
+                    r = devs[g].gpu_vs_cpu_ratio;
+                }
+            }
+            if (r > 0.0) {
                 has_ratio = true;
-                if (devs[g].gpu_vs_cpu_ratio > max_ratio) max_ratio = devs[g].gpu_vs_cpu_ratio;
+                sum_ratio += r;
             }
         }
-        if (!has_ratio) max_ratio = 4.0;
-        /* Only guard tail when GPU is faster than CPU; for weak iGPUs (<1.5x), let CPU spares drain to the end. */
-        if (max_ratio >= 1.5) {
-            long guard = (long)ceil(max_ratio) * (long)d->plan.n_spare;
+        if (!has_ratio) sum_ratio = (params->mode >= 3) ? 1.5 : 4.0;
+        /* For 1-thread spares (m0/m3/m4), 1 spare thread finishes 1 file while the GPU(s)
+         * finish sum_ratio * n_total_cpus files, so guard tail when GPU is faster. */
+        if (sum_ratio >= 1.5) {
+            long n_cpu_scale = (topo && topo->total_workers > 0) ? (long)topo->total_workers : (long)d->plan.n_spare;
+            long guard = (long)ceil(sum_ratio * (double)n_cpu_scale);
             if (guard < 2) guard = 2;
             d->spare_tail_guard = guard;
+        }
+        /* For the multi-threaded m5/m6 CPU co-worker group, 1 file completes in ~T_cpu_all
+         * while GPU(s) finish sum_ratio files, so a tight guard of floor(sum_ratio) eliminates
+         * tail stalls even on tiny 2-10 star batches! */
+        if (sum_ratio >= 1.25) {
+            long gguard = (long)floor(sum_ratio);
+            if (gguard < 1) gguard = 1;
+            d->spare_group_tail_guard = gguard;
         }
     }
 

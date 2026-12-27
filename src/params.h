@@ -253,7 +253,7 @@ void print_help(char **argv) {
     printf("                            Detrending norm: l2 (least-squares, default) or l1 (IRLS L1 fitting)\n");
     printf("      --nfft, --nufft, --nufft1\n");
     printf("                            NuFFT backend: 43|pswf43 or 21|pswf21 (default: pswf43)\n");
-    printf("      --offload[=SPEC]      Vulkan GPU offload (modes m0-m2; auto-enabled on device 0 when a GPU is present):\n");
+    printf("      --offload[=SPEC]      Vulkan GPU offload (modes m0-m6; auto-enabled on device 0 when calibrated/beneficial):\n");
     printf("                            \t0 (default GPU), -1 or - (all GPUs), [0,1,2] (explicit device queue), off|none|cpu (CPU only)\n");
     printf("      --fp16, --precision   Grid precision: fp32 (default) or fp16 (requires GPU FP16 support)\n");
     printf("\n");

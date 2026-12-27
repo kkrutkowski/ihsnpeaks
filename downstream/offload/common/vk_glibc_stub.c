@@ -33,6 +33,12 @@ typedef int (*pfn_fastchi2_peaks)(const double *, const float *, const float *, 
 typedef int (*pfn_ihs_peaks)(const double *, const float *, const float *, int, double, double, int, int, int, int, int, float, float, int,
                              ihs_vk_peak_out_t *, int *, int *);
 typedef int (*pfn_generate_cache)(int, int);
+typedef int (*pfn_eval_grid)(const double *, const float *, int, double, double, int, const VkCEvalConfig *, int, float *, VkCEvalPeakOut *, int *, int *);
+typedef int (*pfn_nufft_eval_peaks)(int, int, const double *, const float *, const float *, int, double, double, int, int, int, int, const VkCEvalConfig *,
+                                    int, float *, VkCEvalPeakOut *, int *, int *);
+typedef int (*pfn_query_eval_fp64)(int);
+typedef int (*pfn_measure_latencies)(int, VkCDeviceLatencyInfo *);
+typedef void (*pfn_shutdown)(void);
 
 static void *g_engine_lib = NULL;
 static int g_engine_fd = -1;
@@ -49,6 +55,11 @@ static pfn_ihs_peaks g_fn_f_ihs_peaks = NULL;
 static pfn_ihs_peaks g_fn_h_ihs_peaks = NULL;
 static pfn_generate_cache g_fn_gen_cache = NULL;
 static pfn_generate_cache g_fn_set_streams = NULL;
+static pfn_eval_grid g_fn_eval_grid = NULL;
+static pfn_nufft_eval_peaks g_fn_nufft_eval_peaks = NULL;
+static pfn_query_eval_fp64 g_fn_query_eval_fp64 = NULL;
+static pfn_measure_latencies g_fn_measure_latencies = NULL;
+static pfn_shutdown g_fn_shutdown = NULL;
 
 static void futex_wait(int32_t *addr, int32_t expected) {
     syscall(SYS_futex, addr, FUTEX_WAIT, expected, NULL, NULL, 0);
@@ -121,6 +132,11 @@ static int load_embedded_engine(const uint8_t *bytes, size_t size, char *err, si
     g_fn_h_ihs_peaks = (pfn_ihs_peaks)dlsym(g_engine_lib, "tls_vk_h_ihs_peaks");
     g_fn_gen_cache = (pfn_generate_cache)dlsym(g_engine_lib, "tls_vk_generate_device_cache");
     g_fn_set_streams = (pfn_generate_cache)dlsym(g_engine_lib, "tls_vk_set_device_streams");
+    g_fn_eval_grid = (pfn_eval_grid)dlsym(g_engine_lib, "tls_vk_eval_grid");
+    g_fn_nufft_eval_peaks = (pfn_nufft_eval_peaks)dlsym(g_engine_lib, "tls_vk_nufft_eval_peaks");
+    g_fn_query_eval_fp64 = (pfn_query_eval_fp64)dlsym(g_engine_lib, "tls_vk_query_eval_fp64");
+    g_fn_measure_latencies = (pfn_measure_latencies)dlsym(g_engine_lib, "tls_vk_measure_device_latencies");
+    g_fn_shutdown = (pfn_shutdown)dlsym(g_engine_lib, "tls_vk_shutdown");
 
     if (!g_fn_dev_count || !g_fn_dev_info || !g_fn_last_err || !g_fn_f_fc2 || !g_fn_h_fc2 || !g_fn_f_ihs || !g_fn_h_ihs) {
         snprintf(err, err_cap, "embedded libihsnpeaks_vk.so missing required tls_vk_* exports");
@@ -197,6 +213,24 @@ static void *bridge_worker_thread(void *arg) {
                 case IHS_VK_OP_SET_DEVICE_STREAMS:
                     rc = g_fn_set_streams ? g_fn_set_streams(s->device_id, s->degree) : -7;
                     break;
+                case IHS_VK_OP_EVAL_GRID:
+                    rc = g_fn_eval_grid ? g_fn_eval_grid(s->t, s->y, s->M, s->f0, s->df, s->N, s->eval_cfg, s->device_id, s->power_out, s->eval_peaks_out,
+                                                         s->out_npeaks, s->out_overflow)
+                                        : -7;
+                    break;
+                case IHS_VK_OP_NUFFT_EVAL_PEAKS:
+                    rc = g_fn_nufft_eval_peaks
+                             ? g_fn_nufft_eval_peaks(s->eval_fp16, s->eval_use_aov, s->t, s->y, s->dy, s->M, s->f0, s->df, s->N, s->degree, s->backend,
+                                                     s->normalization, s->eval_cfg, s->device_id, s->power_out, s->eval_peaks_out, s->out_npeaks,
+                                                     s->out_overflow)
+                             : -7;
+                    break;
+                case IHS_VK_OP_QUERY_EVAL_FP64:
+                    rc = g_fn_query_eval_fp64 ? g_fn_query_eval_fp64(s->device_id) : -7;
+                    break;
+                case IHS_VK_OP_MEASURE_LATENCIES:
+                    rc = g_fn_measure_latencies ? g_fn_measure_latencies(s->device_id, s->latency_out) : -7;
+                    break;
                 default:
                     rc = -1;
                     break;
@@ -265,6 +299,7 @@ int main(int argc, char **argv) {
         }
     }
     free(workers);
+    if (g_fn_shutdown) g_fn_shutdown();
     if (g_engine_lib) dlclose(g_engine_lib);
     if (g_engine_fd >= 0) close(g_engine_fd);
     syscall(SYS_exit, 0);

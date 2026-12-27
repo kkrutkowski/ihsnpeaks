@@ -37,6 +37,16 @@ int ihs_vk_run_ihs_peaks(bool fp16, const double *t, const float *y, const float
 
 int ihs_vk_generate_device_cache(int device_id, int level);
 int ihs_vk_set_device_streams(int device_id, int n_streams);
+
+int ihs_vk_run_eval_grid(const double *t, const float *y, int M, double f0, double fstep, int N, const VkCEvalConfig *eval_cfg, int device_id,
+                         float *power_out, VkCEvalPeakOut *peaks_out, int *out_npeaks, int *out_overflow);
+
+int ihs_vk_run_nufft_eval_peaks(bool fp16, bool use_aov, const double *t, const float *y, const float *dy, int M, double f0, double df, int N, int degree,
+                                int backend, int normalization, const VkCEvalConfig *eval_cfg, int device_id, float *power_out, VkCEvalPeakOut *peaks_out,
+                                int *out_npeaks, int *out_overflow);
+
+int ihs_vk_query_eval_fp64(int device_id);
+int ihs_vk_measure_device_latencies(int device_id, VkCDeviceLatencyInfo *out);
 void ihs_vk_shutdown(void);
 
 #ifdef __cplusplus

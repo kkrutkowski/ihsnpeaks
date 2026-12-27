@@ -74,6 +74,10 @@ struct VkDeviceContext {
     PFN_vkCmdPushDescriptorSetKHR pfn_push_desc;
     VkPipelineCache pipeline_cache;
     char pipeline_cache_path[512];
+    bool pipe_cache_loaded_valid;
+    bool pipe_cache_dirty;
+    size_t loaded_pipe_cache_bytes;
+    double init_ms;
     VkPhysicalDeviceMemoryProperties mem_props;
 
     VkQueue queues[8];
@@ -457,34 +461,71 @@ bool vk_batch_download_sync(VkCmdBatch* b, VkBufferSlice dev_src, void* host_dst
 /* ============================================================================
  * VkDeviceContext Implementation
  * ============================================================================ */
-static void load_pipe_cache(VkDeviceContext* ctx) {
-    void* blob = nullptr;
-    size_t sz = 0;
-    FILE* fp = fopen(ctx->pipeline_cache_path, "rb");
-    if (fp) {
-        fseek(fp, 0, SEEK_END);
-        long len = ftell(fp);
-        if (len > 0) {
-            fseek(fp, 0, SEEK_SET);
-            blob = malloc((size_t)len);
-            if (blob && fread(blob, 1, (size_t)len, fp) == (size_t)len)
-                sz = (size_t)len;
-            else {
-                free(blob);
-                blob = nullptr;
-            }
-        }
+static bool validate_pipe_cache_header(const void* blob, size_t sz, const VkDeviceFftConfig* cfg) {
+    if (!blob || !cfg || sz < sizeof(VkPipelineCacheHeaderVersionOne)) return false;
+    VkPipelineCacheHeaderVersionOne hdr;
+    memcpy(&hdr, blob, sizeof(hdr));
+    if (hdr.headerSize < sizeof(VkPipelineCacheHeaderVersionOne) || (size_t)hdr.headerSize > sz) return false;
+    if (hdr.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE) return false;
+    if (hdr.vendorID != cfg->vendor_id || hdr.deviceID != cfg->device_id) return false;
+    if (memcmp(hdr.pipelineCacheUUID, cfg->pipeline_cache_uuid, VK_UUID_SIZE) != 0) return false;
+    return true;
+}
+
+static void* read_validated_pipe_cache_file(const char* path, const VkDeviceFftConfig* cfg, size_t* out_sz, bool* out_valid) {
+    if (out_sz) *out_sz = 0;
+    if (out_valid) *out_valid = false;
+    if (!path || path[0] == '\0') return nullptr;
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return nullptr;
+    if (fseek(fp, 0, SEEK_END) != 0) {
         fclose(fp);
+        return nullptr;
     }
+    long len = ftell(fp);
+    if (len <= 0 || len > (long)(128u * 1024u * 1024u)) {
+        fclose(fp);
+        return nullptr;
+    }
+    rewind(fp);
+    void* blob = malloc((size_t)len);
+    if (!blob) {
+        fclose(fp);
+        return nullptr;
+    }
+    if (fread(blob, 1, (size_t)len, fp) != (size_t)len) {
+        free(blob);
+        fclose(fp);
+        return nullptr;
+    }
+    fclose(fp);
+    if (!validate_pipe_cache_header(blob, (size_t)len, cfg)) {
+        free(blob);
+        return nullptr;
+    }
+    if (out_sz) *out_sz = (size_t)len;
+    if (out_valid) *out_valid = true;
+    return blob;
+}
+
+static void load_pipe_cache(VkDeviceContext* ctx) {
+    size_t sz = 0;
+    bool valid = false;
+    void* blob = read_validated_pipe_cache_file(ctx->pipeline_cache_path, &ctx->cfg, &sz, &valid);
     VkPipelineCacheCreateInfo pci = {0};
     pci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-    pci.initialDataSize = sz;
-    pci.pInitialData = blob;
+    pci.initialDataSize = valid ? sz : 0u;
+    pci.pInitialData = valid ? blob : nullptr;
     if (vkCreatePipelineCache(ctx->device, &pci, nullptr, &ctx->pipeline_cache) != VK_SUCCESS) {
+        valid = false;
+        sz = 0;
         pci.initialDataSize = 0;
         pci.pInitialData = nullptr;
         vkCreatePipelineCache(ctx->device, &pci, nullptr, &ctx->pipeline_cache);
     }
+    ctx->pipe_cache_loaded_valid = valid;
+    ctx->loaded_pipe_cache_bytes = valid ? sz : 0u;
+    ctx->pipe_cache_dirty = !valid;
     free(blob);
 }
 
@@ -494,7 +535,7 @@ static void save_pipe_cache(VkDeviceContext* ctx) {
     if (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &sz, nullptr) != VK_SUCCESS || sz == 0) return;
     void* blob = malloc(sz);
     if (!blob) return;
-    if (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &sz, blob) == VK_SUCCESS) {
+    if (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &sz, blob) == VK_SUCCESS && validate_pipe_cache_header(blob, sz, &ctx->cfg)) {
         mkdir_p_parent_ctx(ctx->pipeline_cache_path);
         static _Atomic uint64_t g_pipe_tmp_seq = 0;
         uint64_t seq = atomic_fetch_add_explicit(&g_pipe_tmp_seq, 1u, memory_order_relaxed);
@@ -502,9 +543,15 @@ static void save_pipe_cache(VkDeviceContext* ctx) {
         snprintf(tmp, sizeof(tmp), "%s.tmp.%ld.%llu", ctx->pipeline_cache_path, vk_os_getpid(), (unsigned long long)seq);
         FILE* fp = fopen(tmp, "wb");
         if (fp) {
-            fwrite(blob, 1, sz, fp);
+            bool wrote_ok = (fwrite(blob, 1, sz, fp) == sz);
             fclose(fp);
-            (void)vk_os_replace_file(tmp, ctx->pipeline_cache_path);
+            if (wrote_ok && vk_os_replace_file(tmp, ctx->pipeline_cache_path)) {
+                ctx->pipe_cache_loaded_valid = true;
+                ctx->loaded_pipe_cache_bytes = sz;
+                ctx->pipe_cache_dirty = false;
+            } else {
+                remove(tmp);
+            }
         }
     }
     free(blob);
@@ -610,6 +657,7 @@ void vk_ctx_save_pipeline_cache(VkDeviceContext* ctx) {
 }
 
 static VkDeviceContext* create_vk_context(int device_id, char* err_out, size_t err_cap) {
+    double t_init_start = vk_now_ms();
     const VkDeviceDescriptor* devs = nullptr;
     size_t ndevs = vk_enumerate_devices(&devs);
     if (device_id < 0 || (size_t)device_id >= ndevs) {
@@ -742,6 +790,7 @@ static VkDeviceContext* create_vk_context(int device_id, char* err_out, size_t e
         free(ctx);
         return nullptr;
     }
+    ctx->init_ms = vk_now_ms() - t_init_start;
     return ctx;
 }
 
@@ -763,6 +812,66 @@ VkDeviceContext* vk_ctx_get_shared(int device_id, char* err_out, size_t err_cap)
     }
     vk_mutex_unlock(&g_ctx_mtx);
     return ctx;
+}
+
+void vk_ctx_shutdown_all(void) {
+    vk_mutex_lock(&g_ctx_mtx);
+    for (int i = 0; i < 32; ++i) {
+        VkDeviceContext* ctx = g_ctxs[i];
+        if (!ctx) continue;
+        g_ctxs[i] = nullptr;
+        if (ctx->device != VK_NULL_HANDLE) {
+            if (vkDeviceWaitIdle) vkDeviceWaitIdle(ctx->device);
+            if (ctx->pipe_cache_dirty && ctx->pipeline_cache != VK_NULL_HANDLE) {
+                size_t cur_sz = 0;
+                if (!ctx->pipe_cache_loaded_valid ||
+                    (vkGetPipelineCacheData(ctx->device, ctx->pipeline_cache, &cur_sz, nullptr) == VK_SUCCESS && cur_sz > ctx->loaded_pipe_cache_bytes)) {
+                    save_pipe_cache(ctx);
+                }
+            }
+            vk_buf_destroy(&ctx->dummy_buf);
+            if (ctx->pipe_buckets) {
+                size_t cap = ctx->pipe_mask + 1u;
+                for (size_t b = 0; b < cap; ++b) {
+                    if (ctx->pipe_buckets[b].occupied && ctx->pipe_buckets[b].pipe) {
+                        if (ctx->pipe_buckets[b].pipe->pipeline != VK_NULL_HANDLE) {
+                            vkDestroyPipeline(ctx->device, ctx->pipe_buckets[b].pipe->pipeline, nullptr);
+                        }
+                        free(ctx->pipe_buckets[b].pipe);
+                    }
+                }
+                free(ctx->pipe_buckets);
+            }
+            for (size_t m = 0; m < (size_t)VK_SHADER_COUNT; ++m) {
+                if (ctx->modules[m] != VK_NULL_HANDLE) {
+                    vkDestroyShaderModule(ctx->device, ctx->modules[m], nullptr);
+                }
+            }
+            for (size_t p = 0; p < ctx->num_pls; ++p) {
+                if (ctx->pls[p].layout != VK_NULL_HANDLE) {
+                    vkDestroyPipelineLayout(ctx->device, ctx->pls[p].layout, nullptr);
+                }
+            }
+            free(ctx->pls);
+            for (size_t d = 0; d < ctx->num_dsls; ++d) {
+                if (ctx->dsls[d].layout != VK_NULL_HANDLE) {
+                    vkDestroyDescriptorSetLayout(ctx->device, ctx->dsls[d].layout, nullptr);
+                }
+            }
+            free(ctx->dsls);
+            if (ctx->pipeline_cache != VK_NULL_HANDLE) {
+                vkDestroyPipelineCache(ctx->device, ctx->pipeline_cache, nullptr);
+            }
+            vkDestroyDevice(ctx->device, nullptr);
+        }
+        for (uint32_t q = 0; q < ctx->num_queues; ++q) {
+            vk_mutex_destroy(&ctx->queue_mtxs[q]);
+        }
+        vk_rwlock_destroy(&ctx->pipe_rwlock);
+        vk_mutex_destroy(&ctx->probe_mtx);
+        free(ctx);
+    }
+    vk_mutex_unlock(&g_ctx_mtx);
 }
 
 const VkDeviceDescriptor* vk_ctx_desc(const VkDeviceContext* ctx) { return &ctx->desc; }
@@ -1043,12 +1152,255 @@ const VkCompiledPipeline* vk_ctx_get_pipeline(VkDeviceContext* ctx, VkShaderId s
     slot->pipe = cp;
     slot->occupied = true;
     ctx->num_pipes++;
-    bool should_save = ((ctx->num_pipes % 16u) == 1u);
+    ctx->pipe_cache_dirty = true;
     const VkCompiledPipeline* out = cp;
 
     vk_rwlock_wrunlock(&ctx->pipe_rwlock);
-    if (should_save) save_pipe_cache(ctx);
     return out;
+}
+
+double vk_ctx_init_ms(const VkDeviceContext* ctx) { return ctx ? ctx->init_ms : 0.0; }
+bool vk_ctx_pipe_cache_loaded_valid(const VkDeviceContext* ctx) { return ctx ? ctx->pipe_cache_loaded_valid : false; }
+const char* vk_ctx_pipe_cache_path(const VkDeviceContext* ctx) { return ctx ? ctx->pipeline_cache_path : ""; }
+
+static double time_compile_pipe_keys(VkDeviceContext* ctx, const VkPipeKey* keys, size_t n_keys, VkPipelineCache cache) {
+    if (!ctx || !keys || n_keys == 0u || cache == VK_NULL_HANDLE) return 0.0;
+    double t0 = vk_now_ms();
+    for (size_t i = 0; i < n_keys; ++i) {
+        const VkPipeKey* key = &keys[i];
+        const VkEmbeddedSpirv* spv = vk_get_embedded_spirv((VkShaderId)key->shader_id);
+        if (!spv) continue;
+        VkShaderModuleCreateInfo smci = {0};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.codeSize = spv->word_count * sizeof(uint32_t);
+        smci.pCode = spv->words;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(ctx->device, &smci, nullptr, &mod) != VK_SUCCESS) continue;
+
+        vk_rwlock_wrlock(&ctx->pipe_rwlock);
+        VkPipelineLayout pl = get_or_create_pl_unlocked(ctx, key->num_bindings, key->push_const_bytes);
+        vk_rwlock_wrunlock(&ctx->pipe_rwlock);
+        if (pl == VK_NULL_HANDLE) {
+            vkDestroyShaderModule(ctx->device, mod, nullptr);
+            continue;
+        }
+
+        VkSpecializationMapEntry entries[16];
+        uint32_t vals[16];
+        for (uint32_t s = 0; s < key->num_specs && s < 16u; ++s) {
+            entries[s].constantID = key->specs[s].constant_id;
+            entries[s].offset = s * (uint32_t)sizeof(uint32_t);
+            entries[s].size = sizeof(uint32_t);
+            vals[s] = key->specs[s].value;
+        }
+        VkSpecializationInfo spec_info = {0};
+        spec_info.mapEntryCount = key->num_specs;
+        spec_info.pMapEntries = (key->num_specs > 0u) ? entries : nullptr;
+        spec_info.dataSize = key->num_specs * sizeof(uint32_t);
+        spec_info.pData = (key->num_specs > 0u) ? vals : nullptr;
+
+        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo req_sg = {0};
+        req_sg.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+        req_sg.requiredSubgroupSize = key->required_subgroup_size;
+
+        VkPipelineShaderStageCreateInfo stage = {0};
+        stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = mod;
+        stage.pName = "main";
+        stage.pSpecializationInfo = (key->num_specs > 0u) ? &spec_info : nullptr;
+        if (key->required_subgroup_size > 0u && ctx->cfg.has_subgroup_size_control && vk_device_supports_sg_size(&ctx->cfg, key->required_subgroup_size)) {
+            stage.pNext = &req_sg;
+            if (!ctx->cfg.disable_full_subgroups) {
+                stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+            }
+        }
+
+        VkComputePipelineCreateInfo cpci = {0};
+        cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpci.stage = stage;
+        cpci.layout = pl;
+
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (vkCreateComputePipelines(ctx->device, cache, 1, &cpci, nullptr, &pipe) == VK_SUCCESS && pipe != VK_NULL_HANDLE) {
+            vkDestroyPipeline(ctx->device, pipe, nullptr);
+        }
+        vkDestroyShaderModule(ctx->device, mod, nullptr);
+    }
+    return vk_now_ms() - t0;
+}
+
+static bool shader_in_bench_category(VkShaderId id, int category) {
+    const VkEmbeddedSpirv* spv = vk_get_embedded_spirv(id);
+    if (!spv || !spv->name) return false;
+    bool is_eval = (strncmp(spv->name, "eval_", 5) == 0);
+    bool is_probe = (strncmp(spv->name, "probe_", 6) == 0);
+    if (is_probe) return false;
+    return (category == 1) ? is_eval : !is_eval;
+}
+
+bool vk_ctx_benchmark_pipeline_cache(VkDeviceContext* ctx, int category, double* out_cold_ms, double* out_warm_ms, size_t* out_cache_bytes,
+                                     int* out_cache_valid) {
+    if (out_cold_ms) *out_cold_ms = 0.0;
+    if (out_warm_ms) *out_warm_ms = 0.0;
+    if (out_cache_bytes) *out_cache_bytes = 0u;
+    if (out_cache_valid) *out_cache_valid = 0;
+    if (!ctx || ctx->device == VK_NULL_HANDLE) return false;
+
+    /* Collect representative unique compiled pipelines for a single typical launch:
+     * category 0 (NuFFT/AoV/IHS): up to 6 distinct shader_ids;
+     * category 1 (GB/BLS eval):   up to 4 distinct eval_* shader_ids. */
+    const size_t max_sample = (category == 1) ? 4u : 6u;
+    VkPipeKey sample[8];
+    size_t n_sample = 0u;
+
+    vk_rwlock_rdlock(&ctx->pipe_rwlock);
+    if (ctx->pipe_buckets) {
+        size_t cap = ctx->pipe_mask + 1u;
+        for (size_t i = 0; i < cap && n_sample < max_sample; ++i) {
+            if (!ctx->pipe_buckets[i].occupied) continue;
+            const VkPipeKey* k = &ctx->pipe_buckets[i].key;
+            if (!shader_in_bench_category((VkShaderId)k->shader_id, category)) continue;
+            bool dup_shader = false;
+            for (size_t j = 0; j < n_sample; ++j) {
+                if (sample[j].shader_id == k->shader_id) {
+                    dup_shader = true;
+                    break;
+                }
+            }
+            if (!dup_shader) sample[n_sample++] = *k;
+        }
+    }
+    vk_rwlock_rdunlock(&ctx->pipe_rwlock);
+    if (n_sample == 0u) return false;
+
+    /* 1. True cold SPIR-V compilation latency (empty VkPipelineCache) */
+    VkPipelineCacheCreateInfo empty_ci = {0};
+    empty_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+    VkPipelineCache cold_cache = VK_NULL_HANDLE;
+    if (vkCreatePipelineCache(ctx->device, &empty_ci, nullptr, &cold_cache) != VK_SUCCESS) return false;
+    double cold_ms = time_compile_pipe_keys(ctx, sample, n_sample, cold_cache);
+    vkDestroyPipelineCache(ctx->device, cold_cache, nullptr);
+
+    /* 2. True warm cached load latency (loaded from saved file via pInitialData + header check) */
+    size_t fsz = 0;
+    bool fvalid = false;
+    void* blob = read_validated_pipe_cache_file(ctx->pipeline_cache_path, &ctx->cfg, &fsz, &fvalid);
+    double warm_ms = cold_ms;
+    if (fvalid && blob) {
+        double t_cache0 = vk_now_ms();
+        VkPipelineCacheCreateInfo warm_ci = {0};
+        warm_ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        warm_ci.initialDataSize = fsz;
+        warm_ci.pInitialData = blob;
+        VkPipelineCache warm_cache = VK_NULL_HANDLE;
+        if (vkCreatePipelineCache(ctx->device, &warm_ci, nullptr, &warm_cache) == VK_SUCCESS) {
+            double create_cache_ms = vk_now_ms() - t_cache0;
+            warm_ms = create_cache_ms + time_compile_pipe_keys(ctx, sample, n_sample, warm_cache);
+            vkDestroyPipelineCache(ctx->device, warm_cache, nullptr);
+        }
+    }
+    free(blob);
+
+    if (out_cold_ms) *out_cold_ms = cold_ms;
+    if (out_warm_ms) *out_warm_ms = warm_ms;
+    if (out_cache_bytes) *out_cache_bytes = fsz;
+    if (out_cache_valid) *out_cache_valid = fvalid ? 1 : 0;
+    return true;
+}
+
+static int cmp_double_asc(const void* a, const void* b) {
+    double da = *(const double*)a, db = *(const double*)b;
+    return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+bool vk_ctx_benchmark_readback_latency(VkDeviceContext* ctx, double* out_readback_ms, double* out_readback_gb_s) {
+    if (out_readback_ms) *out_readback_ms = 0.0;
+    if (out_readback_gb_s) *out_readback_gb_s = 0.0;
+    if (!ctx || ctx->device == VK_NULL_HANDLE) return false;
+
+    VkCmdBatch batch;
+    if (!vk_batch_init(&batch, ctx, 0u)) return false;
+
+    const size_t small_sz = 4096u;
+    const size_t bw_sz = 4u * 1024u * 1024u;
+    VkBufferAlloc h_up = {0}, d_buf = {0}, h_dn = {0};
+    VkBufferMemKind up_k = ctx->cfg.has_host_unified_memory ? VK_MEM_UMA_UPLOAD : VK_MEM_HOST_UPLOAD;
+    VkBufferMemKind dn_k = ctx->cfg.has_host_unified_memory ? VK_MEM_UMA_READBACK : VK_MEM_HOST_READBACK;
+    bool ok = vk_buf_create(ctx, bw_sz, up_k, &h_up) && vk_buf_create(ctx, bw_sz, VK_MEM_DEVICE_LOCAL, &d_buf) &&
+              vk_buf_create(ctx, bw_sz, dn_k, &h_dn);
+    if (!ok) {
+        vk_buf_destroy(&h_up);
+        vk_buf_destroy(&d_buf);
+        vk_buf_destroy(&h_dn);
+        vk_batch_destroy(&batch);
+        return false;
+    }
+
+    memset(h_up.mapped, 0x5A, small_sz);
+    /* Warmup */
+    for (int w = 0; w < 2; ++w) {
+        if (!vk_batch_begin(&batch)) {
+            ok = false;
+            break;
+        }
+        vk_batch_copy(&batch, vk_buf_slice(&h_up, 0, small_sz), vk_buf_slice(&d_buf, 0, small_sz), small_sz);
+        vk_batch_barrier_t2t(&batch);
+        vk_batch_copy(&batch, vk_buf_slice(&d_buf, 0, small_sz), vk_buf_slice(&h_dn, 0, small_sz), small_sz);
+        if (!vk_batch_submit_and_wait(&batch)) {
+            ok = false;
+            break;
+        }
+    }
+
+    double lat_samples[11];
+    int n_lat = 0;
+    for (int i = 0; ok && i < 11; ++i) {
+        double t0 = vk_now_ms();
+        if (!vk_batch_begin(&batch)) {
+            ok = false;
+            break;
+        }
+        vk_batch_copy(&batch, vk_buf_slice(&h_up, 0, small_sz), vk_buf_slice(&d_buf, 0, small_sz), small_sz);
+        vk_batch_barrier_t2t(&batch);
+        vk_batch_copy(&batch, vk_buf_slice(&d_buf, 0, small_sz), vk_buf_slice(&h_dn, 0, small_sz), small_sz);
+        if (!vk_batch_submit_and_wait(&batch)) {
+            ok = false;
+            break;
+        }
+        lat_samples[n_lat++] = vk_now_ms() - t0;
+    }
+
+    double bw_samples[5];
+    int n_bw = 0;
+    for (int i = 0; ok && i < 5; ++i) {
+        double t0 = vk_now_ms();
+        if (!vk_batch_begin(&batch)) {
+            ok = false;
+            break;
+        }
+        vk_batch_copy(&batch, vk_buf_slice(&d_buf, 0, bw_sz), vk_buf_slice(&h_dn, 0, bw_sz), bw_sz);
+        if (!vk_batch_submit_and_wait(&batch)) {
+            ok = false;
+            break;
+        }
+        bw_samples[n_bw++] = vk_now_ms() - t0;
+    }
+
+    vk_buf_destroy(&h_up);
+    vk_buf_destroy(&d_buf);
+    vk_buf_destroy(&h_dn);
+    vk_batch_destroy(&batch);
+
+    if (!ok || n_lat == 0 || n_bw == 0) return false;
+    qsort(lat_samples, (size_t)n_lat, sizeof(double), cmp_double_asc);
+    qsort(bw_samples, (size_t)n_bw, sizeof(double), cmp_double_asc);
+    double med_lat = lat_samples[n_lat / 2];
+    double med_bw_ms = bw_samples[n_bw / 2];
+    double gb_s = (med_bw_ms > 1e-4) ? (((double)bw_sz / 1e9) / (med_bw_ms / 1000.0)) : 10.0;
+    if (out_readback_ms) *out_readback_ms = med_lat;
+    if (out_readback_gb_s) *out_readback_gb_s = gb_s;
+    return true;
 }
 
 /* ============================================================================

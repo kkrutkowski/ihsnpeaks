@@ -50,10 +50,25 @@ bool vk_peakscan_scratch_ensure(VkPeakScanScratch *ps, VkDeviceContext *ctx, uin
 void vk_peakscan_record_reset(VkCmdBatch *batch, VkPeakScanScratch *ps);
 
 /* Extract peaks from one chunk of d_power (starting at float index buf_base, spanning
- * scan_nfreq floats with global grid index global_base) and append into ps->d_keys_a/d_vals_a/d_meta. */
+ * scan_nfreq floats with global grid index global_base) and append into ps->d_keys_a/d_vals_a/d_meta.
+ * flags bit 0: eval_all (extract every local maximum regardless of threshold). */
+bool vk_peakscan_record_chunk_extract_ex(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
+                                         VkBufferSlice d_power, uint32_t buf_base, uint32_t global_base, int scan_nfreq, float threshold, float oversampling,
+                                         uint32_t max_cap, uint32_t flags);
+
 bool vk_peakscan_record_chunk_extract(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
                                       VkBufferSlice d_power, uint32_t buf_base, uint32_t global_base, int scan_nfreq, float threshold, float oversampling,
                                       uint32_t max_cap);
+
+/* Sort arbitrary (d_keys_a, d_vals_a) pairs whose count is stored in ps->d_hdr[0]
+ * using BlockRadixSort (fast path <= block_sort_cap) or Onesweep DeviceRadixSort,
+ * then gather top-K 32-byte VkEvalPeakOut records via eval_peak_gather_topk. */
+bool vk_peakscan_record_eval_sort_fastpath(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
+                                           VkBufferSlice d_eval_res, VkBufferSlice d_eval_out, VkBufferSlice h_eval_out, uint32_t max_cap, uint32_t max_k);
+
+bool vk_peakscan_finish_eval_fused(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc, VkBufferSlice d_eval_res,
+                                   VkBufferSlice d_eval_out, VkBufferSlice h_eval_out, uint32_t max_cap, uint32_t max_k, uint32_t *out_n,
+                                   int *out_overflow);
 
 /* Record speculative Stage 2a (BlockRadixSort) + Stage 3 (gather_topk) + copy(d_hdr & d_out). */
 bool vk_peakscan_record_sort_tail(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc, uint32_t max_cap,
