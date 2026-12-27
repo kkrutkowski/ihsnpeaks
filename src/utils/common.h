@@ -349,7 +349,6 @@ typedef struct {
     float fmin;
     float fmax;
     float threshold;
-    float r2_threshold;
     float oversamplingFactor;
     float epsilon;
     float gbAlpha;

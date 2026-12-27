@@ -46,7 +46,6 @@ static parameters init_parameters(int argc, char *argv[]) {
     params.gridRatio = 128;
     params.gridMode = NUFFT1_PSWF43;
     params.mode = 2;
-    params.r2_threshold = 0.05;
     params.periodogramMethod = PERIODOGRAM_AUTO;
     params.statistic = STATISTIC_AUTO;
     params.gbEvalMode = GB_EVAL_GBLS;

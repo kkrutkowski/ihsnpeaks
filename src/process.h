@@ -1441,8 +1441,7 @@ void process_target(const char *in_file, const char *out_label, buffer_t *buffer
         if (selected.p <= 0.0f || !float_is_finite_bits(selected.p)) break;
 
         eval_result_t prewhiten_result = eval_prewhiten(buffer, params, eval_method, selected.freq);
-        float threshold_stat = prewhiten_result.stat;
-        if (!float_is_finite_bits(threshold_stat) || threshold_stat < params->r2_threshold) break;
+        if (!prewhiten_result.valid || !float_is_finite_bits(prewhiten_result.stat)) break;
 
         selected_peaks[selected_count++] = selected;
         refresh_weighted_signal_buffer(buffer, params->epsilon);
@@ -2162,8 +2161,7 @@ static inline void process_target_offload_ex(const char *in_file, const char *ou
         if (selected.p <= 0.0f || !float_is_finite_bits(selected.p)) break;
 
         eval_result_t prewhiten_result = eval_prewhiten(buffer, params, eval_method, selected.freq);
-        float threshold_stat = prewhiten_result.stat;
-        if (!float_is_finite_bits(threshold_stat) || threshold_stat < params->r2_threshold) break;
+        if (!prewhiten_result.valid || !float_is_finite_bits(prewhiten_result.stat)) break;
 
         selected_peaks[selected_count++] = selected;
         refresh_weighted_signal_buffer(buffer, params->epsilon);
