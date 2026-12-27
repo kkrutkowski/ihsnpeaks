@@ -256,10 +256,221 @@ static void test_bls_accuracy(void) {
                     tiled.best_width, ref_s, ref_w);
             g_failures++;
         }
+
+        /* 3. Centered prefix (from packed kvpair) + branchless flat / outer-tiled / shift-register dense */
+        uint64_t* kv_packed = (uint64_t*)aligned_alloc(64, (((size_t)n * sizeof(uint64_t)) + 63U) & ~63U);
+        double total_y_f32 = 0.0;
+        for (int i = 0; i < n; ++i) {
+            float fv = (float)y_ext[i];
+            y_ext[i] = (double)fv;
+            total_y_f32 += (double)fv;
+            uint32_t fb;
+            memcpy(&fb, &fv, sizeof(fb));
+            kv_packed[i] = (((uint64_t)fb) << 32U) | (uint64_t)((unsigned)i & 0xFFFFU);
+        }
+        bls_reference_ld(y_ext, n, dense_widths, nd, &ref_score, &ref_s, &ref_w);
+        bls_unpack_centered_prefix(kv_packed, Py, n, w_max + DVEC_LEN, total_y_f32 / (double)n);
+
+        bls_overall_best_t cflat = bls_multi_scan_flat_centered(Py, n, dense_widths, nd, total_y_f32);
+        bls_overall_best_t ctiled = bls_multi_scan_tiled_centered(Py, n, dense_widths, nd, total_y_f32);
+        bls_overall_best_t cdense = bls_dense_scan_centered(Py, n, w_min, w_max, total_y_f32);
+        double rel_cf = fabs(cflat.best_score - ref_score) / (fabs(ref_score) + 1e-12);
+        double rel_ct = fabs(ctiled.best_score - ref_score) / (fabs(ref_score) + 1e-12);
+        double rel_cd = fabs(cdense.best_score - ref_score) / (fabs(ref_score) + 1e-12);
+        if (rel_cf > 1e-11 || cflat.best_start != ref_s || cflat.best_width != ref_w) {
+            fprintf(stderr, "FAIL BLS centered flat: n=%d score=%.12g ref=%.12g (%d,%d) vs (%d,%d)\n", n, cflat.best_score, ref_score, cflat.best_start,
+                    cflat.best_width, ref_s, ref_w);
+            g_failures++;
+        }
+        if (rel_ct > 1e-11 || ctiled.best_start != ref_s || ctiled.best_width != ref_w) {
+            fprintf(stderr, "FAIL BLS centered tiled: n=%d score=%.12g ref=%.12g (%d,%d) vs (%d,%d)\n", n, ctiled.best_score, ref_score, ctiled.best_start,
+                    ctiled.best_width, ref_s, ref_w);
+            g_failures++;
+        }
+        if (rel_cd > 1e-11 || cdense.best_start != ref_s || cdense.best_width != ref_w) {
+            fprintf(stderr, "FAIL BLS dense shift-reg: n=%d score=%.12g ref=%.12g (%d,%d) vs (%d,%d)\n", n, cdense.best_score, ref_score, cdense.best_start,
+                    cdense.best_width, ref_s, ref_w);
+            g_failures++;
+        }
+        free(kv_packed);
     }
 
     free(y_ext);
     free(Py);
+}
+
+static void test_gb_pass3_fused_accuracy(void) {
+    const int ns[] = {17, 63, 64, 65, 256, 1024, 4096};
+    const size_t max_elems = gb_scratch_elems(4096U);
+    const size_t bytes = ((max_elems * sizeof(double)) + 63U) & ~63U;
+
+    double* tmp = (double*)aligned_alloc(64, bytes);
+    double* out = (double*)aligned_alloc(64, bytes);
+    double* src = (double*)aligned_alloc(64, bytes);
+    check(tmp && out && src, "gb pass3 alloc");
+
+    for (size_t ci = 0; ci < sizeof(ns) / sizeof(ns[0]); ++ci) {
+        int n = ns[ci];
+        int r = gb_convolution_radius((uint32_t)n, 0.125f);
+        if ((2 * r) + 1 >= n) continue;
+        double c = corr(r);
+        double mult = 1.0 / (1.0 - c);
+        uint64_t* kv = (uint64_t*)aligned_alloc(64, (((size_t)n * sizeof(uint64_t)) + 63U) & ~63U);
+        for (int i = 0; i < n; ++i) {
+            float fv = (float)(sin((double)i * 0.17) + 0.35 * cos((double)i * 0.43) - 0.2);
+            src[i] = (double)fv;
+            uint32_t fb;
+            memcpy(&fb, &fv, sizeof(fb));
+            kv[i] = (((uint64_t)fb) << 32U) | (uint64_t)((unsigned)i & 0xFFFFU);
+        }
+
+        convolve_array_with_strat(src, tmp, out, r, n, max_elems, CONV_STRAT_SCALAR);
+        double r_Sxx = 0.0, r_Syy = 0.0, r_Sxy = 0.0, r_min = 0.0, r_max = 0.0;
+        double r_res = 0.0, r_ref = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double yv = src[i];
+            double sm = out[i] - (c * yv);
+            if (i == 0 || sm < r_min) r_min = sm;
+            if (i == 0 || sm > r_max) r_max = sm;
+            r_Sxx += sm * sm;
+            r_Syy += yv * yv;
+            r_Sxy += yv * sm;
+            double sm_aw = sm * mult;
+            r_res += (yv - sm_aw) * (yv - sm_aw);
+            r_ref += (yv + sm_aw) * (yv + sm_aw);
+        }
+
+        gb_l2_reduce_t g_gbls = gb_convolve_pass3_reduce_l2(kv, tmp, out, r, n, c, 1.0, false, true);
+        gb_l2_reduce_t g_gbaw = gb_convolve_pass3_reduce_l2(kv, tmp, out, r, n, c, mult, true, true);
+        double e_gbls = fabs(g_gbls.Sxx - r_Sxx) / (r_Sxx + 1e-12) + fabs(g_gbls.Syy - r_Syy) / (r_Syy + 1e-12) +
+                        fabs(g_gbls.Sxy - r_Sxy) / (fabs(r_Sxy) + 1e-12) + fabs(g_gbls.min_model - r_min) / (fabs(r_min) + 1e-12) +
+                        fabs(g_gbls.max_model - r_max) / (fabs(r_max) + 1e-12);
+        double e_gbaw = fabs(g_gbaw.res - r_res) / (r_res + 1e-12) + fabs(g_gbaw.ref - r_ref) / (r_ref + 1e-12);
+        if (!double_is_finite_bits(e_gbls) || e_gbls > 1e-10) {
+            fprintf(stderr, "FAIL gb pass3 GBLS: n=%d err=%.3e\n", n, e_gbls);
+            g_failures++;
+        }
+        if (!double_is_finite_bits(e_gbaw) || e_gbaw > 1e-10) {
+            fprintf(stderr, "FAIL gb pass3 GBAW: n=%d err=%.3e\n", n, e_gbaw);
+            g_failures++;
+        }
+        free(kv);
+    }
+
+    free(tmp);
+    free(out);
+    free(src);
+}
+
+static void test_kv_unpack_accuracy(void) {
+    const int ns[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1024, 70000};
+    for (size_t ci = 0; ci < sizeof(ns) / sizeof(ns[0]); ++ci) {
+        int n = ns[ci];
+        size_t alloc_n = (n > 0) ? (size_t)n : 1U;
+        uint64_t* kv_val = (uint64_t*)aligned_alloc(64, ((alloc_n * sizeof(uint64_t)) + 63U) & ~63U);
+        uint64_t* kv_idx = (uint64_t*)aligned_alloc(64, ((alloc_n * sizeof(uint64_t)) + 63U) & ~63U);
+        float* y = (float*)aligned_alloc(64, ((alloc_n * sizeof(float)) + 63U) & ~63U);
+        double* ref = (double*)aligned_alloc(64, ((alloc_n * sizeof(double)) + 63U) & ~63U);
+        double* got = (double*)aligned_alloc(64, ((alloc_n * sizeof(double)) + 63U) & ~63U);
+        check(kv_val && kv_idx && y && ref && got, "kv_unpack alloc");
+
+        for (int i = 0; i < n; ++i) {
+            float fv = (float)(sin((double)i * 0.13) * 2.5 - 0.37);
+            y[i] = fv;
+            uint32_t fb;
+            memcpy(&fb, &fv, sizeof(fb));
+            kv_val[i] = (((uint64_t)fb) << 32U) | (uint64_t)(((unsigned)i * 7U) & 0xFFFFU);
+            uint32_t perm = (uint32_t)(((uint64_t)i * 2654435761ULL) % (uint64_t)n);
+            kv_idx[i] = (((uint64_t)perm) << 16U) | (uint64_t)((unsigned)i & 0xFFFFU);
+        }
+
+        kv_unpack_val_to_double_strat(kv_val, ref, n, KV_UNPACK_VAL_SCALAR);
+        for (int s = 1; s < KV_UNPACK_VAL_STRAT_COUNT; ++s) {
+            kv_unpack_val_to_double_strat(kv_val, got, n, (kv_unpack_val_strat_t)s);
+            if (n > 0 && memcmp(ref, got, (size_t)n * sizeof(double)) != 0) {
+                fprintf(stderr, "FAIL kv_unpack_val mismatch: n=%d strat=%s\n", n, kv_unpack_val_strat_name((unsigned)s));
+                g_failures++;
+            }
+        }
+
+        kv_unpack_idx_to_double_strat(kv_idx, y, ref, n, KV_UNPACK_IDX_SCALAR);
+        kv_unpack_idx_to_double_strat(kv_idx, y, got, n, KV_UNPACK_IDX_GATHER);
+        if (n > 0 && memcmp(ref, got, (size_t)n * sizeof(double)) != 0) {
+            fprintf(stderr, "FAIL kv_unpack_idx gather mismatch: n=%d\n", n);
+            g_failures++;
+        }
+
+        free(kv_val);
+        free(kv_idx);
+        free(y);
+        free(ref);
+        free(got);
+    }
+}
+
+static void benchmark_kv_unpack_buckets(void) {
+    const int max_n = CONV_BUCKET_CALIB_N[CONV_N_BUCKETS - 1];
+    uint64_t* kv_val = (uint64_t*)aligned_alloc(64, (((size_t)max_n * sizeof(uint64_t)) + 63U) & ~63U);
+    uint64_t* kv_idx = (uint64_t*)aligned_alloc(64, (((size_t)max_n * sizeof(uint64_t)) + 63U) & ~63U);
+    float* y = (float*)aligned_alloc(64, (((size_t)max_n * sizeof(float)) + 63U) & ~63U);
+    double* dst = (double*)aligned_alloc(64, (((size_t)max_n * sizeof(double)) + 63U) & ~63U);
+    for (int i = 0; i < max_n; ++i) {
+        float fv = (float)(sin((double)i * 0.037) + 0.35 * cos((double)i * 0.113));
+        y[i] = fv;
+        uint32_t fb;
+        memcpy(&fb, &fv, sizeof(fb));
+        kv_val[i] = (((uint64_t)fb) << 32U) | (uint64_t)((unsigned)i & 0xFFFFU);
+    }
+
+    printf("\nkvpair -> double unpack benchmark (ns/element, DVEC_LEN=%d):\n", DVEC_LEN);
+    printf("%8s  %8s  %8s  %8s  %7s  |  %8s  %8s  %7s\n", "N", "val_sc", "val_shf", "val_gth", "winV", "idx_sc", "idx_gth", "winI");
+    volatile double sink = 0.0;
+    for (int b = 0; b < CONV_N_BUCKETS; ++b) {
+        int n = CONV_BUCKET_CALIB_N[b];
+        uint32_t stride = (uint32_t)((n > 7) ? ((n * 618033U) / 1000000U) | 1U : 1U);
+        uint32_t mask = (uint32_t)(n - 1);
+        for (int i = 0; i < n; ++i) {
+            uint32_t idx = ((uint32_t)i * stride) & mask;
+            kv_idx[i] = (((uint64_t)idx) << 16U) | (uint64_t)((unsigned)i & 0xFFFFU);
+        }
+        int iters = (n <= 256) ? 2000 : ((n <= 2048) ? 600 : ((n <= 16384) ? 160 : 40));
+        double nsv[KV_UNPACK_VAL_STRAT_COUNT];
+        int best_v = 0;
+        for (int s = 0; s < KV_UNPACK_VAL_STRAT_COUNT; ++s) {
+            double samples[5];
+            for (int rnd = 0; rnd < 5; ++rnd) {
+                double t0 = gb_cal_now_sec();
+                for (int it = 0; it < iters; ++it) {
+                    kv_unpack_val_to_double_strat(kv_val, dst, n, (kv_unpack_val_strat_t)s);
+                    sink += dst[it & mask];
+                }
+                samples[rnd] = (gb_cal_now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+            }
+            nsv[s] = gb_cal_median(samples, 5);
+            if (nsv[s] < nsv[best_v]) best_v = s;
+        }
+        double nsi[KV_UNPACK_IDX_STRAT_COUNT];
+        for (int s = 0; s < KV_UNPACK_IDX_STRAT_COUNT; ++s) {
+            double samples[5];
+            for (int rnd = 0; rnd < 5; ++rnd) {
+                double t0 = gb_cal_now_sec();
+                for (int it = 0; it < iters; ++it) {
+                    kv_unpack_idx_to_double_strat(kv_idx, y, dst, n, (kv_unpack_idx_strat_t)s);
+                    sink += dst[it & mask];
+                }
+                samples[rnd] = (gb_cal_now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+            }
+            nsi[s] = gb_cal_median(samples, 5);
+        }
+        int best_i = (nsi[1] < nsi[0]) ? 1 : 0;
+        printf("%8d  %8.2f  %8.2f  %8.2f  %7s  |  %8.2f  %8.2f  %7s\n", n, nsv[0], nsv[1], nsv[2], kv_unpack_val_strat_name((unsigned)best_v), nsi[0],
+               nsi[1], kv_unpack_idx_strat_name((unsigned)best_i));
+    }
+    (void)sink;
+    free(kv_val);
+    free(kv_idx);
+    free(y);
+    free(dst);
 }
 
 static void benchmark_all_buckets(void) {
@@ -341,7 +552,7 @@ static void benchmark_all_buckets(void) {
             if (ns1[s] < ns1[best1]) best1 = s;
         }
 
-        dvec_prefix_exclusive(src, tmp, n + max_w - 1);
+        bls_build_centered_prefix_from_double(src, tmp, n, max_w, total_y / (double)n);
         int itersm = (n <= 256) ? 200 : ((n <= 2048) ? 60 : ((n <= 16384) ? 16 : 6));
         double nsm[2];
         for (int s = 0; s < 2; ++s) {
@@ -349,8 +560,8 @@ static void benchmark_all_buckets(void) {
             for (int rnd = 0; rnd < 5; ++rnd) {
                 double t0 = gb_cal_now_sec();
                 for (int it = 0; it < itersm; ++it) {
-                    bls_overall_best_t ov =
-                        (s == 1) ? bls_multi_scan_tiled(tmp, n, widths, nw, total_y) : bls_multi_scan_flat(tmp, n, widths, nw, total_y);
+                    bls_overall_best_t ov = (s == 1) ? bls_multi_scan_tiled_centered(tmp, n, widths, nw, total_y)
+                                                     : bls_multi_scan_flat_centered(tmp, n, widths, nw, total_y);
                     sink += ov.best_score;
                 }
                 samples[rnd] = (gb_cal_now_sec() - t0) * 1e9 / ((double)itersm * (double)n);
@@ -375,8 +586,11 @@ static void benchmark_all_buckets(void) {
 
 int main(void) {
     test_gb_accuracy();
+    test_gb_pass3_fused_accuracy();
     test_bls_accuracy();
+    test_kv_unpack_accuracy();
     benchmark_all_buckets();
+    benchmark_kv_unpack_buckets();
     if (g_failures > 0) {
         fprintf(stderr, "conv_test: %d FAILURES\n", g_failures);
         return 1;

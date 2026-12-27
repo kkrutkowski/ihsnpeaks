@@ -419,27 +419,32 @@ static void test_gbls_clamp_and_one_sided_nll(void) {
   }
 
   buffer_t buf = {0};
+  const size_t gb_elems = gb_scratch_elems((size_t)N);
+  const size_t rh_cap = rhsort_scratch_capacity((size_t)N);
   void *bufs[5];
   for (int k = 0; k < 5; ++k)
-    bufs[k] = malloc((size_t)N * sizeof(double) > 1024 * sizeof(size_t)
-                         ? (size_t)N * sizeof(double)
-                         : 1024 * sizeof(size_t));
-  size_t pidx[1024];
+    bufs[k] = malloc(gb_elems * sizeof(uint64_t));
+  uint64_t *rh_aux = (uint64_t *)malloc(rh_cap * sizeof(uint64_t));
   buf.n = N;
   buf.x = x;
   buf.dy = dy;
   buf.buf = bufs;
-  buf.pidx = pidx;
+  buf.gbBufElems = gb_elems;
+  buf.rhAux = rh_aux;
+  buf.rhAuxCap = rh_cap;
 
   gb_projection_t p_pos_c4 = {0}, p_neg_c4 = {0}, p_neg_off = {0};
   buf.y = y_pos;
-  check_true("pos c4 ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
-                                                4.0, NORM_L2, &p_pos_c4));
+  check_true("pos c4 ok", gb_prepare_projection(&buf, 1.0, false, false, 0.125f,
+                                                1.0, 4.0, NORM_L2,
+                                                SORT_MODE_AUTO, &p_pos_c4));
   buf.y = y_anticorr;
-  check_true("neg c4 ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
-                                                4.0, NORM_L2, &p_neg_c4));
-  check_true("neg off ok", gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0,
-                                                 -1.0, NORM_L2, &p_neg_off));
+  check_true("neg c4 ok", gb_prepare_projection(&buf, 1.0, false, false, 0.125f,
+                                                1.0, 4.0, NORM_L2,
+                                                SORT_MODE_AUTO, &p_neg_c4));
+  check_true("neg off ok", gb_prepare_projection(&buf, 1.0, false, false, 0.125f,
+                                                 1.0, -1.0, NORM_L2,
+                                                 SORT_MODE_AUTO, &p_neg_off));
 
   check_true("pos c4 has scale > 0 and NLL = two_sided + ln2",
              p_pos_c4.scale > 0.0 &&
@@ -458,8 +463,8 @@ static void test_gbls_clamp_and_one_sided_nll(void) {
   gb_projection_t p_pneg_c4 = {0};
   buf.y = y_partial_neg;
   check_true("partial neg c4 ok",
-             gb_prepare_projection(&buf, 1.0, false, 0.125f, 1.0, 4.0, NORM_L2,
-                                   &p_pneg_c4));
+             gb_prepare_projection(&buf, 1.0, false, false, 0.125f, 1.0, 4.0,
+                                   NORM_L2, SORT_MODE_AUTO, &p_pneg_c4));
   check_true("partial neg c4 has 0 < likelihood < ln2",
              p_pneg_c4.scale == 0.0 && p_pneg_c4.stat == 0.0 &&
                  p_pneg_c4.likelihood > 0.0 && p_pneg_c4.likelihood < M_LN2);
@@ -470,6 +475,7 @@ static void test_gbls_clamp_and_one_sided_nll(void) {
 
   for (int k = 0; k < 5; ++k)
     free(bufs[k]);
+  free(rh_aux);
 }
 
 int main(void) {

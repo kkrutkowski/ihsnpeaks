@@ -39,10 +39,6 @@ static inline void free_buffer(buffer_t* buffer) {
         free(buffer->wy);
         buffer->wy = NULL;
     }
-    if (buffer->pidx) {
-        free(buffer->pidx);
-        buffer->pidx = NULL;
-    }
     if (buffer->rhAux) {
         free(buffer->rhAux);
         buffer->rhAux = NULL;
@@ -241,10 +237,6 @@ static inline int alloc_buffer(buffer_t* buffer, parameters* params) {
         buffer->wy = aligned_alloc(64, round_buffer(params->maxLen * sizeof(float)));
     }
     if (!buffer->wy) goto error;
-    if (!buffer->pidx) {
-        buffer->pidx = (size_t*)malloc(1024 * sizeof(size_t));
-    }
-    if (!buffer->pidx) goto error;
     if (!buffer->readBuf) {
         size_t alloc_cap = round_buffer(params->maxSize > 0U ? params->maxSize : 1U);
         buffer->readBuf = aligned_alloc(64, alloc_cap);

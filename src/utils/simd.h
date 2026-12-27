@@ -35,6 +35,11 @@ typedef uint32_t vecu_data __attribute__((vector_size(VEC_BYTES)));
 typedef int64_t vecl_data __attribute__((vector_size(VEC_BYTES)));
 typedef uint64_t vecu64_data __attribute__((vector_size(VEC_BYTES)));
 
+/* Half-width vectors holding DVEC_LEN 32-bit lanes (for double <-> int32/float conversions). */
+typedef int32_t veci32_half __attribute__((vector_size(VEC_BYTES / 2)));
+typedef uint32_t vecu32_half __attribute__((vector_size(VEC_BYTES / 2)));
+typedef float vecf_half __attribute__((vector_size(VEC_BYTES / 2)));
+
 typedef union {
     vecf_data data;
     vecf_data gdata;
@@ -227,34 +232,54 @@ static inline float correct_power_scalar(float K, float nInv) {
 /* Robust Vectorized Multi-Harmonic Pochhammer Loops (Float32 and Float64)   */
 /* ========================================================================= */
 
+static inline float nll_exact_pochhammer_scalar_f32(int d, float r2, float b) {
+    if (!float_is_finite_bits(r2) || r2 <= 0.0f) return 0.0f;
+    if (r2 > AOV_R2_MAX) r2 = AOV_R2_MAX;
+
+    float term0 = -b * log1pf(-r2);
+    if (d <= 1) {
+        return (term0 > 0.0f && float_is_finite_bits(term0)) ? term0 : 0.0f;
+    }
+
+    double c = 1.0;
+    double s_minus_1 = 0.0;
+    double b_d = (double)b;
+    double r2_d = (double)r2;
+    for (int k = 1; k < d; ++k) {
+        c *= (b_d + (double)(k - 1)) / (double)k * r2_d;
+        s_minus_1 += c;
+    }
+
+    double ln_s = log1p(s_minus_1);
+    double nll = (double)term0 - ln_s;
+    return (nll > 0.0 && double_is_finite_bits(nll)) ? (float)nll : 0.0f;
+}
+
+static inline double nll_exact_pochhammer_scalar_f64(int d, double r2, double b) {
+    if (!double_is_finite_bits(r2) || r2 <= 0.0) return 0.0;
+    if (r2 > (double)AOV_R2_MAX) r2 = (double)AOV_R2_MAX;
+
+    double term0 = -b * log1p(-r2);
+    if (d <= 1) {
+        return (term0 > 0.0 && double_is_finite_bits(term0)) ? term0 : 0.0;
+    }
+
+    double c = 1.0;
+    double s_minus_1 = 0.0;
+    for (int k = 1; k < d; ++k) {
+        c *= (b + (double)(k - 1)) / (double)k * r2;
+        s_minus_1 += c;
+    }
+
+    double ln_s = log1p(s_minus_1);
+    double nll = term0 - ln_s;
+    return (nll > 0.0 && double_is_finite_bits(nll)) ? nll : 0.0;
+}
+
 static inline VEC nll_exact_pochhammer_vec(int d, const VEC R2, float b) {
     VEC out;
     for (int lane = 0; lane < VEC_LEN; ++lane) {
-        float r2 = R2.values[lane];
-        if (!float_is_finite_bits(r2) || r2 <= 0.0f) {
-            out.values[lane] = 0.0f;
-            continue;
-        }
-        if (r2 > AOV_R2_MAX) r2 = AOV_R2_MAX;
-
-        float term0 = -b * log1pf(-r2);
-        if (d <= 1) {
-            out.values[lane] = (term0 > 0.0f && float_is_finite_bits(term0)) ? term0 : 0.0f;
-            continue;
-        }
-
-        double c = 1.0;
-        double s_minus_1 = 0.0;
-        double b_d = (double)b;
-        double r2_d = (double)r2;
-        for (int k = 1; k < d; ++k) {
-            c *= (b_d + (double)(k - 1)) / (double)k * r2_d;
-            s_minus_1 += c;
-        }
-
-        double ln_s = log1p(s_minus_1);
-        double nll = (double)term0 - ln_s;
-        out.values[lane] = (nll > 0.0 && double_is_finite_bits(nll)) ? (float)nll : 0.0f;
+        out.values[lane] = nll_exact_pochhammer_scalar_f32(d, R2.values[lane], b);
     }
     return out;
 }
@@ -262,29 +287,7 @@ static inline VEC nll_exact_pochhammer_vec(int d, const VEC R2, float b) {
 static inline DVEC nll_exact_pochhammer_dvec(int d, const DVEC R2, double b) {
     DVEC out;
     for (int lane = 0; lane < DVEC_LEN; ++lane) {
-        double r2 = R2.values[lane];
-        if (!double_is_finite_bits(r2) || r2 <= 0.0) {
-            out.values[lane] = 0.0;
-            continue;
-        }
-        if (r2 > (double)AOV_R2_MAX) r2 = (double)AOV_R2_MAX;
-
-        double term0 = -b * log1p(-r2);
-        if (d <= 1) {
-            out.values[lane] = (term0 > 0.0 && double_is_finite_bits(term0)) ? term0 : 0.0;
-            continue;
-        }
-
-        double c = 1.0;
-        double s_minus_1 = 0.0;
-        for (int k = 1; k < d; ++k) {
-            c *= (b + (double)(k - 1)) / (double)k * r2;
-            s_minus_1 += c;
-        }
-
-        double ln_s = log1p(s_minus_1);
-        double nll = term0 - ln_s;
-        out.values[lane] = (nll > 0.0 && double_is_finite_bits(nll)) ? nll : 0.0;
+        out.values[lane] = nll_exact_pochhammer_scalar_f64(d, R2.values[lane], b);
     }
     return out;
 }
@@ -297,85 +300,102 @@ static inline float fast_lbetaf_simd(float a, float b) { return lgammaf(a) + lga
 
 static inline double fast_lbeta_simd(double a, double b) { return lgamma(a) + lgamma(b) - lgamma(a + b); }
 
-static inline VEC nll_gbls_vec(const VEC R2, float b) {
+static inline float fast_lbetaf_half(float b) {
+    if (b >= 8.0f) {
+        double bd = (double)b;
+        double inv_b = 1.0 / bd;
+        double inv_b2 = inv_b * inv_b;
+        /* ln(Gamma(0.5)) + ln(Gamma(b)) - ln(Gamma(b + 0.5)) via Tricomi-Erdelyi expansion (< 6e-10 abs err for b >= 8). */
+        return (float)(0.572364942924700087 - 0.5 * log(bd) + inv_b * (0.125 - inv_b2 * ((1.0 / 192.0) - inv_b2 * (1.0 / 640.0))));
+    }
+    return fast_lbetaf_simd(0.5f, b);
+}
+
+static inline float nll_gbls_scalar_f32_pre(float r2, float b, float ln_beta, float split_threshold) {
+    if (!float_is_finite_bits(r2) || r2 <= 0.0f) return 0.0f;
+    if (r2 > AOV_R2_MAX) r2 = AOV_R2_MAX;
+
     const float a = 0.5f;
-    const float ln_beta = fast_lbetaf_simd(a, b);
-    const float split_threshold = (b + 1.0f) / (a + b + 2.0f);
+    float y = 1.0f - r2;
+    float x = r2;
+
+    if (y < split_threshold) {
+        /* Tail evaluation: Iy(b, a) */
+        float ln_front = b * logf(y) + a * logf(x) - logf(b) - ln_beta;
+        float f = 1.0f, c = 1.0f, d_cf = 1.0f - (a + b) * y / (b + 1.0f);
+        if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+        d_cf = 1.0f / d_cf;
+        f *= d_cf;
+
+        for (int m = 1; m <= 25; ++m) {
+            float dm = (float)m;
+            float num_even = dm * (a - dm) * y / ((b + 2.0f * dm - 1.0f) * (b + 2.0f * dm));
+            d_cf = 1.0f + num_even * d_cf;
+            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+            c = 1.0f + num_even / c;
+            if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
+            d_cf = 1.0f / d_cf;
+            f *= (c * d_cf);
+
+            float num_odd = -(b + dm) * (a + b + dm) * y / ((b + 2.0f * dm) * (b + 2.0f * dm + 1.0f));
+            d_cf = 1.0f + num_odd * d_cf;
+            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+            c = 1.0f + num_odd / c;
+            if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
+            d_cf = 1.0f / d_cf;
+            float delta = c * d_cf;
+            f *= delta;
+            if (fabsf(delta - 1.0f) < 1.0e-7f) break;
+        }
+        float val = -(ln_front + logf(f));
+        return (val > 0.0f && float_is_finite_bits(val)) ? val : 0.0f;
+    } else {
+        /* Small R2 evaluation: Ix(a, b) */
+        float front = expf(a * logf(x) + b * logf(y) - ln_beta) / a;
+        float f = 1.0f, c = 1.0f, d_cf = 1.0f - (a + b) * x / (a + 1.0f);
+        if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+        d_cf = 1.0f / d_cf;
+        f *= d_cf;
+
+        for (int m = 1; m <= 25; ++m) {
+            float dm = (float)m;
+            float num_even = dm * (b - dm) * x / ((a + 2.0f * dm - 1.0f) * (a + 2.0f * dm));
+            d_cf = 1.0f + num_even * d_cf;
+            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+            c = 1.0f + num_even / c;
+            if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
+            d_cf = 1.0f / d_cf;
+            f *= (c * d_cf);
+
+            float num_odd = -(a + dm) * (a + b + dm) * x / ((a + 2.0f * dm) * (a + 2.0f * dm + 1.0f));
+            d_cf = 1.0f + num_odd * d_cf;
+            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
+            c = 1.0f + num_odd / c;
+            if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
+            d_cf = 1.0f / d_cf;
+            float delta = c * d_cf;
+            f *= delta;
+            if (fabsf(delta - 1.0f) < 1.0e-7f) break;
+        }
+        float Ix = front * f;
+        float val = (Ix <= 0.0f) ? 0.0f : -log1pf(-Ix);
+        return (val > 0.0f && float_is_finite_bits(val)) ? val : 0.0f;
+    }
+}
+
+static inline float nll_gbls_scalar_f32(float r2, float b) {
+    const float ln_beta = fast_lbetaf_half(b);
+    const float split_threshold = (b + 1.0f) / (2.5f + b);
+    return nll_gbls_scalar_f32_pre(r2, b, ln_beta, split_threshold);
+}
+
+static inline VEC nll_gbls_vec(const VEC R2, float b) {
+    const float ln_beta = fast_lbetaf_half(b);
+    const float split_threshold = (b + 1.0f) / (2.5f + b);
 
     VEC out;
     for (int lane = 0; lane < VEC_LEN; ++lane) {
-        float r2 = R2.values[lane];
-        if (!float_is_finite_bits(r2) || r2 <= 0.0f) {
-            out.values[lane] = 0.0f;
-            continue;
-        }
-        if (r2 > AOV_R2_MAX) r2 = AOV_R2_MAX;
-
-        float y = 1.0f - r2;
-        float x = r2;
-
-        if (y < split_threshold) {
-            /* Tail evaluation: Iy(b, a) */
-            float ln_front = b * logf(y) + a * logf(x) - logf(b) - ln_beta;
-            float f = 1.0f, c = 1.0f, d_cf = 1.0f - (a + b) * y / (b + 1.0f);
-            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-            d_cf = 1.0f / d_cf;
-            f *= d_cf;
-
-            for (int m = 1; m <= 25; ++m) {
-                float dm = (float)m;
-                float num_even = dm * (a - dm) * y / ((b + 2.0f * dm - 1.0f) * (b + 2.0f * dm));
-                d_cf = 1.0f + num_even * d_cf;
-                if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-                c = 1.0f + num_even / c;
-                if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
-                d_cf = 1.0f / d_cf;
-                f *= (c * d_cf);
-
-                float num_odd = -(b + dm) * (a + b + dm) * y / ((b + 2.0f * dm) * (b + 2.0f * dm + 1.0f));
-                d_cf = 1.0f + num_odd * d_cf;
-                if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-                c = 1.0f + num_odd / c;
-                if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
-                d_cf = 1.0f / d_cf;
-                float delta = c * d_cf;
-                f *= delta;
-                if (fabsf(delta - 1.0f) < 1.0e-7f) break;
-            }
-            float val = -(ln_front + logf(f));
-            out.values[lane] = (val > 0.0f && float_is_finite_bits(val)) ? val : 0.0f;
-        } else {
-            /* Small R2 evaluation: Ix(a, b) */
-            float front = expf(a * logf(x) + b * logf(y) - ln_beta) / a;
-            float f = 1.0f, c = 1.0f, d_cf = 1.0f - (a + b) * x / (a + 1.0f);
-            if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-            d_cf = 1.0f / d_cf;
-            f *= d_cf;
-
-            for (int m = 1; m <= 25; ++m) {
-                float dm = (float)m;
-                float num_even = dm * (b - dm) * x / ((a + 2.0f * dm - 1.0f) * (a + 2.0f * dm));
-                d_cf = 1.0f + num_even * d_cf;
-                if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-                c = 1.0f + num_even / c;
-                if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
-                d_cf = 1.0f / d_cf;
-                f *= (c * d_cf);
-
-                float num_odd = -(a + dm) * (a + b + dm) * x / ((a + 2.0f * dm) * (a + 2.0f * dm + 1.0f));
-                d_cf = 1.0f + num_odd * d_cf;
-                if (fabsf(d_cf) < 1.0e-30f) d_cf = 1.0e-30f;
-                c = 1.0f + num_odd / c;
-                if (fabsf(c) < 1.0e-30f) c = 1.0e-30f;
-                d_cf = 1.0f / d_cf;
-                float delta = c * d_cf;
-                f *= delta;
-                if (fabsf(delta - 1.0f) < 1.0e-7f) break;
-            }
-            float Ix = front * f;
-            float val = (Ix <= 0.0f) ? 0.0f : -log1pf(-Ix);
-            out.values[lane] = (val > 0.0f && float_is_finite_bits(val)) ? val : 0.0f;
-        }
+        out.values[lane] = nll_gbls_scalar_f32_pre(R2.values[lane], b, ln_beta, split_threshold);
     }
     return out;
 }
@@ -478,20 +498,14 @@ static inline double lnFAP_fast(int dK, int dH, double R2, int N) {
     if ((d % 2) == 0) {
         int degree = d / 2;
         if (degree <= 8) {
-            VEC in = SET_VEC((float)R2);
-            VEC out = nll_exact_pochhammer_vec(degree, in, 0.5f * (float)Nk);
-            return (double)out.values[0];
+            return (double)nll_exact_pochhammer_scalar_f32(degree, (float)R2, 0.5f * (float)Nk);
         } else {
-            DVEC in = SET_DVEC(R2);
-            DVEC out = nll_exact_pochhammer_dvec(degree, in, 0.5 * (double)Nk);
-            return out.values[0];
+            return nll_exact_pochhammer_scalar_f64(degree, R2, 0.5 * (double)Nk);
         }
     }
 
-    /* GBLS / odd d (e.g. d = 1) */
-    VEC in = SET_VEC((float)R2);
-    VEC out = nll_gbls_vec(in, 0.5f * (float)Nk);
-    return (double)out.values[0];
+    /* GBLS / BLS / odd d (e.g. d = 1) */
+    return (double)nll_gbls_scalar_f32((float)R2, 0.5f * (float)Nk);
 }
 
 static inline float lnFAP_fast_f32(int dK, int dH, float R2, int N) {
@@ -505,19 +519,13 @@ static inline float lnFAP_fast_f32(int dK, int dH, float R2, int N) {
     if ((d % 2) == 0) {
         int degree = d / 2;
         if (degree <= 8) {
-            VEC in = SET_VEC(R2);
-            VEC out = nll_exact_pochhammer_vec(degree, in, 0.5f * (float)Nk);
-            return out.values[0];
+            return nll_exact_pochhammer_scalar_f32(degree, R2, 0.5f * (float)Nk);
         } else {
-            DVEC in = SET_DVEC((double)R2);
-            DVEC out = nll_exact_pochhammer_dvec(degree, in, 0.5 * (double)Nk);
-            return (float)out.values[0];
+            return (float)nll_exact_pochhammer_scalar_f64(degree, (double)R2, 0.5 * (double)Nk);
         }
     }
 
-    VEC in = SET_VEC(R2);
-    VEC out = nll_gbls_vec(in, 0.5f * (float)Nk);
-    return out.values[0];
+    return nll_gbls_scalar_f32(R2, 0.5f * (float)Nk);
 }
 
 /* Fast batch converter for full spectrum arrays (used by AoV and GBLS) */
@@ -833,9 +841,33 @@ static inline VEC vecf_select_f(UVEC mask, VEC a, VEC b) {
 }
 
 static inline DVEC dvec_floor(DVEC x) {
-#if defined(__SSE4_1__) || defined(__AVX__) || defined(__AVX512F__) || defined(__aarch64__)
-    DVEC k = {0};
-    for (int i = 0; i < DVEC_LEN; ++i) k.values[i] = floor(x.values[i]);
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m512d d;
+    memcpy(&d, &x.data, sizeof(d));
+    d = _mm512_roundscale_pd(d, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+    DVEC k;
+    memcpy(&k.data, &d, sizeof(d));
+    return k;
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m256d d;
+    memcpy(&d, &x.data, sizeof(d));
+    d = _mm256_floor_pd(d);
+    DVEC k;
+    memcpy(&k.data, &d, sizeof(d));
+    return k;
+#elif (VEC_BYTES == 16) && defined(__SSE4_1__) && (defined(__x86_64__) || defined(__i386__))
+    __m128d d;
+    memcpy(&d, &x.data, sizeof(d));
+    d = _mm_floor_pd(d);
+    DVEC k;
+    memcpy(&k.data, &d, sizeof(d));
+    return k;
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float64x2_t d;
+    memcpy(&d, &x.data, sizeof(d));
+    d = vrndmq_f64(d);
+    DVEC k;
+    memcpy(&k.data, &d, sizeof(d));
     return k;
 #else
     /* Baseline SSE2 (no roundsd): int64_t truncation avoids libm calls for

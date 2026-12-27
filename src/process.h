@@ -15,9 +15,11 @@
 #include "utils/strings.h"
 #include "utils/trig.h"
 
-static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq) {
+static inline bool execute_nufft_sweep_range(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, uint32_t emit_core_begin,
+                                             uint32_t emit_core_end, uint32_t global_base) {
     if (!buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
     memset(buffer->power, 0, ((size_t)nfreq + 1U) * sizeof(float));
+    const sweep_observer_t *obs = params->sweepObserver;
 
     const bool corrected = (target_statistic(buffer, params) == STATISTIC_CORRECTED);
     const double n_eff = periodogram_wilkie_n_eff(buffer);
@@ -44,6 +46,9 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
     VEC *out_i = (VEC *)buffer->blockImag;
 
     for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        if (__builtin_expect(obs != NULL && obs->is_cancelled != NULL && obs->is_cancelled(obs->ctx), 0)) {
+            return false;
+        }
         const size_t rem_blocks = num_blocks - block_base;
         const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
         const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
@@ -122,8 +127,32 @@ static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, dou
                 for (uint32_t k = 0; k < count_v; ++k) dst[k] = acc[k].values[v];
             }
         }
+
+        if (__builtin_expect(obs != NULL && obs->on_block != NULL, 0)) {
+            float *tmp_nll = buffer->blockReal;
+            for (int v = 0; v < active_lanes; ++v) {
+                const uint32_t lane_base = base + (uint32_t)v * block_len;
+                if (lane_base >= nfreq) break;
+                uint32_t count_v = block_len;
+                if (lane_base + count_v > nfreq) count_v = nfreq - lane_base;
+                uint32_t lo = lane_base > emit_core_begin ? lane_base : emit_core_begin;
+                uint32_t hi = (lane_base + count_v) < emit_core_end ? (lane_base + count_v) : emit_core_end;
+                if (lo < hi) {
+                    uint32_t cnt = hi - lo;
+                    const float *src = buffer->power + lo;
+                    for (uint32_t k = 0; k < cnt; ++k) {
+                        tmp_nll[k] = (float)correct_ihs_res((double)src[k], params->nterms);
+                    }
+                    obs->on_block(obs->ctx, global_base + lo, cnt, tmp_nll);
+                }
+            }
+        }
     }
     return true;
+}
+
+static inline bool execute_nufft_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq) {
+    return execute_nufft_sweep_range(buffer, params, fmin, fstep, nfreq, 0U, nfreq, 0U);
 }
 
 // ======================== Peak Merge Utilities ========================
@@ -278,7 +307,8 @@ static inline void freq_slice_ihs_worker(void *data, long i, int thread_id) {
 
     // Run serial IHS sweep on this worker's frequency sub-range
     double slice_fmin = ctx->fmin + (double)work->freq_start * ctx->fstep;
-    if (!execute_nufft_sweep(buf, ctx->params, slice_fmin, ctx->fstep, work->slice_nfreq)) {
+    if (!execute_nufft_sweep_range(buf, ctx->params, slice_fmin, ctx->fstep, work->slice_nfreq, work->core_start - work->freq_start,
+                                   work->core_end - work->freq_start, work->freq_start)) {
         work->status = -1;
         buf->x = own_x;
         buf->y = own_y;
@@ -330,6 +360,9 @@ static inline bool execute_nufft_sweep_parallel(buffer_t *buffer, parameters *pa
                                                 int precision) {
     if (nfreq == 0) return true;
     int nthreads = (pool && params->buffers && params->nbuffers >= pool->n_threads) ? pool->n_threads : 1;
+    if (params->sweepObserver && params->sweepObserver->max_slices > 0U && (uint32_t)nthreads > params->sweepObserver->max_slices) {
+        nthreads = (int)params->sweepObserver->max_slices;
+    }
     uint32_t nworksets = (nthreads > 1) ? (uint32_t)nthreads : 1U;
     if (nworksets < 2U || nfreq < 2U * nworksets) {
         if (!execute_nufft_sweep(buffer, params, fmin, fstep, nfreq)) return false;
@@ -505,8 +538,9 @@ static inline void freq_slice_aov_worker(void *data, long i, int thread_id) {
     }
     work->power_direct = power_borrowed;
     aov_reference_t ref = {.ws = ctx->aov_ref_ws, .ymean = ctx->aov_ref_ymean, .yws = ctx->aov_ref_yws, .chi2_ref = ctx->aov_ref_chi2_ref};
-    int status = execute_aov_sweep(buf, params, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->threshold, ctx->df, ctx->write_spectrum && !defer_spectrum_emit,
-                                   need_worker_power, ctx->scan_peaks, ctx->precision, stringBuff, &ref);
+    int status = execute_aov_sweep_range(buf, params, slice_fmin, ctx->fstep, work->slice_nfreq, ctx->threshold, ctx->df,
+                                         ctx->write_spectrum && !defer_spectrum_emit, need_worker_power, ctx->scan_peaks, ctx->precision, stringBuff, &ref,
+                                         work->core_start - work->freq_start, work->core_end - work->freq_start, work->freq_start);
     if (status == 0 && defer_spectrum_emit) {
         bool is_bayes = (target_statistic(buf, params) == STATISTIC_BAYES);
         int n_eff = periodogram_effective_n(buf);
@@ -536,6 +570,9 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
                                               float threshold, double df, bool scan_peaks, bool write_spectrum, bool store_power, int precision) {
     if (nfreq == 0) return true;
     int nthreads = (pool && params->buffers && params->nbuffers >= pool->n_threads) ? pool->n_threads : 1;
+    if (params->sweepObserver && params->sweepObserver->max_slices > 0U && (uint32_t)nthreads > params->sweepObserver->max_slices) {
+        nthreads = (int)params->sweepObserver->max_slices;
+    }
     uint32_t nworksets = (nthreads > 1) ? (uint32_t)nthreads : 1U;
     if (nworksets < 2U || nfreq < 2U * nworksets) {
         char stringBuff[64];
@@ -555,6 +592,7 @@ static inline bool execute_aov_sweep_parallel(buffer_t *buffer, parameters *para
                 if (write_spectrum) appendFreq(freq, 0.0f, precision, params->outputPeriod, &buffer->spectrum, sb);
             }
         }
+        if (params->sweepObserver) aov_emit_zero_blocks(params->sweepObserver, 0U, nfreq, 0U);
         return true;
     }
 
@@ -696,6 +734,7 @@ typedef struct {
     double fstep;
     double df;
     uint32_t nfreq;
+    uint32_t emit_step;
     int precision;
     buffer_t *scratch;
     direct_grid_workset_t *worksets;
@@ -740,8 +779,6 @@ static inline int alloc_direct_scratch(buffer_t *scratch, const buffer_t *source
     scratch->y = source->y;
     scratch->dy = source->dy;
     scratch->wy = source->wy;
-    scratch->pidx = (size_t *)malloc(1024U * sizeof(size_t));
-    if (!scratch->pidx) return -1;
 
     size_t gb_elems = gb_scratch_elems((size_t)params->maxLen);
     scratch->buf = calloc(GB_SCRATCH_BUF_COUNT, sizeof(void *));
@@ -768,8 +805,10 @@ static inline int alloc_direct_scratch(buffer_t *scratch, const buffer_t *source
 }
 
 static inline void free_direct_scratch(buffer_t *scratch) {
-    free(scratch->pidx);
-    scratch->pidx = NULL;
+    if (!scratch->allocated) {
+        memset(scratch, 0, sizeof(*scratch));
+        return;
+    }
     free(scratch->rhAux);
     scratch->rhAux = NULL;
     scratch->rhAuxCap = 0U;
@@ -798,18 +837,52 @@ static inline void direct_grid_worker(void *data, long i, int thread_id) {
     direct_grid_context_t *ctx = (direct_grid_context_t *)data;
     direct_grid_workset_t *work = &ctx->worksets[i];
     buffer_t *scratch = &ctx->scratch[thread_id];
+    const sweep_observer_t *obs = ctx->params->sweepObserver;
     char stringBuff[64];
     scratch->peaks = work->peaks;
     scratch->nPeaks = 0U;
 
-    for (uint32_t idx = work->eval_begin; idx < work->eval_end; ++idx) {
-        double freq = ctx->fmin + ((double)idx * ctx->fstep);
-        float value = direct_grid_scan_value(scratch, ctx->params, ctx->eval_method, freq);
-        work->values[idx - work->eval_begin] = value;
-        if (idx >= work->core_begin && idx < work->core_end) {
-            ctx->buffer->power[idx] = value;
-            if (ctx->write_spectrum) {
-                appendFreq(freq, direct_grid_spectrum_value(value), ctx->precision, ctx->params->outputPeriod, &work->spectrum, stringBuff);
+    if (__builtin_expect(obs != NULL, 0)) {
+        uint32_t seg_begin = work->core_begin;
+        uint32_t seg_count = 0U;
+        const uint32_t emit_step = ctx->emit_step > 0U ? ctx->emit_step : (work->core_end - work->core_begin);
+        for (uint32_t idx = work->eval_begin; idx < work->eval_end; ++idx) {
+            if (obs->is_cancelled && obs->is_cancelled(obs->ctx)) {
+                if (seg_count > 0U && obs->on_block) {
+                    obs->on_block(obs->ctx, seg_begin, seg_count, ctx->buffer->power + seg_begin);
+                }
+                work->status = 1;
+                return;
+            }
+            double freq = ctx->fmin + ((double)idx * ctx->fstep);
+            float value = direct_grid_scan_value(scratch, ctx->params, ctx->eval_method, freq);
+            work->values[idx - work->eval_begin] = value;
+            if (idx >= work->core_begin && idx < work->core_end) {
+                ctx->buffer->power[idx] = value;
+                if (ctx->write_spectrum) {
+                    appendFreq(freq, direct_grid_spectrum_value(value), ctx->precision, ctx->params->outputPeriod, &work->spectrum, stringBuff);
+                }
+                ++seg_count;
+                if (seg_count >= emit_step && obs->on_block) {
+                    obs->on_block(obs->ctx, seg_begin, seg_count, ctx->buffer->power + seg_begin);
+                    seg_begin += seg_count;
+                    seg_count = 0U;
+                }
+            }
+        }
+        if (seg_count > 0U && obs->on_block) {
+            obs->on_block(obs->ctx, seg_begin, seg_count, ctx->buffer->power + seg_begin);
+        }
+    } else {
+        for (uint32_t idx = work->eval_begin; idx < work->eval_end; ++idx) {
+            double freq = ctx->fmin + ((double)idx * ctx->fstep);
+            float value = direct_grid_scan_value(scratch, ctx->params, ctx->eval_method, freq);
+            work->values[idx - work->eval_begin] = value;
+            if (idx >= work->core_begin && idx < work->core_end) {
+                ctx->buffer->power[idx] = value;
+                if (ctx->write_spectrum) {
+                    appendFreq(freq, direct_grid_spectrum_value(value), ctx->precision, ctx->params->outputPeriod, &work->spectrum, stringBuff);
+                }
             }
         }
     }
@@ -838,11 +911,107 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
                                        double fstep, uint32_t nfreq, float threshold, bool threshold_valid, double df, int precision, bool scan_peaks,
                                        bool write_spectrum) {
     if (!buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return false;
-    uint32_t chunk = direct_grid_chunk_size(buffer->n);
-    uint32_t nworksets = chunk > 0U ? (nfreq + chunk - 1U) / chunk : 0U;
-    if (nworksets == 0U) return true;
+    if (nfreq == 0U) {
+        buffer->nPeaks = 0U;
+        if (write_spectrum) sdsclear(buffer->spectrum);
+        return true;
+    }
     int nthreads = (direct_pool && direct_pool->n_threads > 1) ? direct_pool->n_threads : 1;
     if (nthreads < 1) nthreads = 1;
+
+    /* Zero-allocation serial fast path (all batch-mode workers and -j 1 runs):
+     * reuses caller's already-allocated NUMA-local buffer->buf / rhAux directly
+     * without per-file alloc_direct_scratch() or workset heap churn. */
+    const sweep_observer_t *obs = params->sweepObserver;
+    if (nthreads == 1 || nfreq < 8U) {
+        char stringBuff[64];
+        buffer->nPeaks = 0U;
+        if (write_spectrum) sdsclear(buffer->spectrum);
+        const bool eval_all = threshold_valid && mode_evaluates_all_local_peaks(params->mode);
+
+        if (__builtin_expect(obs != NULL, 0)) {
+            uint32_t emit_step = nfreq / 256U;
+            if (emit_step < 16U) emit_step = 16U;
+            if (emit_step > 256U) emit_step = 256U;
+            uint32_t seg_begin = 0U;
+            uint32_t seg_count = 0U;
+            for (uint32_t idx = 0U; idx < nfreq; ++idx) {
+                if (obs->is_cancelled && obs->is_cancelled(obs->ctx)) {
+                    if (seg_count > 0U && obs->on_block) {
+                        obs->on_block(obs->ctx, seg_begin, seg_count, buffer->power + seg_begin);
+                    }
+                    return false;
+                }
+                double freq = fmin + ((double)idx * fstep);
+                float value = direct_grid_scan_value(buffer, params, eval_method, freq);
+                buffer->power[idx] = value;
+                if (write_spectrum) {
+                    appendFreq(freq, direct_grid_spectrum_value(value), precision, params->outputPeriod, &buffer->spectrum, stringBuff);
+                }
+                ++seg_count;
+                if (seg_count >= emit_step && obs->on_block) {
+                    obs->on_block(obs->ctx, seg_begin, seg_count, buffer->power + seg_begin);
+                    seg_begin += seg_count;
+                    seg_count = 0U;
+                }
+                if (scan_peaks && idx >= 2U) {
+                    uint32_t mid = idx - 1U;
+                    float left = buffer->power[mid - 1U];
+                    float center = buffer->power[mid];
+                    float right = value;
+                    double mid_freq = fmin + ((double)mid * fstep);
+                    double peak_freq = mid_freq;
+                    float peak_magnitude = center;
+                    if (quadratic_peak_position(mid_freq, fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_magnitude) &&
+                        center > left && center > right && (center > threshold || eval_all)) {
+                        append_peak(buffer, params, peak_freq, peak_magnitude, df);
+                    }
+                }
+            }
+            if (seg_count > 0U && obs->on_block) {
+                obs->on_block(obs->ctx, seg_begin, seg_count, buffer->power + seg_begin);
+            }
+            return true;
+        }
+
+        for (uint32_t idx = 0U; idx < nfreq; ++idx) {
+            double freq = fmin + ((double)idx * fstep);
+            float value = direct_grid_scan_value(buffer, params, eval_method, freq);
+            buffer->power[idx] = value;
+            if (write_spectrum) {
+                appendFreq(freq, direct_grid_spectrum_value(value), precision, params->outputPeriod, &buffer->spectrum, stringBuff);
+            }
+            if (scan_peaks && idx >= 2U) {
+                uint32_t mid = idx - 1U;
+                float left = buffer->power[mid - 1U];
+                float center = buffer->power[mid];
+                float right = value;
+                double mid_freq = fmin + ((double)mid * fstep);
+                double peak_freq = mid_freq;
+                float peak_magnitude = center;
+                if (quadratic_peak_position(mid_freq, fstep, left, center, right, params->oversamplingFactor, &peak_freq, &peak_magnitude) && center > left &&
+                    center > right && (center > threshold || eval_all)) {
+                    append_peak(buffer, params, peak_freq, peak_magnitude, df);
+                }
+            }
+        }
+        return true;
+    }
+
+    uint32_t max_chunk = direct_grid_chunk_size(buffer->n);
+    uint32_t balanced = (nfreq >= (uint32_t)nthreads * 16U) ? ((nfreq + ((uint32_t)nthreads * 2U) - 1U) / ((uint32_t)nthreads * 2U))
+                                                            : ((nfreq + (uint32_t)nthreads - 1U) / (uint32_t)nthreads);
+    if (balanced < 2U) balanced = 2U;
+    uint32_t chunk = (balanced < max_chunk) ? balanced : max_chunk;
+    uint32_t nworksets = chunk > 0U ? (nfreq + chunk - 1U) / chunk : 0U;
+    if (nworksets == 0U) return true;
+
+    uint32_t emit_step = chunk;
+    if (__builtin_expect(obs != NULL, 0)) {
+        uint32_t target_step = nfreq / 256U;
+        if (target_step < 16U) target_step = 16U;
+        if (target_step < emit_step) emit_step = target_step;
+    }
 
     direct_grid_workset_t *worksets = calloc(nworksets, sizeof(*worksets));
     buffer_t *scratch = calloc((size_t)nthreads, sizeof(*scratch));
@@ -853,10 +1022,44 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
     }
 
     bool ok = true;
-    for (int t = 0; t < nthreads; ++t) {
-        if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) {
-            ok = false;
-            break;
+    const size_t need_gb = gb_scratch_elems((size_t)buffer->n);
+    const size_t need_rh = rhsort_scratch_capacity((size_t)buffer->n);
+    bool can_reuse = (params->buffers != NULL && params->nbuffers >= nthreads);
+    for (int t = 0; can_reuse && t < nthreads; ++t) {
+        buffer_t *pb = params->buffers[t];
+        if (!pb || !pb->buf || pb->gbBufElems < need_gb || !pb->rhAux || pb->rhAuxCap < need_rh) {
+            can_reuse = false;
+        }
+    }
+    if (can_reuse) {
+        for (int t = 0; t < nthreads; ++t) {
+            buffer_t *pb = params->buffers[t];
+            scratch[t].allocated = false;
+            scratch[t].len = buffer->len;
+            scratch[t].n = buffer->n;
+            scratch[t].terms = buffer->terms;
+            scratch[t].neff = buffer->neff;
+            scratch[t].amp_neff = buffer->amp_neff;
+            scratch[t].hasResolvedTargetConfig = buffer->hasResolvedTargetConfig;
+            scratch[t].resolvedUseAov = buffer->resolvedUseAov;
+            scratch[t].resolvedStatistic = buffer->resolvedStatistic;
+            scratch[t].magnitude = buffer->magnitude;
+            scratch[t].maxFreqCount = buffer->maxFreqCount;
+            scratch[t].x = buffer->x;
+            scratch[t].y = buffer->y;
+            scratch[t].dy = buffer->dy;
+            scratch[t].wy = buffer->wy;
+            scratch[t].buf = pb->buf;
+            scratch[t].gbBufElems = pb->gbBufElems;
+            scratch[t].rhAux = pb->rhAux;
+            scratch[t].rhAuxCap = pb->rhAuxCap;
+        }
+    } else {
+        for (int t = 0; t < nthreads; ++t) {
+            if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) {
+                ok = false;
+                break;
+            }
         }
     }
 
@@ -890,6 +1093,7 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
                                      .fstep = fstep,
                                      .df = df,
                                      .nfreq = nfreq,
+                                     .emit_step = emit_step,
                                      .precision = precision,
                                      .scratch = scratch,
                                      .worksets = worksets};

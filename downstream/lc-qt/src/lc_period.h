@@ -47,7 +47,7 @@ typedef struct {
     int pswf;             /* NuFFT backend: 43 (pswf43) or 21 (pswf21) */
     int nthreads;         /* worker threads; 0 = auto (all online CPUs) */
     double oversmoothing; /* default 0.2 -> gbAlpha (GBLS) AND blsMinRelWidth (BLS) */
-    int nbins;            /* default 10 -> blsWidthCount (BLS only) */
+    int nbins;            /* 0 = dense BLS (all widths), >0 = width count, <0 = default 10 */
     double peak_threshold;/* peak detection threshold in CLI units (default 8.0 -> 8*ln10 internally); 0 = use default 8.0 */
 } lc_periodogram_config_t;
 
@@ -59,6 +59,21 @@ typedef struct {
 
 #define LC_MAX_PEAKS 25
 
+/* Ref-counted zero-copy spectrum buffer shared between compute workers and GUI JIT plotter. */
+typedef struct lc_nll_buf lc_nll_buf_t;
+
+typedef struct {
+    uint32_t begin;
+    uint32_t count;
+} lc_block_range_t;
+
+LC_API void lc_nll_buf_retain(lc_nll_buf_t *buf);
+LC_API void lc_nll_buf_release(lc_nll_buf_t *buf);
+LC_API const float *lc_nll_buf_data(const lc_nll_buf_t *buf);
+LC_API uint32_t lc_nll_buf_nfreq(const lc_nll_buf_t *buf);
+LC_API double lc_nll_buf_fmin(const lc_nll_buf_t *buf);
+LC_API double lc_nll_buf_fstep(const lc_nll_buf_t *buf);
+
 typedef struct {
     uint32_t nfreq;
     double fmin;
@@ -66,9 +81,10 @@ typedef struct {
     float *nll; /* length nfreq; release with lc_periodogram_result_free */
     lc_peak_t peaks[LC_MAX_PEAKS]; /* detected peaks, sorted by NLL descending */
     int npeaks;
+    lc_nll_buf_t *_nll_owner; /* internal ref-counted backing buffer */
 } lc_periodogram_result_t;
 
-/* Opaque progress/cancellation handle (C11 atomics live inside the .c file). */
+/* Opaque progress/cancellation/JIT-stream handle (C11 atomics + mutex live inside the .c file). */
 typedef struct lc_progress lc_progress_t;
 
 LC_API lc_progress_t *lc_progress_create(void);
@@ -79,10 +95,20 @@ LC_API void lc_progress_request_cancel(lc_progress_t *p);
 LC_API void lc_progress_reset(lc_progress_t *p);
 
 /*
+ * Atomically drain newly completed disjoint frequency blocks since the previous call.
+ * If a live stream has been initialized, sets *generation_out and returns a retained
+ * reference in *buf_out (caller must call lc_nll_buf_release when non-NULL).
+ * Returns the number of block ranges written into blocks_out[0..max_blocks-1].
+ */
+LC_API uint32_t lc_progress_take_blocks(lc_progress_t *p, uint64_t *generation_out, lc_nll_buf_t **buf_out,
+                                        lc_block_range_t *blocks_out, uint32_t max_blocks);
+
+/*
  * Compute a periodogram spectrum for `data` according to `cfg`.
  * Blocking; intended to run on a worker thread.
- * Returns 0 on success, <0 on error, 1 if cancelled via `progress`.
- * On success, fills *out (caller frees with lc_periodogram_result_free).
+ * Returns 0 on success, <0 on error, 1 if cancelled via `progress` (in which case
+ * *out is still populated with the partial spectrum when available; caller must still
+ * call lc_periodogram_result_free).
  */
 LC_API int lc_compute_periodogram(const lc_data_t *data, const lc_periodogram_config_t *cfg, lc_periodogram_result_t *out, lc_progress_t *progress);
 

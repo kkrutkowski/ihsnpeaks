@@ -46,6 +46,8 @@ add_custom_command(
             -static -lm -o ${SCALING_GEN}
     COMMAND ${SCALING_GEN} ${SCALING_HEADER}
     DEPENDS ${UPSTREAM_SRC_DIR}/nufft/nufft1.c ${UPSTREAM_SRC_DIR}/nufft/scaling.c ${UPSTREAM_SRC_DIR}/nufft/nufft1.h
+            ${UPSTREAM_SRC_DIR}/utils/gb.h ${UPSTREAM_SRC_DIR}/utils/bls.h ${UPSTREAM_SRC_DIR}/utils/conv_scaling.h
+            ${UPSTREAM_SRC_DIR}/utils/conv_scaling_generic.h
     COMMENT "Generating scaling.h via scaling_gen"
     VERBATIM
 )

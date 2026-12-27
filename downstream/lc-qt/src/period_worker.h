@@ -29,7 +29,7 @@ public slots:
 
 signals:
     void finished(double fmin, double fstep, QVector<float> nll, QVector<QPair<double, float>> peaks);
-    void cancelled();
+    void cancelled(double fmin, double fstep, QVector<float> partialNll);
     void failed(QString msg);
 
 private:

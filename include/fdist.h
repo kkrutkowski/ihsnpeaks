@@ -858,12 +858,59 @@ double logfdtrc(long double x, int ia, int ib) {
 }
 
 // Include the expected uncertainty of the expected value
+// Fast exact evaluation of -ln(I_{1/(1+R)}(p, p)) where p = N - 1.5,
+// using symmetric incomplete beta Lentz continued fraction in log space.
 double get_z(double R, int N) {
-    double result = -1.0 * logfdtrc(R, (2 * N) - 3, (2 * N) - 3);
-    if (result < 0.0) {
-        result = 0.0;
+    if (!(R > 0.0) || !isfinite(R) || N < 2) {
+        return 0.0;
     }
-    return result;
+    const double p = (double)N - 1.5;
+    const double w = 1.0 / (1.0 + R);
+    if (w >= 1.0) return 0.0;
+    if (w <= 0.0) return INFINITY;
+    if (fabs(w - 0.5) < 1.0e-15) return 0.69314718055994530942;
+
+    const int upper = (w > 0.5);
+    const double x = upper ? (1.0 - w) : w;
+    const double ln_beta = (2.0 * lgamma(p)) - lgamma(2.0 * p);
+    const double ln_front = (p * (log(x) + log1p(-x))) - log(p) - ln_beta;
+
+    double f = 1.0;
+    double c = 1.0;
+    double d_cf = 1.0 - ((2.0 * p) * x / (p + 1.0));
+    if (fabs(d_cf) < 1.0e-30) d_cf = 1.0e-30;
+    d_cf = 1.0 / d_cf;
+    f *= d_cf;
+
+    for (int m = 1; m <= 200; ++m) {
+        double dm = (double)m;
+        double num_even = (dm * (p - dm) * x) / ((p + (2.0 * dm) - 1.0) * (p + (2.0 * dm)));
+        d_cf = 1.0 + (num_even * d_cf);
+        if (fabs(d_cf) < 1.0e-30) d_cf = 1.0e-30;
+        c = 1.0 + (num_even / c);
+        if (fabs(c) < 1.0e-30) c = 1.0e-30;
+        d_cf = 1.0 / d_cf;
+        f *= c * d_cf;
+
+        double num_odd = -((p + dm) * ((2.0 * p) + dm) * x) / ((p + (2.0 * dm)) * (p + (2.0 * dm) + 1.0));
+        d_cf = 1.0 + (num_odd * d_cf);
+        if (fabs(d_cf) < 1.0e-30) d_cf = 1.0e-30;
+        c = 1.0 + (num_odd / c);
+        if (fabs(c) < 1.0e-30) c = 1.0e-30;
+        d_cf = 1.0 / d_cf;
+        double delta = c * d_cf;
+        f *= delta;
+        if (fabs(delta - 1.0) < 1.0e-14) break;
+    }
+
+    double ln_Ix = ln_front + log(f);
+    if (!upper) {
+        double res = -ln_Ix;
+        return (res > 0.0 && isfinite(res)) ? res : 0.0;
+    }
+    double Ix = exp(ln_Ix);
+    double res = (Ix >= 1.0) ? 0.0 : -log1p(-Ix);
+    return (res > 0.0 && isfinite(res)) ? res : 0.0;
 }
 
 // A broken approximation of z(R, N) using Stirling's formula for the Beta function

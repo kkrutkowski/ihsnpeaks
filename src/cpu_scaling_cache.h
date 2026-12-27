@@ -95,6 +95,10 @@ static inline bool cpu_scaling_load_variant(const char *variant_name, nufft1_sca
             has_conv = true;
         else if (strcmp(k, "bls_multi_strat") == 0 && conv_parse_bucket_csv(v, ctmp.bls_multi_strat, BLS_MULTI_STRAT_COUNT))
             has_conv = true;
+        else if (strcmp(k, "unpack_val_strat") == 0 && conv_parse_bucket_csv(v, ctmp.unpack_val_strat, KV_UNPACK_VAL_STRAT_COUNT))
+            has_conv = true;
+        else if (strcmp(k, "unpack_idx_strat") == 0 && conv_parse_bucket_csv(v, ctmp.unpack_idx_strat, KV_UNPACK_IDX_STRAT_COUNT))
+            has_conv = true;
     }
     fclose(fp);
     if (found && out) *out = tmp;
@@ -194,6 +198,10 @@ static inline bool cpu_scaling_cache_load(cpu_scaling_cache_t *cache) {
             c->valid = 1U;
         else if (strcmp(k, "bls_multi_strat") == 0 && conv_parse_bucket_csv(v, c->bls_multi_strat, BLS_MULTI_STRAT_COUNT))
             c->valid = 1U;
+        else if (strcmp(k, "unpack_val_strat") == 0 && conv_parse_bucket_csv(v, c->unpack_val_strat, KV_UNPACK_VAL_STRAT_COUNT))
+            c->valid = 1U;
+        else if (strcmp(k, "unpack_idx_strat") == 0 && conv_parse_bucket_csv(v, c->unpack_idx_strat, KV_UNPACK_IDX_STRAT_COUNT))
+            c->valid = 1U;
     }
     fclose(fp);
     return true;
@@ -266,6 +274,10 @@ static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, 
             fprintf(fp, "bls_single_strat=%s\n", csv);
             conv_format_bucket_csv(c->bls_multi_strat, csv, sizeof(csv));
             fprintf(fp, "bls_multi_strat=%s\n", csv);
+            conv_format_bucket_csv(c->unpack_val_strat, csv, sizeof(csv));
+            fprintf(fp, "unpack_val_strat=%s\n", csv);
+            conv_format_bucket_csv(c->unpack_idx_strat, csv, sizeof(csv));
+            fprintf(fp, "unpack_idx_strat=%s\n", csv);
         }
         fprintf(fp, "\n");
     }

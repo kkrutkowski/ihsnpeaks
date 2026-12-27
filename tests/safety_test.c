@@ -60,16 +60,20 @@ static void test_phase_key_10(void) {
 
 static void test_gbls_prewhiten_large_n(void) {
     const uint32_t n = 70000U;
+    const size_t gb_elems = gb_scratch_elems(n);
+    const size_t rh_cap = rhsort_scratch_capacity(n);
     buffer_t buf = {0};
     buf.n = n;
     buf.len = n;
+    buf.gbBufElems = gb_elems;
+    buf.rhAuxCap = rh_cap;
     buf.x = (double *)aligned_alloc(64, ((size_t)n * sizeof(double) + 63U) & ~(size_t)63U);
     buf.y = (float *)aligned_alloc(64, ((size_t)n * sizeof(float) + 63U) & ~(size_t)63U);
-    buf.pidx = (size_t *)malloc(1024U * sizeof(size_t));
+    buf.rhAux = (uint64_t *)aligned_alloc(64, ((rh_cap * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
     buf.buf = (void **)calloc(GB_SCRATCH_BUF_COUNT, sizeof(void *));
-    assert(buf.x && buf.y && buf.pidx && buf.buf);
+    assert(buf.x && buf.y && buf.rhAux && buf.buf);
     for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) {
-        buf.buf[i] = aligned_alloc(64, ((size_t)n * sizeof(uint64_t) + 63U) & ~(size_t)63U);
+        buf.buf[i] = aligned_alloc(64, ((gb_elems * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
         assert(buf.buf[i]);
     }
 
@@ -80,7 +84,7 @@ static void test_gbls_prewhiten_large_n(void) {
     }
 
     float amp = 0.0f, ll = 0.0f;
-    float r2 = get_r2(&buf, freq, &amp, true, 0.05f, 4.0, NORM_L2, &ll);
+    float r2 = get_r2(&buf, freq, &amp, true, 0.05f, 4.0, NORM_L2, SORT_MODE_AUTO, &ll);
     CHECK(r2 > 0.95f, "expected R2 > 0.95 for pure sine, got %.4f", r2);
 
     double rms_lo = 0.0, rms_hi = 0.0;
@@ -94,7 +98,7 @@ static void test_gbls_prewhiten_large_n(void) {
 
     for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) free(buf.buf[i]);
     free(buf.buf);
-    free(buf.pidx);
+    free(buf.rhAux);
     free(buf.x);
     free(buf.y);
 }
@@ -110,10 +114,9 @@ static void test_gbls_l1_and_bls_large_n(void) {
     buf.rhAuxCap = rh_cap;
     buf.x = (double *)aligned_alloc(64, ((size_t)n * sizeof(double) + 63U) & ~(size_t)63U);
     buf.y = (float *)aligned_alloc(64, ((size_t)n * sizeof(float) + 63U) & ~(size_t)63U);
-    buf.pidx = (size_t *)malloc(1024U * sizeof(size_t));
     buf.rhAux = (uint64_t *)aligned_alloc(64, ((rh_cap * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
     buf.buf = (void **)calloc(GB_SCRATCH_BUF_COUNT, sizeof(void *));
-    assert(buf.x && buf.y && buf.pidx && buf.rhAux && buf.buf);
+    assert(buf.x && buf.y && buf.rhAux && buf.buf);
     for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) {
         buf.buf[i] = aligned_alloc(64, ((gb_elems * sizeof(uint64_t)) + 63U) & ~(size_t)63U);
         assert(buf.buf[i]);
@@ -126,7 +129,7 @@ static void test_gbls_l1_and_bls_large_n(void) {
         buf.y[i] = (float)sin(2.0 * M_PI * freq * buf.x[i]);
     }
     float amp = 0.0f, ll = 0.0f;
-    float r1 = get_r2_ex(&buf, freq, &amp, true, 0.05f, 4.0, NORM_L1, SORT_MODE_RHSORT_16, &ll);
+    float r1 = get_r2(&buf, freq, &amp, true, 0.05f, 4.0, NORM_L1, SORT_MODE_RHSORT_16, &ll);
     CHECK(r1 > 0.90f, "expected GBLS L1 R1 > 0.90 at N=70000, got %.4f", r1);
     double rms_lo = 0.0, rms_hi = 0.0;
     uint32_t cnt_hi = n - 65536U;
@@ -164,7 +167,6 @@ static void test_gbls_l1_and_bls_large_n(void) {
     for (int i = 0; i < GB_SCRATCH_BUF_COUNT; ++i) free(buf.buf[i]);
     free(buf.buf);
     free(buf.rhAux);
-    free(buf.pidx);
     free(buf.x);
     free(buf.y);
 }

@@ -235,7 +235,6 @@ typedef struct {
     float* dy;
     float* wy;
 
-    size_t* pidx;  // phase indices for counting sort (kept for legacy callers)
     uint64_t* rhAux;
     size_t rhAuxCap;
     size_t gbBufElems;
@@ -329,6 +328,13 @@ typedef union {
     } parts;
 } kvpair;
 
+typedef struct {
+    void* ctx;
+    bool (*is_cancelled)(void* ctx);
+    void (*on_block)(void* ctx, uint32_t begin, uint32_t count, const float* values);
+    uint32_t max_slices; /* 0 = pool->n_threads; >0 caps NuFFT parallel slices */
+} sweep_observer_t;
+
 // Define the target struct to hold file path and
 typedef struct {
     char* path;   // resolved path used to open the photometry file (prefix applied)
@@ -407,6 +413,7 @@ typedef struct {
 
     buffer_t** buffers;
     int nbuffers;
+    const sweep_observer_t* sweepObserver;
 } parameters;
 
 static inline double elapsed_seconds_since(const struct timespec* start) {

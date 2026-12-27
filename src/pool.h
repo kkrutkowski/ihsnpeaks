@@ -82,7 +82,7 @@ static inline int batch_domain_cache_worker_cap(const topo_config_t* topo, int p
     if (!topo || !params || pool_idx < 0 || pool_idx >= topo->num_pools) return 1;
     const l3_domain_t* dom = &topo->domains[pool_idx];
     int max_pus = dom->num_pus > 0 ? dom->num_pus : 1;
-    if (params->jobs > 0) return max_pus;
+    if (params->jobs > 0 || mode_uses_direct_eval_grid(params->mode)) return max_pus;
 
     size_t dom_cache = topo_domain_cache_bytes(topo, pool_idx);
     if (dom_cache == 0U || dom->num_cores <= 0 || params->avgLen == 0U) return max_pus;

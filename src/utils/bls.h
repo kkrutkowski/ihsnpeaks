@@ -34,39 +34,6 @@ typedef struct {
 } bls_width_best_t;
 
 #ifndef IHSNPEAKS_CONV_KERNELS_ONLY
-/* Legacy BLS running-sum helpers kept for downstream/lc-qt compatibility. */
-typedef struct {
-    double y;
-    double y2;
-} bls_sums_t;
-
-static inline void bls_add_index(const buffer_t* buffer, uint32_t idx, double sign, bls_sums_t* sums) {
-    double y = (double)buffer->y[idx];
-    sums->y += sign * y;
-    sums->y2 += sign * y * y;
-}
-
-static inline void bls_add_sorted(const buffer_t* buffer, const uint64_t* sorted, int pos, double sign, bls_sums_t* sums) {
-    int n = (int)buffer->n;
-    if (pos >= n) pos %= n;
-    if (pos < 0) pos = wrapidx(pos, n);
-    bls_add_index(buffer, phase_unpack_index(sorted[pos]), sign, sums);
-}
-
-static inline double bls_relative_width_at(const parameters* params, int idx) {
-    double min_width = params->blsMinRelWidth > 0.0 ? params->blsMinRelWidth : 0.01;
-    double max_width = params->blsMaxRelWidth > 0.0 ? params->blsMaxRelWidth : 0.5;
-    int count = params->blsWidthCount > 0 ? params->blsWidthCount : 10;
-    if (max_width < min_width) {
-        double tmp = min_width;
-        min_width = max_width;
-        max_width = tmp;
-    }
-    if (count <= 1 || min_width == max_width) return min_width;
-    double t = (double)idx / (double)(count - 1);
-    return exp(log(min_width) + (log(max_width) - log(min_width)) * t);
-}
-
 static inline float bls_float_value(double value) {
     if (!double_is_finite_bits(value) || value <= 0.0) return 0.0f;
     if (value > (double)FLT_MAX) return FLT_MAX;
@@ -99,8 +66,7 @@ static inline void bls_width_bounds(const parameters* params, int n, int* out_w_
 /* Strategy 0: Branch-free circular-extended scalar sliding window. */
 static inline bls_width_best_t bls_single_scalar(const double* y_ext, int n, int W, double mean_w) {
     bls_width_best_t best = {.max_dev = -1.0, .best_in_y = 0.0, .best_start = -1};
-    double in_y = 0.0;
-    for (int j = 0; j < W; ++j) in_y += y_ext[j];
+    double in_y = gb_sum_dvec(y_ext, W);
     double d0 = fabs(in_y - mean_w);
     best.max_dev = d0;
     best.best_in_y = in_y;
@@ -172,8 +138,7 @@ static inline bls_width_best_t bls_single_prefix(const double* y_ext, double* Py
 /* Strategy 2 (single-width): Direct intra-register SIMD scan recurrence. */
 static inline bls_width_best_t bls_single_intrareg(const double* y_ext, int n, int W, double mean_w) {
     bls_width_best_t best = {.max_dev = -1.0, .best_in_y = 0.0, .best_start = -1};
-    double sum0 = 0.0;
-    for (int j = 0; j < W; ++j) sum0 += y_ext[j];
+    double sum0 = gb_sum_dvec(y_ext, W);
     best.max_dev = fabs(sum0 - mean_w);
     best.best_in_y = sum0;
     best.best_start = 0;
@@ -226,18 +191,14 @@ static inline bls_width_best_t bls_single_chunked(const double* y_ext, int n, in
 
     bls_width_best_t best = {.max_dev = -1.0, .best_in_y = 0.0, .best_start = -1};
     DVEC carry;
-    double s0 = 0.0;
-    for (int j = 0; j < W; ++j) s0 += y_ext[j];
+    double s0 = gb_sum_dvec(y_ext, W);
     carry.values[0] = s0;
     best.max_dev = fabs(s0 - mean_w);
     best.best_in_y = s0;
     best.best_start = 0;
 
     for (int c = 1; c < V; ++c) {
-        int base = c * C;
-        double sc = 0.0;
-        for (int j = 0; j < W; ++j) sc += y_ext[base + j];
-        carry.values[c] = sc;
+        carry.values[c] = gb_sum_dvec(y_ext + (c * C), W);
     }
 
     const DVEC vmean = SET_DVEC(mean_w);
@@ -481,55 +442,537 @@ static inline bls_overall_best_t bls_multi_scan_tiled(const double* Py, int n, c
     return ov;
 }
 
+/* ========================================================================= */
+/* Centered Prefix Sum & Branchless Two-Stage / Dense Shift-Register BLS     */
+/* ========================================================================= */
+
+/*
+ * Fused packed-kvpair -> centered double exclusive prefix sum with circular
+ * wrap extension Py[0 .. n + ext_len]. Eliminates the intermediate y_ext buffer
+ * and circular memcpy (~2.4x less memory traffic under SMT).
+ */
+static inline void bls_unpack_centered_prefix(const uint64_t* restrict sorted, double* restrict Py, int n, int ext_len, double mean_y) {
+    Py[0] = 0.0;
+    const DVEC vmean = SET_DVEC(mean_y);
+    DVEC carry = SET_DVEC(0.0);
+    int i = 0;
+
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__)) && defined(__BYTE_ORDER__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const __m512i vperm16 = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    __m512d vm512, vc512;
+    memcpy(&vm512, &vmean.data, sizeof(vm512));
+    vc512 = _mm512_setzero_pd();
+    for (; i + 16 <= n; i += 16) {
+        __m512 a = _mm512_loadu_ps((const float*)(sorted + i));
+        __m512 b = _mm512_loadu_ps((const float*)(sorted + i + 8));
+        __m512 yf = _mm512_permutex2var_ps(a, vperm16, b);
+
+        __m512d d0m = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(yf)), vm512);
+        DVEC d0;
+        memcpy(&d0.data, &d0m, sizeof(d0m));
+        DVEC s0 = dvec_scan_inclusive(d0);
+        __m512d s0m;
+        memcpy(&s0m, &s0.data, sizeof(s0m));
+        _mm512_storeu_pd(Py + i + 1, _mm512_add_pd(s0m, vc512));
+        vc512 = _mm512_add_pd(vc512, _mm512_permutexvar_pd(_mm512_set1_epi64(7), s0m));
+
+        __m512d d1m = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(yf, 1)), vm512);
+        DVEC d1;
+        memcpy(&d1.data, &d1m, sizeof(d1m));
+        DVEC s1 = dvec_scan_inclusive(d1);
+        __m512d s1m;
+        memcpy(&s1m, &s1.data, sizeof(s1m));
+        _mm512_storeu_pd(Py + i + 9, _mm512_add_pd(s1m, vc512));
+        vc512 = _mm512_add_pd(vc512, _mm512_permutexvar_pd(_mm512_set1_epi64(7), s1m));
+    }
+    memcpy(&carry.data, &vc512, sizeof(vc512));
+#endif
+    for (; i + DVEC_LEN <= n; i += DVEC_LEN) {
+        DVEC yd = kv_load_val_dvec(sorted + i);
+        DVEC s = dvec_scan_inclusive((DVEC){.data = yd.data - vmean.data});
+        dvec_storeu(Py + i + 1, (DVEC){.data = s.data + carry.data});
+        carry.data = carry.data + dvec_broadcast_last(s).data;
+    }
+
+    double sc = carry.values[0];
+    for (; i < n; ++i) {
+        uint32_t u = (uint32_t)(sorted[i] >> 32U);
+        float fv;
+        memcpy(&fv, &u, sizeof(fv));
+        sc += (double)fv - mean_y;
+        Py[i + 1] = sc;
+    }
+
+    /* Circular wrap extension: Py[n + k] = Py[n] + Py[k] for k = 1 .. ext_len.
+     * SIMD loop runs strictly while k + DVEC_LEN <= n (no self-overlap); scalar
+     * tail handles remaining entries including tiny n < ext_len wrap-around. */
+    const int vec_lim = (ext_len < n) ? ext_len : n;
+    const DVEC base = SET_DVEC(sc);
+    int k = 1;
+    for (; k + DVEC_LEN <= vec_lim + 1; k += DVEC_LEN) {
+        DVEC v = dvec_loadu(Py + k);
+        dvec_storeu(Py + n + k, (DVEC){.data = base.data + v.data});
+    }
+    for (; k <= ext_len; ++k) {
+        Py[n + k] = sc + Py[k];
+    }
+}
+
+/* Build centered prefix sum Py[0 .. n + ext_len] from an existing double array y_in[0..n-1]. */
+static inline void bls_build_centered_prefix_from_double(const double* restrict y_in, double* restrict Py, int n, int ext_len, double mean_y) {
+    Py[0] = 0.0;
+    const DVEC vmean = SET_DVEC(mean_y);
+    DVEC carry = SET_DVEC(0.0);
+    int i = 0;
+    for (; i + DVEC_LEN <= n; i += DVEC_LEN) {
+        DVEC yd = dvec_loadu(y_in + i);
+        DVEC s = dvec_scan_inclusive((DVEC){.data = yd.data - vmean.data});
+        dvec_storeu(Py + i + 1, (DVEC){.data = s.data + carry.data});
+        carry.data = carry.data + dvec_broadcast_last(s).data;
+    }
+    double sc = carry.values[0];
+    for (; i < n; ++i) {
+        sc += y_in[i] - mean_y;
+        Py[i + 1] = sc;
+    }
+    const int vec_lim = (ext_len < n) ? ext_len : n;
+    const DVEC base = SET_DVEC(sc);
+    int k = 1;
+    for (; k + DVEC_LEN <= vec_lim + 1; k += DVEC_LEN) {
+        DVEC v = dvec_loadu(Py + k);
+        dvec_storeu(Py + n + k, (DVEC){.data = base.data + v.data});
+    }
+    for (; k <= ext_len; ++k) {
+        Py[n + k] = sc + Py[k];
+    }
+}
+
+/* Cold path: locate exact first best_start achieving target_dev (SIMD early-exit, scalar fallback). */
+static inline int bls_locate_start_centered(const double* restrict Py, int n, int W, double* out_signed) {
+    double best_dev = -1.0;
+    double best_sgn = 0.0;
+    int best_s = 0;
+    for (int s = 0; s < n; ++s) {
+        double d = Py[s + W] - Py[s];
+        double a = fabs(d);
+        if (a > best_dev) {
+            best_dev = a;
+            best_sgn = d;
+            best_s = s;
+        }
+    }
+    *out_signed = best_sgn;
+    return best_s;
+}
+
+static inline int bls_locate_start_centered_target(const double* restrict Py, int n, int W, double target_dev, double* out_signed) {
+    int s = 0;
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    const __m512i absmask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+    const __m512d v_tgt = _mm512_set1_pd(target_dev);
+    for (; s + 8 <= n; s += 8) {
+        __m512d diff = _mm512_sub_pd(_mm512_loadu_pd(Py + s + W), _mm512_loadu_pd(Py + s));
+        __m512d dev = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(diff), absmask));
+        __mmask8 m = _mm512_cmp_pd_mask(dev, v_tgt, _CMP_GE_OQ);
+        if (m) {
+            int idx = s + __builtin_ctz((unsigned)m);
+            *out_signed = Py[idx + W] - Py[idx];
+            return idx;
+        }
+    }
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    const __m256d signmask = _mm256_set1_pd(-0.0);
+    const __m256d v_tgt = _mm256_set1_pd(target_dev);
+    for (; s + 4 <= n; s += 4) {
+        __m256d diff = _mm256_sub_pd(_mm256_loadu_pd(Py + s + W), _mm256_loadu_pd(Py + s));
+        __m256d dev = _mm256_andnot_pd(signmask, diff);
+        int m = _mm256_movemask_pd(_mm256_cmp_pd(dev, v_tgt, _CMP_GE_OQ));
+        if (m) {
+            int idx = s + __builtin_ctz((unsigned)m);
+            *out_signed = Py[idx + W] - Py[idx];
+            return idx;
+        }
+    }
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    const __m128d signmask = _mm_set1_pd(-0.0);
+    const __m128d v_tgt = _mm_set1_pd(target_dev);
+    for (; s + 2 <= n; s += 2) {
+        __m128d diff = _mm_sub_pd(_mm_loadu_pd(Py + s + W), _mm_loadu_pd(Py + s));
+        __m128d dev = _mm_andnot_pd(signmask, diff);
+        int m = _mm_movemask_pd(_mm_cmpge_pd(dev, v_tgt));
+        if (m) {
+            int idx = s + __builtin_ctz((unsigned)m);
+            *out_signed = Py[idx + W] - Py[idx];
+            return idx;
+        }
+    }
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    const float64x2_t v_tgt = vdupq_n_f64(target_dev);
+    for (; s + 2 <= n; s += 2) {
+        float64x2_t diff = vsubq_f64(vld1q_f64(Py + s + W), vld1q_f64(Py + s));
+        uint64x2_t ge = vcgeq_f64(vabsq_f64(diff), v_tgt);
+        if (vgetq_lane_u64(ge, 0)) {
+            *out_signed = Py[s + W] - Py[s];
+            return s;
+        }
+        if (vgetq_lane_u64(ge, 1)) {
+            *out_signed = Py[s + 1 + W] - Py[s + 1];
+            return s + 1;
+        }
+    }
+#endif
+    for (; s < n; ++s) {
+        double d = Py[s + W] - Py[s];
+        if (fabs(d) >= target_dev) {
+            *out_signed = d;
+            return s;
+        }
+    }
+    return bls_locate_start_centered(Py, n, W, out_signed);
+}
+
+/* Branchless 2x-unrolled max |Py[s + W] - Py[s]| over centered Py. */
+static inline double bls_maxdev_centered_u2(const double* restrict Py, int n, int W) {
+    DVEC mx0 = SET_DVEC(-1.0);
+    DVEC mx1 = SET_DVEC(-1.0);
+    int s = 0;
+    for (; s + (2 * DVEC_LEN) <= n; s += 2 * DVEC_LEN) {
+        DVEC d0 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + W).data - dvec_loadu(Py + s).data});
+        DVEC d1 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + DVEC_LEN + W).data - dvec_loadu(Py + s + DVEC_LEN).data});
+        mx0 = dvec_max(mx0, d0);
+        mx1 = dvec_max(mx1, d1);
+    }
+    for (; s + DVEC_LEN <= n; s += DVEC_LEN) {
+        DVEC d0 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + W).data - dvec_loadu(Py + s).data});
+        mx0 = dvec_max(mx0, d0);
+    }
+    double m = dvec_hmax(dvec_max(mx0, mx1));
+    for (; s < n; ++s) {
+        double a = fabs(Py[s + W] - Py[s]);
+        if (a > m) m = a;
+    }
+    return m;
+}
+
+/* Deferred tracking: record only (best_score, best_max_dev, best_width) during width scans,
+ * and resolve best_start / best_in_y ONCE at the end via SIMD bls_locate_start_centered_target(). */
+static inline void bls_track_best_width(bls_overall_best_t* ov, double* best_dev_out, int n, int W, double max_dev) {
+    if (!(max_dev >= 0.0)) return;
+    double denom = (double)W * (double)(n - W);
+    if (!(denom > 0.0)) return;
+    double explained = (max_dev * max_dev) * ((double)n / denom);
+    if (double_is_finite_bits(explained) && explained > ov->best_score) {
+        ov->best_score = explained;
+        ov->best_width = W;
+        *best_dev_out = max_dev;
+    }
+}
+
+static inline void bls_finalize_centered_best(bls_overall_best_t* ov, const double* restrict Py, int n, double best_dev, double mean_y) {
+    if (ov->best_width <= 0 || !(ov->best_score >= 0.0)) return;
+    double sgn = 0.0;
+    ov->best_start = bls_locate_start_centered_target(Py, n, ov->best_width, best_dev, &sgn);
+    ov->best_in_y = sgn + (mean_y * (double)ov->best_width);
+}
+
+static inline void bls_commit_width_if_better(bls_overall_best_t* ov, const double* restrict Py, int n, int W, double max_dev, double mean_y) {
+    double best_dev = -1.0;
+    bls_track_best_width(ov, &best_dev, n, W, max_dev);
+    if (best_dev >= 0.0) {
+        bls_finalize_centered_best(ov, Py, n, best_dev, mean_y);
+    }
+}
+
+/* Multi-width Strategy 0 (centered): branchless two-stage 2x-unrolled flat scan. */
+static inline bls_overall_best_t bls_multi_scan_flat_centered(const double* restrict Py, int n, const int* widths, int num_widths, double total_y) {
+    bls_overall_best_t ov = {.best_score = -1.0, .best_in_y = 0.0, .best_start = -1, .best_width = 0};
+    double best_dev = -1.0;
+    for (int wi = 0; wi < num_widths; ++wi) {
+        int W = widths[wi];
+        double md = bls_maxdev_centered_u2(Py, n, W);
+        bls_track_best_width(&ov, &best_dev, n, W, md);
+    }
+    bls_finalize_centered_best(&ov, Py, n, best_dev, total_y / (double)n);
+    return ov;
+}
+
+/* Multi-width Strategy 1 (centered): branchless outer-tiled scan keeping Py[t0..t0+TILE] L1D-hot across widths. */
+static inline bls_overall_best_t bls_multi_scan_tiled_centered(const double* restrict Py, int n, const int* widths, int num_widths, double total_y) {
+    bls_overall_best_t ov = {.best_score = -1.0, .best_in_y = 0.0, .best_start = -1, .best_width = 0};
+    double best_dev = -1.0;
+    const int TILE = 1024;
+    enum { WBATCH = 32 };
+
+    for (int wb = 0; wb < num_widths; wb += WBATCH) {
+        int K = num_widths - wb;
+        if (K > WBATCH) K = WBATCH;
+        DVEC mxv[WBATCH];
+        double mxs[WBATCH];
+        for (int k = 0; k < K; ++k) {
+            mxv[k] = SET_DVEC(-1.0);
+            mxs[k] = -1.0;
+        }
+
+        for (int t0 = 0; t0 < n; t0 += TILE) {
+            int t_end = t0 + TILE;
+            if (t_end > n) t_end = n;
+            const int step2 = 2 * DVEC_LEN;
+            int vec2_end = t0 + (((t_end - t0) / step2) * step2);
+            int vec_end = vec2_end;
+            if (vec_end + DVEC_LEN <= t_end) vec_end += DVEC_LEN;
+
+            for (int k = 0; k < K; ++k) {
+                int W = widths[wb + k];
+                DVEC m0 = mxv[k];
+                DVEC m1 = SET_DVEC(-1.0);
+                int s = t0;
+                for (; s < vec2_end; s += step2) {
+                    DVEC d0 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + W).data - dvec_loadu(Py + s).data});
+                    DVEC d1 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + DVEC_LEN + W).data - dvec_loadu(Py + s + DVEC_LEN).data});
+                    m0 = dvec_max(m0, d0);
+                    m1 = dvec_max(m1, d1);
+                }
+                if (s < vec_end) {
+                    DVEC d0 = dvec_abs((DVEC){.data = dvec_loadu(Py + s + W).data - dvec_loadu(Py + s).data});
+                    m0 = dvec_max(m0, d0);
+                    s += DVEC_LEN;
+                }
+                mxv[k] = dvec_max(m0, m1);
+
+                double ms = mxs[k];
+                for (; s < t_end; ++s) {
+                    double a = fabs(Py[s + W] - Py[s]);
+                    if (a > ms) ms = a;
+                }
+                mxs[k] = ms;
+            }
+        }
+
+        for (int k = 0; k < K; ++k) {
+            double md = dvec_hmax(mxv[k]);
+            if (mxs[k] > md) md = mxs[k];
+            bls_track_best_width(&ov, &best_dev, n, widths[wb + k], md);
+        }
+    }
+    bls_finalize_centered_best(&ov, Py, n, best_dev, total_y / (double)n);
+    return ov;
+}
+
+/*
+ * Dedicated shift-register scanner for dense all-width BLS (bls[a,b,0]):
+ * processes DVEC_LEN consecutive widths simultaneously with only 2 loads per
+ * DVEC_LEN x DVEC_LEN (s, W) pairs via in-register vector shifts, completely
+ * branch-free until the single final winning width is resolved.
+ * Requires centered Py extended through n + w_max + DVEC_LEN.
+ */
+static inline bls_overall_best_t bls_dense_scan_centered(const double* restrict Py, int n, int w_min, int w_max, double total_y) {
+    bls_overall_best_t ov = {.best_score = -1.0, .best_in_y = 0.0, .best_start = -1, .best_width = 0};
+    double best_dev = -1.0;
+    const int vec_n = (n / DVEC_LEN) * DVEC_LEN;
+    int w = w_min;
+
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    const __m512i absmask = _mm512_set1_epi64(0x7FFFFFFFFFFFFFFFLL);
+    for (; w + 8 <= w_max + 1; w += 8) {
+        __m512d mx0 = _mm512_set1_pd(-1.0), mx1 = _mm512_set1_pd(-1.0);
+        __m512d mx2 = _mm512_set1_pd(-1.0), mx3 = _mm512_set1_pd(-1.0);
+        __m512d mx4 = _mm512_set1_pd(-1.0), mx5 = _mm512_set1_pd(-1.0);
+        __m512d mx6 = _mm512_set1_pd(-1.0), mx7 = _mm512_set1_pd(-1.0);
+
+        if (vec_n > 0) {
+            __m512d hi_a = _mm512_loadu_pd(Py + w);
+            for (int s = 0; s < vec_n; s += 8) {
+                __m512d lo = _mm512_loadu_pd(Py + s);
+                __m512d hi_b = _mm512_loadu_pd(Py + s + w + 8);
+                __m512i ia = _mm512_castpd_si512(hi_a);
+                __m512i ib = _mm512_castpd_si512(hi_b);
+
+                __m512d h1 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 1));
+                __m512d h2 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 2));
+                __m512d h3 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 3));
+                __m512d h4 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 4));
+                __m512d h5 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 5));
+                __m512d h6 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 6));
+                __m512d h7 = _mm512_castsi512_pd(_mm512_alignr_epi64(ib, ia, 7));
+
+                mx0 = _mm512_max_pd(mx0, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(hi_a, lo)), absmask)));
+                mx1 = _mm512_max_pd(mx1, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h1, lo)), absmask)));
+                mx2 = _mm512_max_pd(mx2, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h2, lo)), absmask)));
+                mx3 = _mm512_max_pd(mx3, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h3, lo)), absmask)));
+                mx4 = _mm512_max_pd(mx4, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h4, lo)), absmask)));
+                mx5 = _mm512_max_pd(mx5, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h5, lo)), absmask)));
+                mx6 = _mm512_max_pd(mx6, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h6, lo)), absmask)));
+                mx7 = _mm512_max_pd(mx7, _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(_mm512_sub_pd(h7, lo)), absmask)));
+
+                hi_a = hi_b;
+            }
+        }
+        double mds[8] = {_mm512_reduce_max_pd(mx0), _mm512_reduce_max_pd(mx1), _mm512_reduce_max_pd(mx2), _mm512_reduce_max_pd(mx3),
+                         _mm512_reduce_max_pd(mx4), _mm512_reduce_max_pd(mx5), _mm512_reduce_max_pd(mx6), _mm512_reduce_max_pd(mx7)};
+        for (int s = vec_n; s < n; ++s) {
+            double lo = Py[s];
+            for (int k = 0; k < 8; ++k) {
+                double a = fabs(Py[s + w + k] - lo);
+                if (a > mds[k]) mds[k] = a;
+            }
+        }
+        for (int k = 0; k < 8; ++k) {
+            bls_track_best_width(&ov, &best_dev, n, w + k, mds[k]);
+        }
+    }
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    const __m256d signmask = _mm256_set1_pd(-0.0);
+    for (; w + 4 <= w_max + 1; w += 4) {
+        __m256d mx0 = _mm256_set1_pd(-1.0), mx1 = _mm256_set1_pd(-1.0);
+        __m256d mx2 = _mm256_set1_pd(-1.0), mx3 = _mm256_set1_pd(-1.0);
+
+        if (vec_n > 0) {
+            __m256d hi_a = _mm256_loadu_pd(Py + w);
+            for (int s = 0; s < vec_n; s += 4) {
+                __m256d lo = _mm256_loadu_pd(Py + s);
+                __m256d hi_b = _mm256_loadu_pd(Py + s + w + 4);
+                __m256d h2 = _mm256_permute2f128_pd(hi_a, hi_b, 0x21);
+                __m256d h1 = _mm256_shuffle_pd(hi_a, h2, 0x5);
+                __m256d h3 = _mm256_shuffle_pd(h2, hi_b, 0x5);
+
+                mx0 = _mm256_max_pd(mx0, _mm256_andnot_pd(signmask, _mm256_sub_pd(hi_a, lo)));
+                mx1 = _mm256_max_pd(mx1, _mm256_andnot_pd(signmask, _mm256_sub_pd(h1, lo)));
+                mx2 = _mm256_max_pd(mx2, _mm256_andnot_pd(signmask, _mm256_sub_pd(h2, lo)));
+                mx3 = _mm256_max_pd(mx3, _mm256_andnot_pd(signmask, _mm256_sub_pd(h3, lo)));
+
+                hi_a = hi_b;
+            }
+        }
+        DVEC v0, v1, v2, v3;
+        memcpy(&v0.data, &mx0, sizeof(mx0));
+        memcpy(&v1.data, &mx1, sizeof(mx1));
+        memcpy(&v2.data, &mx2, sizeof(mx2));
+        memcpy(&v3.data, &mx3, sizeof(mx3));
+        double mds[4] = {dvec_hmax(v0), dvec_hmax(v1), dvec_hmax(v2), dvec_hmax(v3)};
+        for (int s = vec_n; s < n; ++s) {
+            double lo = Py[s];
+            for (int k = 0; k < 4; ++k) {
+                double a = fabs(Py[s + w + k] - lo);
+                if (a > mds[k]) mds[k] = a;
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            bls_track_best_width(&ov, &best_dev, n, w + k, mds[k]);
+        }
+    }
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    const __m128d signmask = _mm_set1_pd(-0.0);
+    for (; w + 2 <= w_max + 1; w += 2) {
+        __m128d mx0 = _mm_set1_pd(-1.0), mx1 = _mm_set1_pd(-1.0);
+        if (vec_n > 0) {
+            __m128d hi_a = _mm_loadu_pd(Py + w);
+            for (int s = 0; s < vec_n; s += 2) {
+                __m128d lo = _mm_loadu_pd(Py + s);
+                __m128d hi_b = _mm_loadu_pd(Py + s + w + 2);
+                __m128d h1 = _mm_shuffle_pd(hi_a, hi_b, 1);
+
+                mx0 = _mm_max_pd(mx0, _mm_andnot_pd(signmask, _mm_sub_pd(hi_a, lo)));
+                mx1 = _mm_max_pd(mx1, _mm_andnot_pd(signmask, _mm_sub_pd(h1, lo)));
+                hi_a = hi_b;
+            }
+        }
+        DVEC v0, v1;
+        memcpy(&v0.data, &mx0, sizeof(mx0));
+        memcpy(&v1.data, &mx1, sizeof(mx1));
+        double mds[2] = {dvec_hmax(v0), dvec_hmax(v1)};
+        for (int s = vec_n; s < n; ++s) {
+            double lo = Py[s];
+            for (int k = 0; k < 2; ++k) {
+                double a = fabs(Py[s + w + k] - lo);
+                if (a > mds[k]) mds[k] = a;
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            bls_track_best_width(&ov, &best_dev, n, w + k, mds[k]);
+        }
+    }
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    for (; w + 2 <= w_max + 1; w += 2) {
+        float64x2_t mx0 = vdupq_n_f64(-1.0), mx1 = vdupq_n_f64(-1.0);
+        if (vec_n > 0) {
+            float64x2_t hi_a = vld1q_f64(Py + w);
+            for (int s = 0; s < vec_n; s += 2) {
+                float64x2_t lo = vld1q_f64(Py + s);
+                float64x2_t hi_b = vld1q_f64(Py + s + w + 2);
+                float64x2_t h1 = vextq_f64(hi_a, hi_b, 1);
+
+                mx0 = vmaxq_f64(mx0, vabsq_f64(vsubq_f64(hi_a, lo)));
+                mx1 = vmaxq_f64(mx1, vabsq_f64(vsubq_f64(h1, lo)));
+                hi_a = hi_b;
+            }
+        }
+        double mds[2] = {vmaxvq_f64(mx0), vmaxvq_f64(mx1)};
+        for (int s = vec_n; s < n; ++s) {
+            double lo = Py[s];
+            for (int k = 0; k < 2; ++k) {
+                double a = fabs(Py[s + w + k] - lo);
+                if (a > mds[k]) mds[k] = a;
+            }
+        }
+        for (int k = 0; k < 2; ++k) {
+            bls_track_best_width(&ov, &best_dev, n, w + k, mds[k]);
+        }
+    }
+#endif
+    for (; w <= w_max; ++w) {
+        double md = bls_maxdev_centered_u2(Py, n, w);
+        bls_track_best_width(&ov, &best_dev, n, w, md);
+    }
+    bls_finalize_centered_best(&ov, Py, n, best_dev, total_y / (double)n);
+    return ov;
+}
+
 #ifndef IHSNPEAKS_CONV_KERNELS_ONLY
 /* ========================================================================= */
 /* Main BLS Evaluation Entry Point                                           */
 /* ========================================================================= */
 
-static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
+static inline eval_result_t bls_evaluate_ex(buffer_t* buffer, const parameters* params, double freq, bool prewhiten, float* model_out, uint32_t* mid_idx_out) {
     eval_result_t result = {0};
-    if (!buffer || !params || !buffer->buf || !buffer->buf[0] || !buffer->buf[1] || buffer->n <= 2U) return result;
+    if (!buffer || !params || !buffer->buf || !buffer->buf[0] || !buffer->buf[1] || !buffer->buf[2] || buffer->n <= 2U) return result;
 
     const int n = (int)buffer->n;
     int w_min = 1;
     int w_max = n - 1;
     bls_width_bounds(params, n, &w_min, &w_max);
 
+    const bool keep_indices = prewhiten || (model_out != NULL) || (mid_idx_out != NULL);
     const sort_mode_t resolved_sort = sort_resolve_bls(params->sortMode, buffer->n, w_min);
 
     uint64_t* input = (uint64_t*)buffer->buf[0];
     uint64_t* sorted = (uint64_t*)buffer->buf[1];
     double total_y = 0.0;
     double total_y2 = 0.0;
-    for (int i = 0; i < n; ++i) {
-        uint16_t key = phase_key_for_mode(buffer->x[i] * freq, resolved_sort);
-        input[i] = phase_pack_index(key, (uint32_t)i);
-        double yv = (double)buffer->y[i];
-        total_y += yv;
-        total_y2 += yv * yv;
+    if (keep_indices) {
+        phase_pack_kv_index_sums(buffer->x, buffer->y, buffer->n, freq, resolved_sort, input, &total_y, &total_y2);
+    } else {
+        /* Non-index path packs y directly in kvpair + fuses histogram with sort,
+         * eliminating all random indirect buffer->y[idx] gather accesses. */
+        phase_pack_and_sort_val_sums(buffer->x, buffer->y, buffer->n, freq, resolved_sort, input, sorted, buffer->rhAux, buffer->rhAuxCap, &total_y, &total_y2);
     }
 
     double ref_sse = total_y2 - ((total_y * total_y) / (double)n);
     if (!(ref_sse > 0.0) || !double_is_finite_bits(ref_sse)) return result;
 
-    phase_sort64(input, buffer->n, sorted, resolved_sort, buffer->rhAux, buffer->rhAuxCap);
+    if (keep_indices) {
+        phase_sort64(input, buffer->n, sorted, resolved_sort, buffer->rhAux, buffer->rhAuxCap);
+    }
 
     /* Build width list: dense bls[a,b,0] (all integer widths w_min..w_max) or deduplicated log-spaced widths. */
     int stack_widths[256];
     int* widths = stack_widths;
     int* owned_widths = NULL;
     int num_widths = 0;
+    const bool is_dense = (params->blsWidthCount == 0);
 
-    if (params->blsWidthCount == 0) {
-        int needed = (w_max - w_min) + 1;
-        if (needed > (int)(sizeof(stack_widths) / sizeof(stack_widths[0]))) {
-            owned_widths = (int*)malloc((size_t)needed * sizeof(int));
-            if (!owned_widths) return result;
-            widths = owned_widths;
-        }
-        for (int w = w_min; w <= w_max; ++w) {
-            widths[num_widths++] = w;
-        }
+    if (is_dense) {
+        num_widths = (w_max - w_min) + 1;
     } else {
         int req = params->blsWidthCount > 0 ? params->blsWidthCount : 10;
         if (req > (int)(sizeof(stack_widths) / sizeof(stack_widths[0]))) {
@@ -537,11 +980,21 @@ static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* p
             if (!owned_widths) return result;
             widths = owned_widths;
         }
+        double min_rel = params->blsMinRelWidth > 0.0 ? params->blsMinRelWidth : 0.01;
+        double max_rel = params->blsMaxRelWidth > 0.0 ? params->blsMaxRelWidth : 0.5;
+        if (max_rel < min_rel) {
+            double tmp_rel = min_rel;
+            min_rel = max_rel;
+            max_rel = tmp_rel;
+        }
+        double ratio = (req > 1 && max_rel > min_rel) ? exp((log(max_rel) - log(min_rel)) / (double)(req - 1)) : 1.0;
+        double rel = min_rel;
         int prev_w = -1;
         for (int wi = 0; wi < req; ++wi) {
-            double rel_width = bls_relative_width_at(params, wi);
-            if (!(rel_width > 0.0) || !double_is_finite_bits(rel_width)) continue;
-            int w = (int)ceil(rel_width * (double)n);
+            double cur_rel = (wi + 1 == req) ? max_rel : rel;
+            rel *= ratio;
+            if (!(cur_rel > 0.0) || !double_is_finite_bits(cur_rel)) continue;
+            int w = (int)ceil(cur_rel * (double)n);
             if (w < 1) w = 1;
             if (w >= n) w = n - 1;
             if (w != prev_w) {
@@ -556,56 +1009,51 @@ static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* p
         return result;
     }
 
-    const int max_w = widths[num_widths - 1];
+    const int max_w = is_dense ? w_max : widths[num_widths - 1];
+    if (buffer->gbBufElems < (size_t)(n + max_w + DVEC_LEN + 2)) {
+        free(owned_widths);
+        return result;
+    }
+
     bls_overall_best_t best = {.best_score = -1.0, .best_in_y = 0.0, .best_start = -1, .best_width = 0};
+    const double mean_y = total_y / (double)n;
+    double* y_ext = (double*)buffer->buf[0];
+    double* Py = (double*)buffer->buf[2];
+    const int bucket = conv_n_bucket(n);
+    const conv_scaling_t* sc = conv_get_scaling();
 
-    /* Fast vectorized path when circular-extended scratch buffers are available. */
-    if (buffer->buf[2] && buffer->gbBufElems >= (size_t)(n + max_w + 8)) {
-        double* y_ext = (double*)buffer->buf[0];
-        double* Py = (double*)buffer->buf[2];
-        for (int i = 0; i < n; ++i) {
-            y_ext[i] = (double)buffer->y[phase_unpack_index(sorted[i])];
-        }
-        memcpy(y_ext + n, y_ext, (size_t)max_w * sizeof(double));
-
-        const int bucket = conv_n_bucket(n);
-        const conv_scaling_t* sc = conv_get_scaling();
-        if (num_widths == 1) {
-            int W = widths[0];
-            double mean_w = (total_y / (double)n) * (double)W;
+    if (num_widths == 1) {
+        int W = is_dense ? w_min : widths[0];
+        if (!keep_indices && sc->bls_single_strat[bucket] == CONV_STRAT_PREFIX) {
+            bls_unpack_centered_prefix(sorted, Py, n, W, mean_y);
+            double md = bls_maxdev_centered_u2(Py, n, W);
+            bls_commit_width_if_better(&best, Py, n, W, md, mean_y);
+        } else {
+            if (keep_indices) {
+                kv_unpack_idx_to_double(sorted, buffer->y, y_ext, n);
+            } else {
+                kv_unpack_val_to_double(sorted, y_ext, n);
+            }
+            memcpy(y_ext + n, y_ext, (size_t)W * sizeof(double));
+            double mean_w = mean_y * (double)W;
             bls_width_best_t wb = bls_run_single_width(y_ext, Py, n, W, mean_w, (conv_strat_t)sc->bls_single_strat[bucket]);
             bls_update_overall(&best, &wb, W, n, total_y);
-        } else {
-            dvec_prefix_exclusive(y_ext, Py, n + max_w - 1);
-            if (sc->bls_multi_strat[bucket] == BLS_MULTI_PREFIX_TILED) {
-                best = bls_multi_scan_tiled(Py, n, widths, num_widths, total_y);
-            } else {
-                best = bls_multi_scan_flat(Py, n, widths, num_widths, total_y);
-            }
         }
     } else {
-        /* Legacy n-sized buffer fallback (in-bounds scalar sliding window). */
-        const double mean_y = total_y / (double)n;
-        for (int wi = 0; wi < num_widths; ++wi) {
-            int W = widths[wi];
-            double mean_w = mean_y * (double)W;
-            double in_y = 0.0;
-            for (int j = 0; j < W; ++j) {
-                in_y += (double)buffer->y[phase_unpack_index(sorted[j])];
-            }
-            bls_width_best_t wb = {.max_dev = fabs(in_y - mean_w), .best_in_y = in_y, .best_start = 0};
-            for (int s = 0; s + 1 < n; ++s) {
-                int add_pos = s + W;
-                if (add_pos >= n) add_pos -= n;
-                in_y += (double)buffer->y[phase_unpack_index(sorted[add_pos])] - (double)buffer->y[phase_unpack_index(sorted[s])];
-                double dev = fabs(in_y - mean_w);
-                if (dev > wb.max_dev) {
-                    wb.max_dev = dev;
-                    wb.best_in_y = in_y;
-                    wb.best_start = s + 1;
-                }
-            }
-            bls_update_overall(&best, &wb, W, n, total_y);
+        const int ext_len = is_dense ? (max_w + DVEC_LEN) : max_w;
+        if (keep_indices) {
+            kv_unpack_idx_to_double(sorted, buffer->y, y_ext, n);
+            bls_build_centered_prefix_from_double(y_ext, Py, n, ext_len, mean_y);
+        } else {
+            bls_unpack_centered_prefix(sorted, Py, n, ext_len, mean_y);
+        }
+
+        if (is_dense) {
+            best = bls_dense_scan_centered(Py, n, w_min, w_max, total_y);
+        } else if (sc->bls_multi_strat[bucket] == BLS_MULTI_PREFIX_TILED) {
+            best = bls_multi_scan_tiled_centered(Py, n, widths, num_widths, total_y);
+        } else {
+            best = bls_multi_scan_flat_centered(Py, n, widths, num_widths, total_y);
         }
     }
 
@@ -621,6 +1069,22 @@ static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* p
     double best_in_level = best.best_in_y / (double)best.best_width;
     double best_out_level = (total_y - best.best_in_y) / (double)out_count;
     double best_amp = fabs(best_in_level - best_out_level);
+
+    if (mid_idx_out) {
+        int pos = (best.best_start + (best.best_width / 2)) % n;
+        *mid_idx_out = phase_unpack_index(sorted[pos]);
+    }
+    if (model_out) {
+        const float out_f = (float)best_out_level;
+        const float in_f = (float)best_in_level;
+        for (int i = 0; i < n; ++i) model_out[i] = out_f;
+        for (int j = 0; j < best.best_width; ++j) {
+            int pos = best.best_start + j;
+            if (pos >= n) pos -= n;
+            uint32_t idx = phase_unpack_index(sorted[pos]);
+            if (idx < (uint32_t)n) model_out[idx] = in_f;
+        }
+    }
 
     double best_nll = lnFAP(2, 1, best_r2, n);
     float likelihood = bls_float_value(best_nll);
@@ -645,6 +1109,10 @@ static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* p
     result.width = bls_float_value((double)best.best_width / (double)n);
     result.valid = true;
     return result;
+}
+
+static inline eval_result_t get_bls_result(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
+    return bls_evaluate_ex(buffer, params, freq, prewhiten, NULL, NULL);
 }
 #endif /* IHSNPEAKS_CONV_KERNELS_ONLY */
 
@@ -746,10 +1214,10 @@ static inline int bls_calibrate_runtime(conv_scaling_t* out, int level) {
         }
         out->bls_single_strat[b] = (uint8_t)best_s1;
 
-        /* 2. Multi-width BLS (K = 12) accuracy check & interleaved benchmark */
-        dvec_prefix_exclusive(y_ext, Py, n + max_w - 1);
-        bls_overall_best_t refm = bls_multi_scan_flat(Py, n, widths, num_widths, total_y);
-        bls_overall_best_t gotm = bls_multi_scan_tiled(Py, n, widths, num_widths, total_y);
+        /* 2. Multi-width BLS (K = 12) accuracy check & interleaved benchmark on centered Py */
+        bls_build_centered_prefix_from_double(y_ext, Py, n, max_w, total_y / (double)n);
+        bls_overall_best_t refm = bls_multi_scan_flat_centered(Py, n, widths, num_widths, total_y);
+        bls_overall_best_t gotm = bls_multi_scan_tiled_centered(Py, n, widths, num_widths, total_y);
         double tolm = 1e-9 * (fabs(refm.best_score) + 1.0);
         bool tiled_ok = double_is_finite_bits(gotm.best_score) && fabs(gotm.best_score - refm.best_score) <= tolm;
 
@@ -765,8 +1233,8 @@ static inline int bls_calibrate_runtime(conv_scaling_t* out, int level) {
                 double t0 = gb_cal_now_sec();
                 double acc = 0.0;
                 for (int it = 0; it < itersm; ++it) {
-                    bls_overall_best_t ov = (s == BLS_MULTI_PREFIX_TILED) ? bls_multi_scan_tiled(Py, n, widths, num_widths, total_y)
-                                                                          : bls_multi_scan_flat(Py, n, widths, num_widths, total_y);
+                    bls_overall_best_t ov = (s == BLS_MULTI_PREFIX_TILED) ? bls_multi_scan_tiled_centered(Py, n, widths, num_widths, total_y)
+                                                                          : bls_multi_scan_flat_centered(Py, n, widths, num_widths, total_y);
                     acc += ov.best_score;
                 }
                 multi_samples[s][rnd] = (gb_cal_now_sec() - t0) / (double)itersm;
@@ -790,7 +1258,8 @@ static inline int conv_calibrate_runtime(conv_scaling_t* out, int level) {
     *out = *conv_get_scaling();
     int rc_gb = gb_calibrate_runtime(out, level);
     int rc_bls = bls_calibrate_runtime(out, level);
-    return (rc_gb == 0 && rc_bls == 0) ? 0 : -1;
+    int rc_unp = kv_unpack_calibrate_runtime(out, level);
+    return (rc_gb == 0 && rc_bls == 0 && rc_unp == 0) ? 0 : -1;
 }
 
 #endif /* IHSNPEAKS_BLS_H */

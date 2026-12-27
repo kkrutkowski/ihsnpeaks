@@ -224,6 +224,7 @@ bool PeriodModifyKeyFilter::eventFilter(QObject *watched, QEvent *event) {
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent),
       m_numpadNav(false),
+      m_activeStreamGen(0),
       m_specFmin(0.0),
       m_specFstep(1.0),
       m_activeMethodIdx(-1),
@@ -232,6 +233,7 @@ MainWindow::MainWindow(QWidget *parent)
       m_modelBusy(false),
       m_modelRefreshPending(false),
       m_pendingModelFreq(-1.0),
+      m_lastSyncModelFreq(-1.0),
       m_stepDir(0) {
 
     QString defaultLabels[10] = {"nonvar", "var", "unknown", "unknown", "unknown",
@@ -263,6 +265,7 @@ MainWindow::~MainWindow() {
         m_modelThread->wait();
     }
     if (m_workerThread) {
+        lc_progress_request_cancel(m_progress);
         m_workerThread->quit();
         m_workerThread->wait();
     }
@@ -857,8 +860,14 @@ void MainWindow::setupWiring() {
             m_phasedPlot->clearModel();
             m_ampEdit->setText(QStringLiteral("0.000"));
             m_modelRefreshPending = false;
+            m_lastSyncModelFreq = -1.0;
             return;
         }
+        if (m_lastSyncModelFreq > 0.0 && std::abs(freq - m_lastSyncModelFreq) < 1e-15) {
+            m_lastSyncModelFreq = -1.0;
+            return;
+        }
+        m_lastSyncModelFreq = -1.0;
         m_pendingModelFreq = freq;
         m_modelRefreshPending = true;
         tryDispatchModel();
@@ -866,10 +875,12 @@ void MainWindow::setupWiring() {
 
     connect(m_displayModelBtn, &QPushButton::toggled, m_phasedPlot, &PhasedLightCurveWidget::setDisplayModel);
 
-    // Progress timer
+    // Progress & live JIT block-drain timer (~30 Hz cadence)
     m_progressTimer = new QTimer(this);
-    m_progressTimer->setInterval(100);
+    m_progressTimer->setInterval(33);
     connect(m_progressTimer, &QTimer::timeout, this, [this]() {
+        drainLiveBlocks();
+
         uint32_t done = lc_progress_done(m_progress);
         uint32_t total = lc_progress_total(m_progress);
         if (total == 0) {
@@ -1071,9 +1082,33 @@ void MainWindow::selectPeakAndAlignExtremum(double peakFreq) {
                 if (model[i] > mx) mx = model[i];
             }
             m_ampEdit->setText(QString::number((double)(mx - mn), 'f', 3));
+            m_lastSyncModelFreq = peakFreq;
         }
     }
     moveToPeak(peakFreq);
+}
+
+void MainWindow::drainLiveBlocks(bool paint) {
+    if (!m_progress) return;
+    lc_block_range_t blocks[512];
+    for (;;) {
+        uint64_t gen = 0;
+        lc_nll_buf_t *bufRef = nullptr;
+        uint32_t n = lc_progress_take_blocks(m_progress, &gen, &bufRef, blocks, 512U);
+        if (paint) {
+            if (bufRef && gen != m_activeStreamGen) {
+                m_activeStreamGen = gen;
+                m_searchPlot->beginLiveStream(lc_nll_buf_fmin(bufRef), lc_nll_buf_fstep(bufRef), lc_nll_buf_nfreq(bufRef), bufRef);
+            }
+            if (n > 0U) {
+                m_searchPlot->appendLiveBlocks(blocks, n);
+            }
+        } else if (m_searchPlot->isStreaming() && n > 0U) {
+            m_searchPlot->ingestLiveBlocksNoPaint(blocks, n);
+        }
+        lc_nll_buf_release(bufRef);
+        if (n < 512U) break;
+    }
 }
 
 void MainWindow::launchSpectrum(lc_spec_method_t method) {
@@ -1113,47 +1148,55 @@ void MainWindow::launchSpectrum(lc_spec_method_t method) {
     m_task = new PeriodogramTask(m_computeCtx, &m_lcData, cfg, m_progress);
     m_task->moveToThread(m_workerThread);
 
-    connect(m_workerThread, &QThread::started, m_task, &PeriodogramTask::run);
-    connect(m_task, &PeriodogramTask::finished, this,
-            [this, methodIdx](double fmin, double fstep, QVector<float> nll, QVector<QPair<double, float>>) {
-                m_activeMethodIdx = methodIdx;
-                m_searchPlot->setData(fmin, fstep, nll);
-                m_specFmin = fmin;
-                m_specFstep = fstep;
-                m_specNll = nll;
-            });
-    connect(m_task, &PeriodogramTask::finished, m_zoomPlot,
-            [this](double fmin, double fstep, QVector<float> nll, QVector<QPair<double, float>>) {
-                m_zoomPlot->setZoomFactor(m_ps.zoomFactor);
-                m_zoomPlot->setFullSpectrum(fmin, fstep, nll);
-            });
-    connect(m_task, &PeriodogramTask::finished, this,
-            [this](double, double, QVector<float>, QVector<QPair<double, float>> peaks) {
-                m_detectedPeaks = peaks;
-                if (m_ps.autoCenter && !peaks.isEmpty()) {
-                    selectPeakAndAlignExtremum(peaks[0].first);
-                }
-            });
-    connect(m_task, &PeriodogramTask::failed, this,
-            [this](QString msg) { QMessageBox::warning(this, "Computation Failed", msg); });
-
     auto onComplete = [this]() {
         m_progressTimer->stop();
         m_progressLabel->clear();
         m_searchPlot->setProgressText("");
-        setButtonsEnabled(true);
         if (m_workerThread) m_workerThread->quit();
     };
-    connect(m_task, &PeriodogramTask::finished, this, [onComplete](double, double, QVector<float>, QVector<QPair<double, float>>) {
-        onComplete();
-    });
-    connect(m_task, &PeriodogramTask::cancelled, this, [this, onComplete, prevMethodIdx, methodBtns]() {
+
+    connect(m_workerThread, &QThread::started, m_task, &PeriodogramTask::run);
+    connect(m_task, &PeriodogramTask::finished, this,
+            [this, methodIdx, onComplete](double fmin, double fstep, QVector<float> nll, QVector<QPair<double, float>> peaks) {
+                drainLiveBlocks(false);
+                m_activeMethodIdx = methodIdx;
+                m_searchPlot->finishLiveStream(fmin, fstep, nll);
+                m_specFmin = fmin;
+                m_specFstep = fstep;
+                m_specNll = nll;
+                m_zoomPlot->setZoomFactor(m_ps.zoomFactor);
+                m_zoomPlot->setFullSpectrum(fmin, fstep, nll);
+                m_detectedPeaks = peaks;
+                if (m_ps.autoCenter && !peaks.isEmpty()) {
+                    selectPeakAndAlignExtremum(peaks[0].first);
+                }
+                onComplete();
+            });
+    connect(m_task, &PeriodogramTask::cancelled, this,
+            [this, onComplete, methodIdx, prevMethodIdx, methodBtns](double fmin, double fstep, QVector<float> partialNll) {
+                drainLiveBlocks(false);
+                if (!partialNll.isEmpty() && m_searchPlot->isStreaming()) {
+                    m_activeMethodIdx = methodIdx;
+                    m_searchPlot->stopLiveStreamKeepPartial(fmin, fstep, partialNll);
+                    m_specFmin = fmin;
+                    m_specFstep = fstep;
+                    m_specNll = partialNll;
+                    m_detectedPeaks.clear();
+                    m_zoomPlot->setZoomFactor(m_ps.zoomFactor);
+                    m_zoomPlot->setFullSpectrum(fmin, fstep, partialNll);
+                } else {
+                    m_searchPlot->cancelLiveStream();
+                    if (!m_specNll.isEmpty()) m_searchPlot->setData(m_specFmin, m_specFstep, m_specNll);
+                    for (int i = 0; i < 4; ++i) methodBtns[i]->setChecked(i == prevMethodIdx);
+                }
+                onComplete();
+            });
+    connect(m_task, &PeriodogramTask::failed, this, [this, onComplete, prevMethodIdx, methodBtns](QString msg) {
+        m_searchPlot->cancelLiveStream();
+        if (!m_specNll.isEmpty()) m_searchPlot->setData(m_specFmin, m_specFstep, m_specNll);
         for (int i = 0; i < 4; ++i) methodBtns[i]->setChecked(i == prevMethodIdx);
         onComplete();
-    });
-    connect(m_task, &PeriodogramTask::failed, this, [this, onComplete, prevMethodIdx, methodBtns](QString) {
-        for (int i = 0; i < 4; ++i) methodBtns[i]->setChecked(i == prevMethodIdx);
-        onComplete();
+        QMessageBox::warning(this, "Computation Failed", msg);
     });
 
     connect(m_workerThread, &QThread::finished, m_task, &QObject::deleteLater);
@@ -1161,6 +1204,7 @@ void MainWindow::launchSpectrum(lc_spec_method_t method) {
     connect(m_workerThread, &QThread::finished, this, [this]() {
         m_workerThread = nullptr;
         m_task = nullptr;
+        setButtonsEnabled(true);
     });
 
     m_workerThread->start();

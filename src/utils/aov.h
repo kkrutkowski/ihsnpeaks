@@ -779,10 +779,23 @@ static inline int aov_solve_periodogram_breadth(const VEC *Sw, const VEC *Cw, co
     return 0;
 }
 
-static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, float threshold, double df,
-                                    bool write_spectrum, bool store_power, bool scan_peaks, int precision, char *stringBuff,
-                                    const aov_reference_t *precomputed_ref) {
+static inline void aov_emit_zero_blocks(const sweep_observer_t *obs, uint32_t emit_core_begin, uint32_t emit_core_end, uint32_t global_base) {
+    if (!obs || !obs->on_block || emit_core_end <= emit_core_begin) return;
+    float zeros[256] = {0};
+    uint32_t pos = emit_core_begin;
+    while (pos < emit_core_end) {
+        uint32_t cnt = emit_core_end - pos;
+        if (cnt > 256U) cnt = 256U;
+        obs->on_block(obs->ctx, global_base + pos, cnt, zeros);
+        pos += cnt;
+    }
+}
+
+static inline int execute_aov_sweep_range(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, float threshold, double df,
+                                          bool write_spectrum, bool store_power, bool scan_peaks, int precision, char *stringBuff,
+                                          const aov_reference_t *precomputed_ref, uint32_t emit_core_begin, uint32_t emit_core_end, uint32_t global_base) {
     if (nfreq == 0) return 0;
+    const sweep_observer_t *obs = params->sweepObserver;
     if (store_power && !buffer_ensure_power(buffer, (size_t)nfreq + 1U)) return -1;
     if (!aov_target_has_dof(buffer, params->nterms)) {
         if (write_spectrum || store_power) {
@@ -792,6 +805,7 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
                 if (write_spectrum) appendFreq(freq, 0.0f, precision, params->outputPeriod, &buffer->spectrum, stringBuff);
             }
         }
+        if (__builtin_expect(obs != NULL, 0)) aov_emit_zero_blocks(obs, emit_core_begin, emit_core_end, global_base);
         return 0;
     }
 
@@ -806,6 +820,7 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
                 if (write_spectrum) appendFreq(freq, 0.0f, precision, params->outputPeriod, &buffer->spectrum, stringBuff);
             }
         }
+        if (__builtin_expect(obs != NULL, 0)) aov_emit_zero_blocks(obs, emit_core_begin, emit_core_end, global_base);
         return 0;
     }
 
@@ -879,6 +894,10 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
     float *bayes_arr = buffer->blockReal;
 
     for (size_t block_base = 0; block_base < num_blocks; block_base += (size_t)VEC_LEN) {
+        if (__builtin_expect(obs != NULL && obs->is_cancelled != NULL && obs->is_cancelled(obs->ctx), 0)) {
+            status = -2;
+            break;
+        }
         const size_t rem_blocks = num_blocks - block_base;
         const int active_lanes = (rem_blocks < (size_t)VEC_LEN) ? (int)rem_blocks : VEC_LEN;
         const uint32_t base = (uint32_t)(block_base * (size_t)block_len);
@@ -941,9 +960,30 @@ static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double
                 aov_stream_peak_value(&stream, buffer, params, freq, stream_val, r2_val, idx, nfreq, threshold, fstep, df, stringBuff, precision,
                                       write_spectrum, scan_peaks);
             }
+            if (__builtin_expect(obs != NULL && obs->on_block != NULL, 0)) {
+                uint32_t lo = lane_base > emit_core_begin ? lane_base : emit_core_begin;
+                uint32_t hi = (lane_base + count_v) < emit_core_end ? (lane_base + count_v) : emit_core_end;
+                if (lo < hi) {
+                    uint32_t off = lo - lane_base;
+                    uint32_t cnt = hi - lo;
+                    if (is_bayes) {
+                        obs->on_block(obs->ctx, global_base + lo, cnt, bayes_arr + off);
+                    } else {
+                        nll_convert_spectrum_batch(power_grid + off, bayes_arr, cnt, degree, n_eff);
+                        obs->on_block(obs->ctx, global_base + lo, cnt, bayes_arr);
+                    }
+                }
+            }
         }
     }
     return status;
+}
+
+static inline int execute_aov_sweep(buffer_t *buffer, parameters *params, double fmin, double fstep, uint32_t nfreq, float threshold, double df,
+                                    bool write_spectrum, bool store_power, bool scan_peaks, int precision, char *stringBuff,
+                                    const aov_reference_t *precomputed_ref) {
+    return execute_aov_sweep_range(buffer, params, fmin, fstep, nfreq, threshold, df, write_spectrum, store_power, scan_peaks, precision, stringBuff,
+                                   precomputed_ref, 0U, nfreq, 0U);
 }
 
 static inline float aov_get_stat(buffer_t *buffer, const parameters *params, double freq) {

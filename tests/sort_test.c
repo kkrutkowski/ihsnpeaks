@@ -223,6 +223,192 @@ static void test_auto_selection_rules(void) {
     check(sort_resolve_bls(SORT_MODE_CSORT_6, 2000U, 20) == SORT_MODE_CSORT_6, "explicit override respected for BLS");
 }
 
+static void test_kvpair_packing_exactness(void) {
+    const uint32_t sizes[] = {0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 128, 129, 256, 1024, 70000};
+    const sort_mode_t modes[] = {SORT_MODE_CSORT_6, SORT_MODE_CSORT_7, SORT_MODE_CSORT_8, SORT_MODE_CSORT_9, SORT_MODE_CSORT_10, SORT_MODE_RHSORT_16};
+    const double freqs[] = {1.3729, 47.831, 1e6 + 0.123456};
+
+    for (size_t si = 0; si < sizeof(sizes) / sizeof(sizes[0]); ++si) {
+        uint32_t n = sizes[si];
+        size_t alloc_n = n > 0 ? n : 1;
+        double* x = (double*)aligned_alloc(64, ((alloc_n * sizeof(double)) + 63U) & ~63U);
+        float* y = (float*)aligned_alloc(64, ((alloc_n * sizeof(float)) + 63U) & ~63U);
+        uint64_t* ref = (uint64_t*)aligned_alloc(64, ((alloc_n * sizeof(uint64_t)) + 63U) & ~63U);
+        uint64_t* got = (uint64_t*)aligned_alloc(64, ((alloc_n * sizeof(uint64_t)) + 63U) & ~63U);
+        check(x && y && ref && got, "kvpair alloc");
+
+        for (uint32_t i = 0; i < n; ++i) {
+            /* Mix positive, negative, zero, and fractional timestamps */
+            double base = ((double)i - (double)(n / 3U)) * 0.137291;
+            if (i == 0) base = 0.0;
+            if (i == 1) base = -0.25;
+            x[i] = base;
+            y[i] = (float)(sin((double)i * 0.19) * 3.5 - 0.75);
+        }
+
+        for (size_t fi = 0; fi < sizeof(freqs) / sizeof(freqs[0]); ++fi) {
+            if (n > 1024 && fi > 0) continue;
+            double freq = freqs[fi];
+            for (size_t mi = 0; mi < sizeof(modes) / sizeof(modes[0]); ++mi) {
+                if (n > 1024 && mi != 2 && mi != 5) continue;
+                sort_mode_t m = modes[mi];
+                uint16_t mid = (mi & 1U) ? float_to_bf16(1.0f) : 0U;
+
+                phase_pack_kv_val_scalar(x, y, n, freq, m, mid, ref);
+                phase_pack_kv_val(x, y, n, freq, m, mid, got);
+                if (n > 0 && memcmp(ref, got, (size_t)n * sizeof(uint64_t)) != 0) {
+                    fprintf(stderr, "FAIL: phase_pack_kv_val mismatch (n=%u mode=%d freq=%.6g)\n", n, (int)m, freq);
+                    g_failures++;
+                }
+
+                phase_pack_kv_index_scalar(x, n, freq, m, ref);
+                phase_pack_kv_index(x, n, freq, m, got);
+                if (n > 0 && memcmp(ref, got, (size_t)n * sizeof(uint64_t)) != 0) {
+                    fprintf(stderr, "FAIL: phase_pack_kv_index mismatch (n=%u mode=%d freq=%.6g)\n", n, (int)m, freq);
+                    g_failures++;
+                }
+
+                double sy_ref = 0.0, sy2_ref = 0.0, sy_got = 0.0, sy2_got = 0.0;
+                phase_pack_kv_index_sums_scalar(x, y, n, freq, m, ref, &sy_ref, &sy2_ref);
+                phase_pack_kv_index_sums(x, y, n, freq, m, got, &sy_got, &sy2_got);
+                if (n > 0 && memcmp(ref, got, (size_t)n * sizeof(uint64_t)) != 0) {
+                    fprintf(stderr, "FAIL: phase_pack_kv_index_sums key mismatch (n=%u mode=%d freq=%.6g)\n", n, (int)m, freq);
+                    g_failures++;
+                }
+                double tol_y = 1e-11 * (fabs(sy_ref) + (double)n + 1.0);
+                double tol_y2 = 1e-11 * (fabs(sy2_ref) + (double)n + 1.0);
+                if (fabs(sy_got - sy_ref) > tol_y || fabs(sy2_got - sy2_ref) > tol_y2) {
+                    fprintf(stderr, "FAIL: phase_pack_kv_index_sums sum mismatch (n=%u sy=%.12g vs %.12g, sy2=%.12g vs %.12g)\n", n, sy_got, sy_ref,
+                            sy2_got, sy2_ref);
+                    g_failures++;
+                }
+
+                /* Verify fused pack+sort matches separate pack + phase_sort64 identically. */
+                size_t rh_cap = rhsort_scratch_capacity(n);
+                uint64_t* ref_s = (uint64_t*)malloc(alloc_n * sizeof(uint64_t));
+                uint64_t* got_s = (uint64_t*)malloc(alloc_n * sizeof(uint64_t));
+                uint64_t* tmp_s = (uint64_t*)malloc(alloc_n * sizeof(uint64_t));
+                uint64_t* rh_aux = (uint64_t*)malloc(rh_cap * sizeof(uint64_t));
+                check(ref_s && got_s && tmp_s && rh_aux, "fused sort alloc");
+
+                phase_pack_kv_val_scalar(x, y, n, freq, m, mid, ref);
+                phase_sort64(ref, n, ref_s, m, rh_aux, rh_cap);
+                phase_pack_and_sort_val(x, y, n, freq, m, mid, tmp_s, got_s, rh_aux, rh_cap);
+                if (n > 0 && memcmp(ref_s, got_s, (size_t)n * sizeof(uint64_t)) != 0) {
+                    fprintf(stderr, "FAIL: phase_pack_and_sort_val mismatch (n=%u mode=%d freq=%.6g)\n", n, (int)m, freq);
+                    g_failures++;
+                }
+
+                double fsy = 0.0, fsy2 = 0.0;
+                phase_pack_kv_val_scalar(x, y, n, freq, m, 0U, ref);
+                phase_sort64(ref, n, ref_s, m, rh_aux, rh_cap);
+                phase_pack_and_sort_val_sums(x, y, n, freq, m, tmp_s, got_s, rh_aux, rh_cap, &fsy, &fsy2);
+                if (n > 0 && memcmp(ref_s, got_s, (size_t)n * sizeof(uint64_t)) != 0) {
+                    fprintf(stderr, "FAIL: phase_pack_and_sort_val_sums mismatch (n=%u mode=%d freq=%.6g)\n", n, (int)m, freq);
+                    g_failures++;
+                }
+                if (fabs(fsy - sy_ref) > tol_y || fabs(fsy2 - sy2_ref) > tol_y2) {
+                    fprintf(stderr, "FAIL: phase_pack_and_sort_val_sums sum mismatch (n=%u)\n", n);
+                    g_failures++;
+                }
+                free(ref_s);
+                free(got_s);
+                free(tmp_s);
+                free(rh_aux);
+            }
+        }
+
+        free(x);
+        free(y);
+        free(ref);
+        free(got);
+    }
+}
+
+static double now_sec(void);
+
+static void benchmark_kvpair_packing(void) {
+    const uint32_t ns[] = {64, 256, 1024, 4096, 16384, 65536};
+    printf("\nkvpair generation benchmark (ns/element, DVEC_LEN=%d):\n", DVEC_LEN);
+    printf("%8s  %8s  %8s  %6s  |  %8s  %8s  %6s  |  %8s  %8s  %6s\n", "N", "val_sc", "val_vec", "xSpd", "idx_sc", "idx_vec", "xSpd", "bls_sc",
+           "bls_vec", "xSpd");
+    for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {
+        uint32_t n = ns[ni];
+        int iters = (n <= 256) ? 4000 : ((n <= 4096) ? 800 : ((n <= 16384) ? 200 : 50));
+        double* x = (double*)aligned_alloc(64, (((size_t)n * sizeof(double)) + 63U) & ~63U);
+        float* y = (float*)aligned_alloc(64, (((size_t)n * sizeof(float)) + 63U) & ~63U);
+        uint64_t* out = (uint64_t*)aligned_alloc(64, (((size_t)n * sizeof(uint64_t)) + 63U) & ~63U);
+        for (uint32_t i = 0; i < n; ++i) {
+            x[i] = (double)i * 0.13729;
+            y[i] = (float)sin((double)i * 0.05);
+        }
+
+        volatile uint64_t sink = 0;
+        volatile double dsink = 0.0;
+        double t0, val_sc, val_vec, idx_sc, idx_vec, bls_sc, bls_vec;
+        const double freq = 1.3729;
+
+        phase_pack_kv_val_scalar(x, y, n, freq, SORT_MODE_CSORT_8, 0U, out);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_val_scalar(x, y, n, freq + 1e-6 * it, SORT_MODE_CSORT_8, 0U, out);
+            sink ^= out[it % n];
+        }
+        val_sc = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        phase_pack_kv_val(x, y, n, freq, SORT_MODE_CSORT_8, 0U, out);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_val(x, y, n, freq + 1e-6 * it, SORT_MODE_CSORT_8, 0U, out);
+            sink ^= out[it % n];
+        }
+        val_vec = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        phase_pack_kv_index_scalar(x, n, freq, SORT_MODE_RHSORT_16, out);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_index_scalar(x, n, freq + 1e-6 * it, SORT_MODE_RHSORT_16, out);
+            sink ^= out[it % n];
+        }
+        idx_sc = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        phase_pack_kv_index(x, n, freq, SORT_MODE_RHSORT_16, out);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_index(x, n, freq + 1e-6 * it, SORT_MODE_RHSORT_16, out);
+            sink ^= out[it % n];
+        }
+        idx_vec = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        double sy = 0.0, sy2 = 0.0;
+        phase_pack_kv_index_sums_scalar(x, y, n, freq, SORT_MODE_RHSORT_16, out, &sy, &sy2);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_index_sums_scalar(x, y, n, freq + 1e-6 * it, SORT_MODE_RHSORT_16, out, &sy, &sy2);
+            sink ^= out[it % n];
+            dsink += sy + sy2;
+        }
+        bls_sc = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        phase_pack_kv_index_sums(x, y, n, freq, SORT_MODE_RHSORT_16, out, &sy, &sy2);
+        t0 = now_sec();
+        for (int it = 0; it < iters; ++it) {
+            phase_pack_kv_index_sums(x, y, n, freq + 1e-6 * it, SORT_MODE_RHSORT_16, out, &sy, &sy2);
+            sink ^= out[it % n];
+            dsink += sy + sy2;
+        }
+        bls_vec = (now_sec() - t0) * 1e9 / ((double)iters * (double)n);
+
+        (void)sink;
+        (void)dsink;
+        printf("%8u  %8.2f  %8.2f  %5.2fx  |  %8.2f  %8.2f  %5.2fx  |  %8.2f  %8.2f  %5.2fx\n", n, val_sc, val_vec, val_sc / val_vec, idx_sc, idx_vec,
+               idx_sc / idx_vec, bls_sc, bls_vec, bls_sc / bls_vec);
+        free(x);
+        free(y);
+        free(out);
+    }
+}
+
 static double now_sec(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -300,7 +486,9 @@ static void benchmark_sorts(void) {
 int main(void) {
     test_all_sorts();
     test_auto_selection_rules();
+    test_kvpair_packing_exactness();
     benchmark_sorts();
+    benchmark_kvpair_packing();
     if (g_failures > 0) {
         fprintf(stderr, "sort_test: %d FAILURES\n", g_failures);
         return 1;

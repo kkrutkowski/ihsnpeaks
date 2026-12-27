@@ -103,6 +103,7 @@ private:
     void saveConfig();
 
     void launchSpectrum(lc_spec_method_t method);
+    void drainLiveBlocks(bool paint = true);
     void tryDispatchModel();
     void setButtonsEnabled(bool enabled);
     void selectPeakAndAlignExtremum(double peakFreq);
@@ -126,6 +127,7 @@ private:
     // Backend context & progress
     lc_progress_t *m_progress;
     lc_compute_ctx_t *m_computeCtx;
+    uint64_t m_activeStreamGen;
 
     // Detected peaks & spectrum data
     QVector<QPair<double, float>> m_detectedPeaks;
@@ -145,6 +147,7 @@ private:
     bool m_modelBusy;
     bool m_modelRefreshPending;
     double m_pendingModelFreq;
+    double m_lastSyncModelFreq;
 
     QTimer *m_stepTimer;
     QElapsedTimer m_stepClock;

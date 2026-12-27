@@ -426,189 +426,102 @@ static int lc_model_ihs(const double *x, const float *y, uint32_t n, double freq
 static int lc_model_gb(const double *x, const float *y, const float *dy, uint32_t n, double freq, float gbAlpha, float *model_out) {
     if (n == 0) return -1;
 
-    /* Allocate a minimal buffer_t for gb_prepare_projection */
+    /* Allocate properly sized upstream GB/sort scratch buffers for gb_prepare_projection. */
     buffer_t buf;
     memset(&buf, 0, sizeof(buf));
     buf.n = n;
+    buf.len = n;
     buf.x = (double *)x;
     buf.y = (float *)y;
     buf.dy = (float *)dy;
 
-    /* Allocate sort/convolution scratch */
-    size_t kv_bytes = (size_t)n * sizeof(kvpair);
-    size_t idx_bytes = 1024 * sizeof(size_t);
-    void *buf0 = calloc(1, kv_bytes > idx_bytes ? kv_bytes : idx_bytes);
-    void *buf1 = calloc(1, kv_bytes);
-    void *buf2 = calloc(1, (size_t)n * sizeof(double));
-    void *buf3 = calloc(1, (size_t)n * sizeof(double));
-    void *buf4 = calloc(1, (size_t)n * sizeof(double));
-    size_t *pidx = (size_t *)calloc(1024, sizeof(size_t));
-    if (!buf0 || !buf1 || !buf2 || !buf3 || !buf4 || !pidx) {
-        free(buf0); free(buf1); free(buf2); free(buf3); free(buf4); free(pidx);
+    const size_t gb_elems = gb_scratch_elems((size_t)n);
+    const size_t rh_cap = rhsort_scratch_capacity((size_t)n);
+    void *bufs[GB_SCRATCH_BUF_COUNT] = {0};
+    for (int k = 0; k < GB_SCRATCH_BUF_COUNT; ++k) {
+        bufs[k] = aligned_alloc(64, round_buffer(gb_elems * sizeof(uint64_t)));
+        if (!bufs[k]) {
+            for (int j = 0; j < k; ++j) free(bufs[j]);
+            return -1;
+        }
+    }
+    uint64_t *rh_aux = (uint64_t *)aligned_alloc(64, round_buffer(rh_cap * sizeof(uint64_t)));
+    if (!rh_aux) {
+        for (int k = 0; k < GB_SCRATCH_BUF_COUNT; ++k) free(bufs[k]);
         return -1;
     }
 
-    void *bufs[5] = {buf0, buf1, buf2, buf3, buf4};
     buf.buf = bufs;
-    buf.pidx = pidx;
+    buf.gbBufElems = gb_elems;
+    buf.rhAux = rh_aux;
+    buf.rhAuxCap = rh_cap;
 
     gb_projection_t projection = {0};
-    if (!gb_prepare_projection(&buf, freq, true, gbAlpha, 1.0, 4.0, NORM_L2, &projection)) {
-        free(buf0); free(buf1); free(buf2); free(buf3); free(buf4); free(pidx);
-        return -1;
-    }
-
-    /* Map model values back to original indices.
-     * model[i] in projection is the smoothed value for sorted[i];
-     * the fitted model = scale * smoothed. */
-    double scale = clamp_gbls_scale(projection.scale, 4.0);
-    for (int i = 0; i < projection.n; i++) {
-        uint32_t orig_idx = phase_unpack_index(((const uint64_t *)projection.sorted)[i]);
-        if (orig_idx < n) {
-            model_out[orig_idx] = (float)(scale * projection.model[i]);
+    bool ok = gb_prepare_projection(&buf, freq, true, false, gbAlpha, 1.0, 4.0, NORM_L2, SORT_MODE_AUTO, &projection);
+    if (ok) {
+        double scale = clamp_gbls_scale(projection.scale, 4.0);
+        for (int i = 0; i < projection.n; i++) {
+            uint32_t orig_idx = phase_unpack_index(((const uint64_t *)projection.sorted)[i]);
+            if (orig_idx < n) {
+                model_out[orig_idx] = (float)(scale * projection.model[i]);
+            }
         }
     }
 
-    free(buf0); free(buf1); free(buf2); free(buf3); free(buf4); free(pidx);
-    return 0;
+    for (int k = 0; k < GB_SCRATCH_BUF_COUNT; ++k) free(bufs[k]);
+    free(rh_aux);
+    return ok ? 0 : -1;
 }
 
 /* -----------------------------------------------------------------------------------
- * BLS model: boxcar fit at a single frequency.
- * Passes the same options (blsMinRelWidth, blsMaxRelWidth, blsWidthCount) as
- * the period search and returns the fitted boxcar levels and/or transit midpoint index.
+ * BLS model: boxcar fit at a single frequency using upstream bls_evaluate_ex directly.
  * ----------------------------------------------------------------------------------- */
 static int lc_bls_fit(const double *x, const float *y, const float *dy, uint32_t n, double freq,
                       double blsMinRelWidth, double blsMaxRelWidth, int blsWidthCount,
                       float *model_out, uint32_t *mid_idx_out) {
     if (n <= 2) return -1;
 
-    /* Allocate a minimal buffer_t for get_bls_result */
     buffer_t buf;
     memset(&buf, 0, sizeof(buf));
     buf.n = n;
+    buf.len = n;
     buf.x = (double *)x;
     buf.y = (float *)y;
     buf.dy = (float *)dy;
 
-    size_t idx_bytes = 1024 * sizeof(size_t);
-    size_t sort_bytes = (size_t)n * sizeof(uint64_t);
-    void *buf0 = calloc(1, sort_bytes > idx_bytes ? sort_bytes : idx_bytes);
-    void *buf1 = calloc(1, sort_bytes);
-    size_t *pidx = (size_t *)calloc(1024, sizeof(size_t));
-    if (!buf0 || !buf1 || !pidx) {
-        free(buf0); free(buf1); free(pidx);
+    const size_t gb_elems = gb_scratch_elems((size_t)n);
+    const size_t rh_cap = rhsort_scratch_capacity((size_t)n);
+    void *bufs[GB_SCRATCH_BUF_COUNT] = {0};
+    for (int k = 0; k < 3; ++k) {
+        bufs[k] = aligned_alloc(64, round_buffer(gb_elems * sizeof(uint64_t)));
+        if (!bufs[k]) {
+            for (int j = 0; j < k; ++j) free(bufs[j]);
+            return -1;
+        }
+    }
+    uint64_t *rh_aux = (uint64_t *)aligned_alloc(64, round_buffer(rh_cap * sizeof(uint64_t)));
+    if (!rh_aux) {
+        for (int k = 0; k < 3; ++k) free(bufs[k]);
         return -1;
     }
 
-    void *bufs[2] = {buf0, buf1};
     buf.buf = bufs;
-    buf.pidx = pidx;
+    buf.gbBufElems = gb_elems;
+    buf.rhAux = rh_aux;
+    buf.rhAuxCap = rh_cap;
 
-    /* Build parameters for BLS */
     parameters params;
     memset(&params, 0, sizeof(params));
     params.blsMinRelWidth = blsMinRelWidth > 0.0 ? blsMinRelWidth : 0.01;
     params.blsMaxRelWidth = blsMaxRelWidth > 0.0 ? blsMaxRelWidth : 0.5;
-    params.blsWidthCount = blsWidthCount > 0 ? blsWidthCount : 10;
+    params.blsWidthCount = blsWidthCount >= 0 ? blsWidthCount : 10;
+    params.sortMode = SORT_MODE_AUTO;
 
-    /* Replicate get_bls_result logic to extract in/out levels and positions. */
-    int nn = (int)n;
-    uint64_t *input = (uint64_t *)buf0;
-    uint64_t *sorted = (uint64_t *)buf1;
+    eval_result_t res = bls_evaluate_ex(&buf, &params, freq, false, model_out, mid_idx_out);
 
-    bls_sums_t total = {0};
-    for (int i = 0; i < nn; ++i) {
-        uint16_t key = phase_key_10(x[i] * freq);
-        input[i] = bls_pack_phase_index(key, (uint32_t)i);
-        bls_add_index(&buf, (uint32_t)i, 1.0, &total);
-    }
-    csort64_10(input, buf.n, sorted, buf.pidx);
-
-    double ref_sse = total.y2 - ((total.y * total.y) / (double)nn);
-    if (!(ref_sse > 0.0)) {
-        free(buf0); free(buf1); free(pidx);
-        return -1;
-    }
-
-    int width_count = params.blsWidthCount;
-    double best_score = -1.0;
-    double best_in_level = 0.0;
-    double best_out_level = 0.0;
-    int best_start = -1;
-    int best_width = 0;
-
-    for (int width_idx = 0; width_idx < width_count; ++width_idx) {
-        double rel_width = bls_relative_width_at(&params, width_idx);
-        if (!(rel_width > 0.0)) continue;
-        int width = (int)ceil(rel_width * (double)nn);
-        if (width < 1) width = 1;
-        if (width >= nn) width = nn - 1;
-
-        bls_sums_t in = {0};
-        for (int j = 0; j < width; ++j) {
-            bls_add_sorted(&buf, sorted, j, 1.0, &in);
-        }
-
-        int out_count = nn - width;
-        for (int start = 0; start < nn; ++start) {
-            bls_sums_t out = {.y = total.y - in.y, .y2 = total.y2 - in.y2};
-            if (out_count > 0) {
-                double in_sse = in.y2 - ((in.y * in.y) / (double)width);
-                double out_sse = out.y2 - ((out.y * out.y) / (double)out_count);
-                if (in_sse < 0.0) in_sse = 0.0;
-                if (out_sse < 0.0) out_sse = 0.0;
-                double model_sse = in_sse + out_sse;
-                double explained = ref_sse - model_sse;
-                if (explained < 0.0) explained = 0.0;
-                if (explained > best_score) {
-                    best_score = explained;
-                    best_in_level = in.y / (double)width;
-                    best_out_level = out.y / (double)out_count;
-                    best_start = start;
-                    best_width = width;
-                }
-            }
-            if (start + 1 < nn) {
-                bls_add_sorted(&buf, sorted, start, -1.0, &in);
-                bls_add_sorted(&buf, sorted, start + width, 1.0, &in);
-            }
-        }
-    }
-
-    if (best_start < 0) {
-        free(buf0); free(buf1); free(pidx);
-        return -1;
-    }
-
-    if (mid_idx_out) {
-        int pos = (best_start + best_width / 2) % nn;
-        *mid_idx_out = bls_unpack_index(sorted[pos]);
-    }
-
-    if (model_out) {
-        /* Mark which original indices fall in the transit window */
-        uint8_t *in_transit = (uint8_t *)calloc(n, 1);
-        if (!in_transit) {
-            free(buf0); free(buf1); free(pidx);
-            return -1;
-        }
-        for (int j = 0; j < best_width; ++j) {
-            int pos = best_start + j;
-            if (pos >= nn) pos %= nn;
-            uint32_t orig_idx = bls_unpack_index(sorted[pos]);
-            if (orig_idx < n) in_transit[orig_idx] = 1;
-        }
-
-        for (uint32_t i = 0; i < n; i++) {
-            model_out[i] = (float)(in_transit[i] ? best_in_level : best_out_level);
-        }
-
-        free(in_transit);
-    }
-
-    free(buf0); free(buf1); free(pidx);
-    return 0;
+    for (int k = 0; k < 3; ++k) free(bufs[k]);
+    free(rh_aux);
+    return res.valid ? 0 : -1;
 }
 
 static int lc_model_bls(const double *x, const float *y, const float *dy, uint32_t n, double freq,
@@ -661,7 +574,7 @@ LC_API int lc_compute_phased_model(const lc_data_t *data, const lc_periodogram_c
          * Same mean-handling as GB: subtract before fit, add back after. */
         double blsMinRelWidth = cfg->oversmoothing > 0.0 ? cfg->oversmoothing : 0.01;
         double blsMaxRelWidth = 0.5;
-        int blsWidthCount = cfg->nbins > 0 ? cfg->nbins : 10;
+        int blsWidthCount = cfg->nbins >= 0 ? cfg->nbins : 10;
         float mean = 0.0f;
         for (uint32_t i = 0; i < n; i++) mean += data->y[i];
         mean /= (float)n;
@@ -747,7 +660,7 @@ LC_API double lc_compute_phase_offset(const lc_data_t *data, const lc_periodogra
         /* BLS: boxcar fit midpoint at phase 0.5 (no bias factor) */
         double blsMinRelWidth = cfg->oversmoothing > 0.0 ? cfg->oversmoothing : 0.01;
         double blsMaxRelWidth = 0.5;
-        int blsWidthCount = cfg->nbins > 0 ? cfg->nbins : 10;
+        int blsWidthCount = cfg->nbins >= 0 ? cfg->nbins : 10;
         float mean = 0.0f;
         for (uint32_t i = 0; i < n; i++) mean += data->y[i];
         mean /= (float)n;

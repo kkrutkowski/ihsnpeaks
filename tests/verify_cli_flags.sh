@@ -114,11 +114,11 @@ grep -qF "Phase sort: auto (rhsort-16" "$WORK/bls_narrow.txt" || { echo "FAIL: B
 for mode_args in "-e gbls -m5 -o2" "-e gbls --norm=l1 -m2" "-e gbaw -m5 -o2" "-e bls[0.05,0.3,8] -m2" "-e bls[0.05,0.3,0] -m2"; do
     ref_out="$WORK/strat_ref.txt"
     # shellcheck disable=SC2086
-    IHSNPEAKS_CONV_STRAT=scalar IHSNPEAKS_BLS_MULTI=flat "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$ref_out"
+    IHSNPEAKS_CONV_STRAT=scalar IHSNPEAKS_BLS_MULTI=flat IHSNPEAKS_UNPACK_VAL=scalar IHSNPEAKS_UNPACK_IDX=scalar "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$ref_out"
     for strat in prefix intrareg chunked; do
         cur_out="$WORK/strat_${strat}.txt"
         # shellcheck disable=SC2086
-        IHSNPEAKS_CONV_STRAT="$strat" IHSNPEAKS_BLS_MULTI=tiled "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$cur_out"
+        IHSNPEAKS_CONV_STRAT="$strat" IHSNPEAKS_BLS_MULTI=tiled IHSNPEAKS_UNPACK_VAL=gather IHSNPEAKS_UNPACK_IDX=gather "$BINARY" "$WORK/lc.dat" 5 -n3 -j1 -b0 $mode_args >"$cur_out"
         if ! diff -u "$ref_out" "$cur_out"; then
             echo "FAIL: strategy mismatch ($strat vs scalar) for '$mode_args'" >&2
             exit 1
@@ -136,13 +136,15 @@ CONF="$GEN_HOME/.ihsnpeaks/cpu_scaling.conf"
 grep -q '^gb_strat=' "$CONF" || { echo "FAIL: gb_strat missing from $CONF" >&2; exit 1; }
 grep -q '^bls_single_strat=' "$CONF" || { echo "FAIL: bls_single_strat missing from $CONF" >&2; exit 1; }
 grep -q '^bls_multi_strat=' "$CONF" || { echo "FAIL: bls_multi_strat missing from $CONF" >&2; exit 1; }
+grep -q '^unpack_val_strat=' "$CONF" || { echo "FAIL: unpack_val_strat missing from $CONF" >&2; exit 1; }
+grep -q '^unpack_idx_strat=' "$CONF" || { echo "FAIL: unpack_idx_strat missing from $CONF" >&2; exit 1; }
 HOME="$GEN_HOME" "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --debug >"$WORK/gen_reload.txt"
 grep -qF "Convolution strategy:" "$WORK/gen_reload.txt" || { echo "FAIL: Convolution strategy missing in --debug after reload" >&2; exit 1; }
 
 # Backwards compatibility with legacy cpu_scaling.conf lacking conv keys
 LEGACY_HOME="$WORK/legacy_home"
 mkdir -p "$LEGACY_HOME/.ihsnpeaks"
-grep -v -E '^(gb_strat|bls_single_strat|bls_multi_strat)=' "$CONF" >"$LEGACY_HOME/.ihsnpeaks/cpu_scaling.conf"
+grep -v -E '^(gb_strat|bls_single_strat|bls_multi_strat|unpack_val_strat|unpack_idx_strat)=' "$CONF" >"$LEGACY_HOME/.ihsnpeaks/cpu_scaling.conf"
 HOME="$LEGACY_HOME" "$BINARY" "$WORK/lc.dat" 5 -n1 -m2 -j1 -b0 --debug >"$WORK/legacy_reload.txt"
 grep -qF "Convolution strategy:" "$WORK/legacy_reload.txt" || { echo "FAIL: legacy cpu_scaling.conf failed to load cleanly" >&2; exit 1; }
 echo "PASS --generate=fast persistence and legacy config backwards compatibility"

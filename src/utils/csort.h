@@ -34,9 +34,40 @@ static inline uint64_t phase_pack_index(uint16_t key, uint32_t idx) { return (((
 
 static inline uint32_t phase_unpack_index(uint64_t value) { return (uint32_t)(value >> 16U); }
 
-static inline uint64_t bls_pack_phase_index(uint16_t key, uint32_t idx) { return phase_pack_index(key, idx); }
+/*
+ * Scatter-only counting sort stage given a precomputed histogram counts[0..nbins-1].
+ * Supports out != in directly; falls back to an internal copy if out == in.
+ */
+static inline void csort64_scatter_fixed(const uint64_t* in, size_t n, uint64_t* out, uint32_t* counts, unsigned nbins) {
+    if (n <= 1U) {
+        if (n == 1U && out != in) out[0] = in[0];
+        return;
+    }
 
-static inline uint32_t bls_unpack_index(uint64_t value) { return phase_unpack_index(value); }
+    const uint64_t mask = (uint64_t)(nbins - 1U);
+    const uint64_t* src = in;
+    uint64_t* owned_copy = NULL;
+    if (out == in) {
+        owned_copy = (uint64_t*)malloc(n * sizeof(uint64_t));
+        if (!owned_copy) return;
+        memcpy(owned_copy, in, n * sizeof(uint64_t));
+        src = owned_copy;
+    }
+
+    uint32_t acc = 0U;
+    for (unsigned b = 0U; b < nbins; ++b) {
+        uint32_t c = counts[b];
+        counts[b] = acc;
+        acc += c;
+    }
+
+    for (size_t i = 0U; i < n; ++i) {
+        uint64_t v = src[i];
+        out[counts[v & mask]++] = v;
+    }
+
+    if (owned_copy) free(owned_copy);
+}
 
 /*
  * Stable, forward-scanning counting sort for 64-bit records keyed by their low
@@ -54,39 +85,18 @@ static inline void csort64_fixed(const uint64_t* in, size_t n, uint64_t* out, un
     const uint64_t mask = (uint64_t)(nbins - 1U);
     memset(counts, 0, (size_t)nbins * sizeof(uint32_t));
 
-    const uint64_t* src = in;
-    uint64_t* owned_copy = NULL;
-    if (out == in) {
-        owned_copy = (uint64_t*)malloc(n * sizeof(uint64_t));
-        if (!owned_copy) return;
-        memcpy(owned_copy, in, n * sizeof(uint64_t));
-        src = owned_copy;
-    }
-
     size_t i = 0U;
     for (; i + 4U <= n; i += 4U) {
-        counts[src[i + 0U] & mask]++;
-        counts[src[i + 1U] & mask]++;
-        counts[src[i + 2U] & mask]++;
-        counts[src[i + 3U] & mask]++;
+        counts[in[i + 0U] & mask]++;
+        counts[in[i + 1U] & mask]++;
+        counts[in[i + 2U] & mask]++;
+        counts[in[i + 3U] & mask]++;
     }
     for (; i < n; ++i) {
-        counts[src[i] & mask]++;
+        counts[in[i] & mask]++;
     }
 
-    uint32_t acc = 0U;
-    for (unsigned b = 0U; b < nbins; ++b) {
-        uint32_t c = counts[b];
-        counts[b] = acc;
-        acc += c;
-    }
-
-    for (i = 0U; i < n; ++i) {
-        uint64_t v = src[i];
-        out[counts[v & mask]++] = v;
-    }
-
-    if (owned_copy) free(owned_copy);
+    csort64_scatter_fixed(in, n, out, counts, nbins);
 }
 
 static inline void csort64_bits(const uint64_t* in, size_t n, uint64_t* out, unsigned bits) {
@@ -110,10 +120,77 @@ static inline void csort64_bits(const uint64_t* in, size_t n, uint64_t* out, uns
     }
 }
 
-/* Backwards-compatible 10-bit counting sort entry point (indices buffer unused). */
-static inline void csort64_10(const uint64_t* array, size_t n, uint64_t* aux_buffer, size_t* indices) {
-    (void)indices;
-    csort64_fixed(array, n, aux_buffer, 1024U);
+/*
+ * Scatter passes of 2-pass 8+8-bit LSD radix sort given precomputed byte
+ * histograms c0[256] (low byte) and c1[256] (high byte). Safe when out == in.
+ */
+static inline void radix_sort64_16_from_hist(const uint64_t* in, size_t n, uint64_t* out, uint64_t* tmp, size_t tmp_cap, uint32_t c0[256], uint32_t c1[256]) {
+    if (n <= 1U) {
+        if (n == 1U && out != in) out[0] = in[0];
+        return;
+    }
+
+    bool skip_lo = false;
+    bool skip_hi = false;
+    uint32_t acc0 = 0U;
+    uint32_t acc1 = 0U;
+    for (unsigned b = 0U; b < 256U; ++b) {
+        uint32_t cnt0 = c0[b];
+        uint32_t cnt1 = c1[b];
+        if (cnt0 == (uint32_t)n) skip_lo = true;
+        if (cnt1 == (uint32_t)n) skip_hi = true;
+        c0[b] = acc0;
+        c1[b] = acc1;
+        acc0 += cnt0;
+        acc1 += cnt1;
+    }
+
+    if (skip_lo && skip_hi) {
+        if (out != in) memcpy(out, in, n * sizeof(uint64_t));
+        return;
+    }
+
+    uint64_t* owned_tmp = NULL;
+    uint64_t* scratch = tmp;
+    bool needs_scratch = (!skip_lo && !skip_hi) || (out == in);
+    if (needs_scratch && (!scratch || tmp_cap < n)) {
+        owned_tmp = (uint64_t*)malloc(n * sizeof(uint64_t));
+        if (!owned_tmp) return;
+        scratch = owned_tmp;
+    }
+
+    if (skip_lo) {
+        const uint64_t* src = in;
+        if (out == in) {
+            memcpy(scratch, in, n * sizeof(uint64_t));
+            src = scratch;
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            uint64_t v = src[i];
+            out[c1[(v >> 8U) & 0xFFU]++] = v;
+        }
+    } else if (skip_hi) {
+        const uint64_t* src = in;
+        if (out == in) {
+            memcpy(scratch, in, n * sizeof(uint64_t));
+            src = scratch;
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            uint64_t v = src[i];
+            out[c0[v & 0xFFU]++] = v;
+        }
+    } else {
+        for (size_t i = 0U; i < n; ++i) {
+            uint64_t v = in[i];
+            scratch[c0[v & 0xFFU]++] = v;
+        }
+        for (size_t i = 0U; i < n; ++i) {
+            uint64_t v = scratch[i];
+            out[c1[(v >> 8U) & 0xFFU]++] = v;
+        }
+    }
+
+    if (owned_tmp) free(owned_tmp);
 }
 
 /*
@@ -154,67 +231,7 @@ static inline void radix_sort64_16(const uint64_t* in, size_t n, uint64_t* out, 
         c1[(v >> 8U) & 0xFFU]++;
     }
 
-    bool skip_lo = false;
-    bool skip_hi = false;
-    uint32_t acc0 = 0U;
-    uint32_t acc1 = 0U;
-    for (unsigned b = 0U; b < 256U; ++b) {
-        uint32_t cnt0 = c0[b];
-        uint32_t cnt1 = c1[b];
-        if (cnt0 == (uint32_t)n) skip_lo = true;
-        if (cnt1 == (uint32_t)n) skip_hi = true;
-        c0[b] = acc0;
-        c1[b] = acc1;
-        acc0 += cnt0;
-        acc1 += cnt1;
-    }
-
-    if (skip_lo && skip_hi) {
-        if (out != in) memcpy(out, in, n * sizeof(uint64_t));
-        return;
-    }
-
-    uint64_t* owned_tmp = NULL;
-    uint64_t* scratch = tmp;
-    bool needs_scratch = (!skip_lo && !skip_hi) || (out == in);
-    if (needs_scratch && (!scratch || tmp_cap < n)) {
-        owned_tmp = (uint64_t*)malloc(n * sizeof(uint64_t));
-        if (!owned_tmp) return;
-        scratch = owned_tmp;
-    }
-
-    if (skip_lo) {
-        const uint64_t* src = in;
-        if (out == in) {
-            memcpy(scratch, in, n * sizeof(uint64_t));
-            src = scratch;
-        }
-        for (i = 0U; i < n; ++i) {
-            uint64_t v = src[i];
-            out[c1[(v >> 8U) & 0xFFU]++] = v;
-        }
-    } else if (skip_hi) {
-        const uint64_t* src = in;
-        if (out == in) {
-            memcpy(scratch, in, n * sizeof(uint64_t));
-            src = scratch;
-        }
-        for (i = 0U; i < n; ++i) {
-            uint64_t v = src[i];
-            out[c0[v & 0xFFU]++] = v;
-        }
-    } else {
-        for (i = 0U; i < n; ++i) {
-            uint64_t v = in[i];
-            scratch[c0[v & 0xFFU]++] = v;
-        }
-        for (i = 0U; i < n; ++i) {
-            uint64_t v = scratch[i];
-            out[c1[(v >> 8U) & 0xFFU]++] = v;
-        }
-    }
-
-    if (owned_tmp) free(owned_tmp);
+    radix_sort64_16_from_hist(in, n, out, tmp, tmp_cap, c0, c1);
 }
 
 #endif /* IHSNPEAKS_CSORT_H */

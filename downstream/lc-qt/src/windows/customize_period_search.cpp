@@ -105,7 +105,8 @@ CustomizePeriodSearchDialog::CustomizePeriodSearchDialog(PeriodSearchSettings *s
     grid->addWidget(m_oversmoothing, row++, 1);
 
     m_nbins = new QSpinBox();
-    m_nbins->setRange(1, 10000);
+    m_nbins->setRange(0, 10000);
+    m_nbins->setSpecialValueText("0 (dense)");
     m_nbins->setValue(m_settings->nbins);
     grid->addWidget(new QLabel("Number of bins (BLS)"), row, 0);
     grid->addWidget(m_nbins, row++, 1);

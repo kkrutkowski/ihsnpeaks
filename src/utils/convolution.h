@@ -46,7 +46,7 @@ static inline double eval_bls_direct_frequency_step(uint32_t n, double time_span
 static inline eval_result_t eval_score_gbls(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
     eval_result_t result = {0};
     float likelihood = 0.0f;
-    float stat = get_r2_ex(buffer, freq, &result.amp, prewhiten, params->gbAlpha, params->gbClamp, params->norm, params->sortMode, &likelihood);
+    float stat = get_r2(buffer, freq, &result.amp, prewhiten, params->gbAlpha, params->gbClamp, params->norm, params->sortMode, &likelihood);
     if (!float_is_finite_bits(stat)) return result;
     result.stat = stat;
     result.likelihood = likelihood;
@@ -57,8 +57,8 @@ static inline eval_result_t eval_score_gbls(buffer_t* buffer, const parameters* 
 static inline eval_result_t eval_score_gbaw(buffer_t* buffer, const parameters* params, double freq, bool prewhiten) {
     eval_result_t result = {0};
     float likelihood = 0.0f;
-    float stat = prewhiten ? get_r2_ex(buffer, freq, &result.amp, true, params->gbAlpha, params->gbClamp, NORM_L2, params->sortMode, &likelihood)
-                           : get_gbaw_t_ex(buffer, freq, &result.amp, params->gbAlpha, params->gbClamp, params->sortMode);
+    float stat = prewhiten ? get_r2(buffer, freq, &result.amp, true, params->gbAlpha, params->gbClamp, NORM_L2, params->sortMode, &likelihood)
+                           : get_gbaw_t(buffer, freq, &result.amp, params->gbAlpha, params->gbClamp, params->sortMode);
     if (!float_is_finite_bits(stat)) return result;
     result.stat = stat;
     result.likelihood = prewhiten ? likelihood : (float)get_z(stat, buffer->n);
@@ -98,7 +98,23 @@ static inline eval_result_t get_eval_result(buffer_t* buffer, const parameters* 
 }
 
 static inline float get_eval_likelihood(buffer_t* buffer, const parameters* params, const eval_method_t* method, double freq, float* amp, float* stat) {
-    eval_result_t result = get_eval_result(buffer, params, method, freq);
+    const eval_method_t* selected = method ? method : eval_method_for_params(params);
+    if (!amp) {
+        if (selected->score == eval_score_gbls) {
+            float likelihood = 0.0f;
+            float s = get_r2(buffer, freq, NULL, false, params->gbAlpha, params->gbClamp, params->norm, params->sortMode, &likelihood);
+            if (stat) *stat = float_is_finite_bits(s) ? s : 0.0f;
+            return (float_is_finite_bits(s) && float_is_finite_bits(likelihood)) ? likelihood : 0.0f;
+        }
+        if (selected->score == eval_score_gbaw) {
+            float s = get_gbaw_t(buffer, freq, NULL, params->gbAlpha, params->gbClamp, params->sortMode);
+            if (stat) *stat = float_is_finite_bits(s) ? s : 0.0f;
+            if (!float_is_finite_bits(s)) return 0.0f;
+            float likelihood = (float)get_z(s, buffer->n);
+            return float_is_finite_bits(likelihood) ? likelihood : 0.0f;
+        }
+    }
+    eval_result_t result = selected->score(buffer, params, freq, false);
     if (amp) *amp = result.amp;
     if (stat) *stat = result.stat;
     return result.valid ? result.likelihood : 0.0f;

@@ -63,8 +63,16 @@ void PeriodogramTask::run() {
         lc_periodogram_result_free(&result);
         emit finished(fmin, fstep, nll, peaks);
     } else if (rc == 1) {
-        emit cancelled();
+        QVector<float> partial;
+        if (result.nll && result.nfreq > 0U) {
+            partial.assign(result.nll, result.nll + result.nfreq);
+        }
+        double fmin = result.fmin;
+        double fstep = result.fstep;
+        lc_periodogram_result_free(&result);
+        emit cancelled(fmin, fstep, partial);
     } else {
+        lc_periodogram_result_free(&result);
         emit failed(QStringLiteral("Periodogram computation failed"));
     }
 }

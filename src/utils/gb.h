@@ -120,12 +120,139 @@ static inline DVEC dvec_max(DVEC a, DVEC b) {
 #endif
 }
 
+static inline DVEC dvec_min(DVEC a, DVEC b) {
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m512d va, vb;
+    memcpy(&va, &a.data, sizeof(va));
+    memcpy(&vb, &b.data, sizeof(vb));
+    va = _mm512_min_pd(va, vb);
+    memcpy(&a.data, &va, sizeof(va));
+    return a;
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m256d va, vb;
+    memcpy(&va, &a.data, sizeof(va));
+    memcpy(&vb, &b.data, sizeof(vb));
+    va = _mm256_min_pd(va, vb);
+    memcpy(&a.data, &va, sizeof(va));
+    return a;
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    __m128d va, vb;
+    memcpy(&va, &a.data, sizeof(va));
+    memcpy(&vb, &b.data, sizeof(vb));
+    va = _mm_min_pd(va, vb);
+    memcpy(&a.data, &va, sizeof(va));
+    return a;
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float64x2_t va, vb;
+    memcpy(&va, &a.data, sizeof(va));
+    memcpy(&vb, &b.data, sizeof(vb));
+    va = vminq_f64(va, vb);
+    memcpy(&a.data, &va, sizeof(va));
+    return a;
+#else
+    DVEC r;
+    for (int k = 0; k < DVEC_LEN; ++k) {
+        r.values[k] = (a.values[k] < b.values[k]) ? a.values[k] : b.values[k];
+    }
+    return r;
+#endif
+}
+
 static inline double dvec_hmax(DVEC v) {
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m512d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm512_reduce_max_pd(d);
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m256d d;
+    memcpy(&d, &v.data, sizeof(d));
+    __m128d lo = _mm256_castpd256_pd128(d);
+    __m128d hi = _mm256_extractf128_pd(d, 1);
+    __m128d m = _mm_max_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_max_sd(m, _mm_unpackhi_pd(m, m)));
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    __m128d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm_cvtsd_f64(_mm_max_sd(d, _mm_unpackhi_pd(d, d)));
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float64x2_t d;
+    memcpy(&d, &v.data, sizeof(d));
+    return vmaxvq_f64(d);
+#else
     double m = v.values[0];
     for (int k = 1; k < DVEC_LEN; ++k) {
         if (v.values[k] > m) m = v.values[k];
     }
     return m;
+#endif
+}
+
+static inline double dvec_hmin(DVEC v) {
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m512d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm512_reduce_min_pd(d);
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m256d d;
+    memcpy(&d, &v.data, sizeof(d));
+    __m128d lo = _mm256_castpd256_pd128(d);
+    __m128d hi = _mm256_extractf128_pd(d, 1);
+    __m128d m = _mm_min_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_min_sd(m, _mm_unpackhi_pd(m, m)));
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    __m128d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm_cvtsd_f64(_mm_min_sd(d, _mm_unpackhi_pd(d, d)));
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float64x2_t d;
+    memcpy(&d, &v.data, sizeof(d));
+    return vminvq_f64(d);
+#else
+    double m = v.values[0];
+    for (int k = 1; k < DVEC_LEN; ++k) {
+        if (v.values[k] < m) m = v.values[k];
+    }
+    return m;
+#endif
+}
+
+static inline double dvec_hsum(DVEC v) {
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m512d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm512_reduce_add_pd(d);
+#elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m256d d;
+    memcpy(&d, &v.data, sizeof(d));
+    __m128d lo = _mm256_castpd256_pd128(d);
+    __m128d hi = _mm256_extractf128_pd(d, 1);
+    __m128d s = _mm_add_pd(lo, hi);
+    return _mm_cvtsd_f64(_mm_add_sd(s, _mm_unpackhi_pd(s, s)));
+#elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    __m128d d;
+    memcpy(&d, &v.data, sizeof(d));
+    return _mm_cvtsd_f64(_mm_add_sd(d, _mm_unpackhi_pd(d, d)));
+#elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float64x2_t d;
+    memcpy(&d, &v.data, sizeof(d));
+    return vaddvq_f64(d);
+#else
+    double s = v.values[0];
+    for (int k = 1; k < DVEC_LEN; ++k) s += v.values[k];
+    return s;
+#endif
+}
+
+/* Vectorized double-precision sum of p[0..len-1] (avoids serial vaddsd init chain). */
+static inline double gb_sum_dvec(const double* p, int len) {
+    DVEC acc = SET_DVEC(0.0);
+    int k = 0;
+    for (; k + DVEC_LEN <= len; k += DVEC_LEN) {
+        acc.data = acc.data + dvec_loadu(p + k).data;
+    }
+    double s = dvec_hsum(acc);
+    for (; k < len; ++k) s += p[k];
+    return s;
 }
 
 /* Intra-register Hillis-Steele inclusive prefix scan across DVEC_LEN doubles. */
@@ -391,7 +518,7 @@ static inline int32_t wrapidx(int32_t idx, int32_t n) {
     return idx;
 }
 
-/* Exact wrap-safe fallback for tiny n <= 2*r+1 or legacy n-sized scratch buffers. */
+/* Exact wrap-safe fallback for tiny n <= 2*r+1 (boxcar wraps around phase [0, 1)). */
 static inline void gb_convolve_exact_wrap_scalar(const double* in, double* temp, double* out, int r, int n) {
     if (n <= 0) return;
     if (out != in) {
@@ -446,8 +573,7 @@ static inline void gb_fill_halo_inplace(double* ext, int r, int n) {
 
 /* Strategy 0: Branch-free halo-padded scalar sliding window (single pass). */
 static inline void gb_boxcar_pass_scalar(const double* ext, double* dst, int W, int n, double scale) {
-    double sum = 0.0;
-    for (int k = 0; k < W; ++k) sum += ext[k];
+    double sum = gb_sum_dvec(ext, W);
     if (scale == 1.0) {
         dst[0] = sum;
         for (int j = 0; j + 1 < n; ++j) {
@@ -497,8 +623,7 @@ static inline void gb_boxcar_pass_prefix(double* ext, double* dst, int W, int n,
 
 /* Strategy 2: Direct intra-register double Hillis-Steele SIMD scan recurrence. */
 static inline void gb_boxcar_pass_intrareg(const double* ext, double* dst, int W, int n, double scale) {
-    double sum0 = 0.0;
-    for (int k = 0; k < W; ++k) sum0 += ext[k];
+    double sum0 = gb_sum_dvec(ext, W);
     DVEC carry = SET_DVEC(sum0);
     int j = 0;
     const int m = n - 1;
@@ -550,15 +675,11 @@ static inline void gb_boxcar_pass_chunked(const double* ext, double* dst, int W,
 
     /* Compute initial window sum for each of the V chunk starting points. */
     DVEC carry;
-    double s0 = 0.0;
-    for (int k = 0; k < W; ++k) s0 += ext[k];
+    double s0 = gb_sum_dvec(ext, W);
     carry.values[0] = s0;
     dst[0] = (scale == 1.0) ? s0 : (s0 * scale);
     for (int c = 1; c < V; ++c) {
-        int base = c * C;
-        double sc = 0.0;
-        for (int k = 0; k < W; ++k) sc += ext[base + k];
-        carry.values[c] = sc;
+        carry.values[c] = gb_sum_dvec(ext + (c * C), W);
     }
 
     int k = 0;
@@ -648,34 +769,13 @@ static inline void gb_run_pass(double* ext, double* dst, int W, int n, double sc
     }
 }
 
-/*
- * 4-pass double-precision circular Gaussian-blur convolution with explicit strategy
- * selection. Requires `temp` and `out` to each hold at least `n + 2*r + 16` doubles
- * (checked via `scratch_elems`); otherwise falls back to exact in-bounds scalar wrap.
- */
-static inline void convolve_array_with_strat(const double* in, double* temp, double* out, int r, int n, size_t scratch_elems, conv_strat_t strat) {
-    if (n <= 0) return;
-    if (r <= 0) {
-        if (out != in) memcpy(out, in, (size_t)n * sizeof(double));
-        return;
-    }
+static inline void convolve_array_preloaded_with_strat(double* temp, double* out, int r, int n, conv_strat_t strat) {
     const int W = (2 * r) + 1;
-    if (W >= n || scratch_elems < (size_t)(n + (2 * r) + 8)) {
-        gb_convolve_exact_wrap_scalar(in, temp, out, r, n);
-        return;
-    }
-
     double width = (double)W;
     double inv_width = 1.0 / width;
     double norm = inv_width * inv_width;
     norm *= norm;
 
-    /* Prepare pass 0 input at out[r .. r + n - 1] with circular halo [0..r-1] & [r+n..n+2r-1]. */
-    if (out == in) {
-        memmove(out + r, in, (size_t)n * sizeof(double));
-    } else {
-        memcpy(out + r, in, (size_t)n * sizeof(double));
-    }
     gb_fill_halo_inplace(out, r, n);
 
     /* Pass 0: out -> temp + r */
@@ -694,27 +794,527 @@ static inline void convolve_array_with_strat(const double* in, double* temp, dou
     gb_run_pass(temp, out, W, n, norm, strat);
 }
 
+static inline void convolve_array_preloaded_ext(double* temp, double* out, int r, int n) {
+    conv_strat_t strat = (conv_strat_t)conv_get_scaling()->gb_strat[conv_n_bucket(n)];
+    convolve_array_preloaded_with_strat(temp, out, r, n, strat);
+}
+
+/*
+ * 4-pass double-precision circular Gaussian-blur convolution with explicit strategy
+ * selection. Requires `temp` and `out` to each hold at least `n + 2*r + 16` doubles
+ * (checked via `scratch_elems`); otherwise falls back to exact in-bounds scalar wrap.
+ */
+static inline void convolve_array_with_strat(const double* in, double* temp, double* out, int r, int n, size_t scratch_elems, conv_strat_t strat) {
+    if (n <= 0) return;
+    if (r <= 0) {
+        if (out != in) memcpy(out, in, (size_t)n * sizeof(double));
+        return;
+    }
+    const int W = (2 * r) + 1;
+    if (W >= n || scratch_elems < (size_t)(n + (2 * r) + 8)) {
+        gb_convolve_exact_wrap_scalar(in, temp, out, r, n);
+        return;
+    }
+
+    /* Prepare pass 0 input at out[r .. r + n - 1] with circular halo [0..r-1] & [r+n..n+2r-1]. */
+    if (out == in) {
+        memmove(out + r, in, (size_t)n * sizeof(double));
+    } else {
+        memcpy(out + r, in, (size_t)n * sizeof(double));
+    }
+    convolve_array_preloaded_with_strat(temp, out, r, n, strat);
+}
+
 static inline void convolve_array_ext(const double* in, double* temp, double* out, int r, int n, size_t scratch_elems) {
     conv_strat_t strat = (conv_strat_t)conv_get_scaling()->gb_strat[conv_n_bucket(n)];
     convolve_array_with_strat(in, temp, out, r, n, scratch_elems, strat);
 }
 
-/* Backwards-compatible signature (legacy callers with unknown scratch size). */
-static inline void convolve_array(const double* in, double* temp, double* out, int r, int n) { gb_convolve_exact_wrap_scalar(in, temp, out, r, n); }
+/* ========================================================================= */
+/* Calibrated kvpair -> double Unpack Kernels (Scalar / Shuffle / vgather)   */
+/* ========================================================================= */
+
+static inline void kv_unpack_val_to_double_strat(const uint64_t* restrict src, double* restrict dst, int n, kv_unpack_val_strat_t strat) {
+    if (n <= 0) return;
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    if (strat == KV_UNPACK_VAL_GATHER) {
+#    if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+        const __m512i vidx16 = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 yf = _mm512_i32gather_ps(vidx16, (const float*)(src + i), 4);
+            _mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm512_castps512_ps256(yf)));
+            _mm512_storeu_pd(dst + i + 8, _mm512_cvtps_pd(_mm512_extractf32x8_ps(yf, 1)));
+        }
+        for (; i < n; ++i) {
+            uint32_t u = (uint32_t)(src[i] >> 32U);
+            float f;
+            memcpy(&f, &u, sizeof(f));
+            dst[i] = (double)f;
+        }
+        return;
+#    elif (VEC_BYTES == 32) && defined(__AVX2__) && (defined(__x86_64__) || defined(__i386__))
+        const __m128i vidx = _mm_setr_epi32(1, 3, 5, 7);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            __m128 yf = _mm_i32gather_ps((const float*)(src + i), vidx, 4);
+            __m256d yd = _mm256_cvtps_pd(yf);
+            _mm256_storeu_pd(dst + i, yd);
+        }
+        for (; i < n; ++i) {
+            uint32_t u = (uint32_t)(src[i] >> 32U);
+            float f;
+            memcpy(&f, &u, sizeof(f));
+            dst[i] = (double)f;
+        }
+        return;
+#    else
+        strat = KV_UNPACK_VAL_SHUFFLE;
+#    endif
+    }
+
+    if (strat == KV_UNPACK_VAL_SHUFFLE) {
+        int i = 0;
+#    if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+        const __m512i vperm = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+        for (; i + 16 <= n; i += 16) {
+            __m512 a = _mm512_loadu_ps((const float*)(src + i));
+            __m512 b = _mm512_loadu_ps((const float*)(src + i + 8));
+            __m512 yf = _mm512_permutex2var_ps(a, vperm, b);
+            _mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm512_castps512_ps256(yf)));
+            _mm512_storeu_pd(dst + i + 8, _mm512_cvtps_pd(_mm512_extractf32x8_ps(yf, 1)));
+        }
+#    elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+        for (; i + 4 <= n; i += 4) {
+            __m128 a0 = _mm_loadu_ps((const float*)(src + i));
+            __m128 a1 = _mm_loadu_ps((const float*)(src + i + 2));
+            __m128 yf = _mm_shuffle_ps(a0, a1, _MM_SHUFFLE(3, 1, 3, 1));
+            _mm256_storeu_pd(dst + i, _mm256_cvtps_pd(yf));
+        }
+#    elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+        for (; i + 4 <= n; i += 4) {
+            __m128 a0 = _mm_loadu_ps((const float*)(src + i));
+            __m128 a1 = _mm_loadu_ps((const float*)(src + i + 2));
+            __m128 yf = _mm_shuffle_ps(a0, a1, _MM_SHUFFLE(3, 1, 3, 1));
+            _mm_storeu_pd(dst + i, _mm_cvtps_pd(yf));
+            _mm_storeu_pd(dst + i + 2, _mm_cvtps_pd(_mm_movehl_ps(yf, yf)));
+        }
+#    elif (VEC_BYTES == 16) && defined(__aarch64__)
+        for (; i + 4 <= n; i += 4) {
+            float32x4_t a0 = vld1q_f32((const float*)(src + i));
+            float32x4_t a1 = vld1q_f32((const float*)(src + i + 2));
+            float32x4_t yf = vuzp2q_f32(a0, a1);
+            vst1q_f64(dst + i, vcvt_f64_f32(vget_low_f32(yf)));
+            vst1q_f64(dst + i + 2, vcvt_high_f64_f32(yf));
+        }
+#    else
+        for (; i + DVEC_LEN <= n; i += DVEC_LEN) {
+            vecu64_data v;
+            memcpy(&v, src + i, sizeof(v));
+            vecu32_half u32 = __builtin_convertvector(v >> 32U, vecu32_half);
+            vecf_half vf;
+            memcpy(&vf, &u32, sizeof(vf));
+            vecd_data vd = __builtin_convertvector(vf, vecd_data);
+            memcpy(dst + i, &vd, sizeof(vd));
+        }
+#    endif
+        for (; i < n; ++i) {
+            uint32_t u = (uint32_t)(src[i] >> 32U);
+            float f;
+            memcpy(&f, &u, sizeof(f));
+            dst[i] = (double)f;
+        }
+        return;
+    }
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        uint32_t u0 = (uint32_t)(src[i + 0] >> 32U);
+        uint32_t u1 = (uint32_t)(src[i + 1] >> 32U);
+        uint32_t u2 = (uint32_t)(src[i + 2] >> 32U);
+        uint32_t u3 = (uint32_t)(src[i + 3] >> 32U);
+        float f0, f1, f2, f3;
+        memcpy(&f0, &u0, sizeof(f0));
+        memcpy(&f1, &u1, sizeof(f1));
+        memcpy(&f2, &u2, sizeof(f2));
+        memcpy(&f3, &u3, sizeof(f3));
+        dst[i + 0] = (double)f0;
+        dst[i + 1] = (double)f1;
+        dst[i + 2] = (double)f2;
+        dst[i + 3] = (double)f3;
+    }
+    for (; i < n; ++i) {
+        uint32_t u = (uint32_t)(src[i] >> 32U);
+        float f;
+        memcpy(&f, &u, sizeof(f));
+        dst[i] = (double)f;
+    }
+#else
+    (void)strat;
+    for (int i = 0; i < n; ++i) {
+        float f;
+        memcpy(&f, ((const char*)(src + i)) + 4, sizeof(f));
+        dst[i] = (double)f;
+    }
+#endif
+}
+
+static inline void kv_unpack_idx_to_double_strat(const uint64_t* restrict sorted, const float* restrict y, double* restrict dst, int n,
+                                                 kv_unpack_idx_strat_t strat) {
+    if (n <= 0) return;
+    if (strat == KV_UNPACK_IDX_GATHER) {
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512i s0 = _mm512_loadu_si512((const void*)(sorted + i));
+            __m512i s1 = _mm512_loadu_si512((const void*)(sorted + i + 8));
+            __m256i idx0 = _mm512_cvtepi64_epi32(_mm512_srli_epi64(s0, 16));
+            __m256i idx1 = _mm512_cvtepi64_epi32(_mm512_srli_epi64(s1, 16));
+            __m512i idx16 = _mm512_inserti64x4(_mm512_castsi256_si512(idx0), idx1, 1);
+            __m512 yf = _mm512_i32gather_ps(idx16, y, 4);
+            _mm512_storeu_pd(dst + i, _mm512_cvtps_pd(_mm512_castps512_ps256(yf)));
+            _mm512_storeu_pd(dst + i + 8, _mm512_cvtps_pd(_mm512_extractf32x8_ps(yf, 1)));
+        }
+        for (; i < n; ++i) {
+            dst[i] = (double)y[(uint32_t)(sorted[i] >> 16U)];
+        }
+        return;
+#elif (VEC_BYTES == 32) && defined(__AVX2__) && (defined(__x86_64__) || defined(__i386__))
+        const __m256i perm = _mm256_setr_epi32(0, 2, 4, 6, 0, 0, 0, 0);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            __m256i s = _mm256_loadu_si256((const __m256i*)(sorted + i));
+            __m256i sh = _mm256_srli_epi64(s, 16);
+            __m128i idx = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(sh, perm));
+            __m128 yf = _mm_i32gather_ps(y, idx, 4);
+            __m256d yd = _mm256_cvtps_pd(yf);
+            _mm256_storeu_pd(dst + i, yd);
+        }
+        for (; i < n; ++i) {
+            dst[i] = (double)y[(uint32_t)(sorted[i] >> 16U)];
+        }
+        return;
+#endif
+    }
+
+    int i = 0;
+    for (; i + 4 <= n; i += 4) {
+        dst[i + 0] = (double)y[(uint32_t)(sorted[i + 0] >> 16U)];
+        dst[i + 1] = (double)y[(uint32_t)(sorted[i + 1] >> 16U)];
+        dst[i + 2] = (double)y[(uint32_t)(sorted[i + 2] >> 16U)];
+        dst[i + 3] = (double)y[(uint32_t)(sorted[i + 3] >> 16U)];
+    }
+    for (; i < n; ++i) {
+        dst[i] = (double)y[(uint32_t)(sorted[i] >> 16U)];
+    }
+}
+
+static inline void kv_unpack_val_to_double(const uint64_t* src, double* dst, int n) {
+    kv_unpack_val_strat_t strat = (kv_unpack_val_strat_t)conv_get_scaling()->unpack_val_strat[conv_n_bucket(n)];
+    kv_unpack_val_to_double_strat(src, dst, n, strat);
+}
+
+static inline void kv_unpack_idx_to_double(const uint64_t* sorted, const float* y, double* dst, int n) {
+    kv_unpack_idx_strat_t strat = (kv_unpack_idx_strat_t)conv_get_scaling()->unpack_idx_strat[conv_n_bucket(n)];
+    kv_unpack_idx_to_double_strat(sorted, y, dst, n, strat);
+}
+
+/* Register-level load of DVEC_LEN packed kvpair float values as doubles. */
+static inline DVEC kv_load_val_dvec(const uint64_t* p) {
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+#    if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__))
+    __m256 a0 = _mm256_loadu_ps((const float*)p);
+    __m256 a1 = _mm256_loadu_ps((const float*)(p + 4));
+    __m256 sh = _mm256_shuffle_ps(a0, a1, _MM_SHUFFLE(3, 1, 3, 1));
+    __m256 yf = _mm256_permutevar8x32_ps(sh, _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7));
+    __m512d d = _mm512_cvtps_pd(yf);
+    DVEC out;
+    memcpy(&out.data, &d, sizeof(d));
+    return out;
+#    elif (VEC_BYTES == 32) && defined(__AVX__) && (defined(__x86_64__) || defined(__i386__))
+    __m128 a0 = _mm_loadu_ps((const float*)p);
+    __m128 a1 = _mm_loadu_ps((const float*)(p + 2));
+    __m128 yf = _mm_shuffle_ps(a0, a1, _MM_SHUFFLE(3, 1, 3, 1));
+    __m256d d = _mm256_cvtps_pd(yf);
+    DVEC out;
+    memcpy(&out.data, &d, sizeof(d));
+    return out;
+#    elif (VEC_BYTES == 16) && defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    __m128 a0 = _mm_loadu_ps((const float*)p);
+    __m128 yf = _mm_shuffle_ps(a0, a0, _MM_SHUFFLE(3, 1, 3, 1));
+    __m128d d = _mm_cvtps_pd(yf);
+    DVEC out;
+    memcpy(&out.data, &d, sizeof(d));
+    return out;
+#    elif (VEC_BYTES == 16) && defined(__aarch64__)
+    float32x4_t a0 = vld1q_f32((const float*)p);
+    float32x2_t yf = vget_low_f32(vuzp2q_f32(a0, a0));
+    float64x2_t d = vcvt_f64_f32(yf);
+    DVEC out;
+    memcpy(&out.data, &d, sizeof(d));
+    return out;
+#    else
+    DVEC out;
+    for (int k = 0; k < DVEC_LEN; ++k) {
+        uint32_t u = (uint32_t)(p[k] >> 32U);
+        float fv;
+        memcpy(&fv, &u, sizeof(fv));
+        out.values[k] = (double)fv;
+    }
+    return out;
+#    endif
+#else
+    DVEC out;
+    for (int k = 0; k < DVEC_LEN; ++k) {
+        float fv;
+        memcpy(&fv, ((const char*)(p + k)) + 4, sizeof(fv));
+        out.values[k] = (double)fv;
+    }
+    return out;
+#endif
+}
+
+typedef struct {
+    double Sxx;
+    double Syy;
+    double Sxy;
+    double min_model;
+    double max_model;
+    double res;
+    double ref;
+} gb_l2_reduce_t;
+
+/*
+ * Pass 3 of 4-pass circular Gaussian blur fused directly with double-precision
+ * SIMD OLS (GBLS) or residual/reference (GBAW) reduction.
+ * Eliminates writing Pass-3 outputs to memory, re-reading them in a 5th OLS
+ * pass, writing smooth_val back to output[], and (for GBAW) buf[3] y_sorted.
+ */
+static inline gb_l2_reduce_t gb_convolve_pass3_reduce_l2(const uint64_t* restrict sorted, double* restrict temp, double* restrict out, int r, int n,
+                                                         double correction, double model_multiplier, bool is_gbaw, bool need_amp) {
+    const int W = (2 * r) + 1;
+    const double inv_width = 1.0 / (double)W;
+    double norm = inv_width * inv_width;
+    norm *= norm;
+
+    const conv_strat_t strat = (conv_strat_t)conv_get_scaling()->gb_strat[conv_n_bucket(n)];
+
+    /* Unpack into out + r and run Passes 0, 1, 2 using calibrated strategy. */
+    kv_unpack_val_to_double(sorted, out + r, n);
+    gb_fill_halo_inplace(out, r, n);
+
+    gb_run_pass(out, temp + r, W, n, 1.0, strat);
+    gb_fill_halo_inplace(temp, r, n);
+
+    gb_run_pass(temp, out + r, W, n, 1.0, strat);
+    gb_fill_halo_inplace(out, r, n);
+
+    gb_run_pass(out, temp + r, W, n, 1.0, strat);
+    gb_fill_halo_inplace(temp, r, n);
+
+    /* Pass 3 fused with double-precision SIMD reduction in registers. */
+    double sum0 = gb_sum_dvec(temp, W);
+    uint32_t u0 = (uint32_t)(sorted[0] >> 32U);
+    float f0;
+    memcpy(&f0, &u0, sizeof(f0));
+    double y0 = (double)f0;
+    double sm0 = ((sum0 * norm) - (correction * y0)) * model_multiplier;
+
+    double Sxx = (!is_gbaw || need_amp) ? (sm0 * sm0) : 0.0;
+    double Syy = (!is_gbaw || need_amp) ? (y0 * y0) : 0.0;
+    double Sxy = (!is_gbaw || need_amp) ? (y0 * sm0) : 0.0;
+    double min_m = sm0;
+    double max_m = sm0;
+    double res = is_gbaw ? ((y0 - sm0) * (y0 - sm0)) : 0.0;
+    double ref = is_gbaw ? ((y0 + sm0) * (y0 + sm0)) : 0.0;
+
+    const int m = n - 1;
+    int j = 0;
+
+    if (strat == CONV_STRAT_SCALAR) {
+        double sc = sum0;
+        for (; j < m; ++j) {
+            sc += temp[j + W] - temp[j];
+            uint32_t u = (uint32_t)(sorted[j + 1] >> 32U);
+            float fv;
+            memcpy(&fv, &u, sizeof(fv));
+            double yv = (double)fv;
+            double sm = ((sc * norm) - (correction * yv)) * model_multiplier;
+            if (!is_gbaw || need_amp) {
+                Sxx += sm * sm;
+                Syy += yv * yv;
+                Sxy += yv * sm;
+            }
+            if (need_amp) {
+                if (sm < min_m) min_m = sm;
+                if (sm > max_m) max_m = sm;
+            }
+            if (is_gbaw) {
+                double d = yv - sm;
+                double s = yv + sm;
+                res += d * d;
+                ref += s * s;
+            }
+        }
+        return (gb_l2_reduce_t){Sxx, Syy, Sxy, min_m, max_m, res, ref};
+    }
+
+    const DVEC v_norm = SET_DVEC(norm);
+    const DVEC v_corr = SET_DVEC(correction);
+    const DVEC v_mult = SET_DVEC(model_multiplier);
+    const bool apply_mult = (model_multiplier != 1.0);
+    const bool do_ols = (!is_gbaw || need_amp);
+    DVEC carry = SET_DVEC(sum0);
+    DVEC v_Sxx = SET_DVEC(0.0);
+    DVEC v_Syy = SET_DVEC(0.0);
+    DVEC v_Sxy = SET_DVEC(0.0);
+    DVEC v_min = SET_DVEC(sm0);
+    DVEC v_max = SET_DVEC(sm0);
+    DVEC v_res = SET_DVEC(0.0);
+    DVEC v_ref = SET_DVEC(0.0);
+
+#if (VEC_BYTES == 64) && defined(__AVX512F__) && (defined(__x86_64__) || defined(__i386__)) && defined(__BYTE_ORDER__) && \
+    (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+    const __m512i vperm16 = _mm512_setr_epi32(1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31);
+    for (; j + 16 <= m; j += 16) {
+        __m512 a = _mm512_loadu_ps((const float*)(sorted + j + 1));
+        __m512 b = _mm512_loadu_ps((const float*)(sorted + j + 9));
+        __m512 yf = _mm512_permutex2var_ps(a, vperm16, b);
+
+        /* First 8 lanes */
+        DVEC d0 = {.data = dvec_loadu(temp + j + W).data - dvec_loadu(temp + j).data};
+        DVEC sc0 = dvec_scan_inclusive(d0);
+        DVEC p3_0 = {.data = sc0.data + carry.data};
+        carry.data = carry.data + dvec_broadcast_last(sc0).data;
+
+        __m512d yd0_m = _mm512_cvtps_pd(_mm512_castps512_ps256(yf));
+        DVEC yd0;
+        memcpy(&yd0.data, &yd0_m, sizeof(yd0_m));
+        DVEC sm_0 = {.data = (p3_0.data * v_norm.data) - (v_corr.data * yd0.data)};
+        if (apply_mult) sm_0.data *= v_mult.data;
+        if (do_ols) {
+            v_Sxx.data += sm_0.data * sm_0.data;
+            v_Syy.data += yd0.data * yd0.data;
+            v_Sxy.data += yd0.data * sm_0.data;
+        }
+        if (need_amp) {
+            v_min = dvec_min(v_min, sm_0);
+            v_max = dvec_max(v_max, sm_0);
+        }
+        if (is_gbaw) {
+            vecd_data dd = yd0.data - sm_0.data;
+            vecd_data ss = yd0.data + sm_0.data;
+            v_res.data += dd * dd;
+            v_ref.data += ss * ss;
+        }
+
+        /* Second 8 lanes */
+        DVEC d1 = {.data = dvec_loadu(temp + j + 8 + W).data - dvec_loadu(temp + j + 8).data};
+        DVEC sc1 = dvec_scan_inclusive(d1);
+        DVEC p3_1 = {.data = sc1.data + carry.data};
+        carry.data = carry.data + dvec_broadcast_last(sc1).data;
+
+        __m512d yd1_m = _mm512_cvtps_pd(_mm512_extractf32x8_ps(yf, 1));
+        DVEC yd1;
+        memcpy(&yd1.data, &yd1_m, sizeof(yd1_m));
+        DVEC sm_1 = {.data = (p3_1.data * v_norm.data) - (v_corr.data * yd1.data)};
+        if (apply_mult) sm_1.data *= v_mult.data;
+        if (do_ols) {
+            v_Sxx.data += sm_1.data * sm_1.data;
+            v_Syy.data += yd1.data * yd1.data;
+            v_Sxy.data += yd1.data * sm_1.data;
+        }
+        if (need_amp) {
+            v_min = dvec_min(v_min, sm_1);
+            v_max = dvec_max(v_max, sm_1);
+        }
+        if (is_gbaw) {
+            vecd_data dd = yd1.data - sm_1.data;
+            vecd_data ss = yd1.data + sm_1.data;
+            v_res.data += dd * dd;
+            v_ref.data += ss * ss;
+        }
+    }
+#endif
+    for (; j + DVEC_LEN <= m; j += DVEC_LEN) {
+        DVEC d = {.data = dvec_loadu(temp + j + W).data - dvec_loadu(temp + j).data};
+        DVEC sc = dvec_scan_inclusive(d);
+        DVEC p3 = {.data = sc.data + carry.data};
+        carry.data = carry.data + dvec_broadcast_last(sc).data;
+
+        DVEC yd = kv_load_val_dvec(sorted + j + 1);
+        DVEC sm = {.data = (p3.data * v_norm.data) - (v_corr.data * yd.data)};
+        if (apply_mult) sm.data *= v_mult.data;
+        if (do_ols) {
+            v_Sxx.data += sm.data * sm.data;
+            v_Syy.data += yd.data * yd.data;
+            v_Sxy.data += yd.data * sm.data;
+        }
+        if (need_amp) {
+            v_min = dvec_min(v_min, sm);
+            v_max = dvec_max(v_max, sm);
+        }
+        if (is_gbaw) {
+            vecd_data dd = yd.data - sm.data;
+            vecd_data ss = yd.data + sm.data;
+            v_res.data += dd * dd;
+            v_ref.data += ss * ss;
+        }
+    }
+
+    if (do_ols) {
+        Sxx += dvec_hsum(v_Sxx);
+        Syy += dvec_hsum(v_Syy);
+        Sxy += dvec_hsum(v_Sxy);
+    }
+    if (need_amp) {
+        min_m = dvec_hmin(v_min);
+        max_m = dvec_hmax(v_max);
+    }
+    if (is_gbaw) {
+        res += dvec_hsum(v_res);
+        ref += dvec_hsum(v_ref);
+    }
+
+    double sc = carry.values[0];
+    for (; j < m; ++j) {
+        sc += temp[j + W] - temp[j];
+        uint32_t u = (uint32_t)(sorted[j + 1] >> 32U);
+        float fv;
+        memcpy(&fv, &u, sizeof(fv));
+        double yv = (double)fv;
+        double sm = ((sc * norm) - (correction * yv)) * model_multiplier;
+        if (do_ols) {
+            Sxx += sm * sm;
+            Syy += yv * yv;
+            Sxy += yv * sm;
+        }
+        if (need_amp) {
+            if (sm < min_m) min_m = sm;
+            if (sm > max_m) max_m = sm;
+        }
+        if (is_gbaw) {
+            double d = yv - sm;
+            double s = yv + sm;
+            res += d * d;
+            ref += s * s;
+        }
+    }
+
+    return (gb_l2_reduce_t){Sxx, Syy, Sxy, min_m, max_m, res, ref};
+}
 
 #ifndef IHSNPEAKS_CONV_KERNELS_ONLY
 static inline void convolve_ext(const kvpair* in, double* temp, double* out, int r, int n, size_t scratch_elems) {
-    for (int j = 0; j < n; j++) {
-        out[j] = (double)in[j].parts.val;
+    if (n <= 0) return;
+    const int W = (2 * r) + 1;
+    if (r > 0 && W < n && scratch_elems >= (size_t)(n + (2 * r) + 8)) {
+        kv_unpack_val_to_double((const uint64_t*)in, out + r, n);
+        convolve_array_preloaded_ext(temp, out, r, n);
+        return;
     }
+    kv_unpack_val_to_double((const uint64_t*)in, out, n);
     convolve_array_ext(out, temp, out, r, n, scratch_elems);
-}
-
-static inline void convolve(kvpair* in, double* temp, double* out, int r, int n) {
-    for (int j = 0; j < n; j++) {
-        out[j] = (double)in[j].parts.val;
-    }
-    convolve_array(out, temp, out, r, n);
 }
 
 /* ========================================================================= */
@@ -724,6 +1324,7 @@ static inline void convolve(kvpair* in, double* temp, double* out, int r, int n)
 typedef struct {
     kvpair* sorted;
     double* model;
+    const double* y_sorted;
     double scale;
     double min_model;
     double max_model;
@@ -739,11 +1340,10 @@ static inline float gb_sorted_y(const buffer_t* buffer, const kvpair* sorted, bo
     return keep_indices ? buffer->y[phase_unpack_index(((const uint64_t*)sorted)[i])] : sorted[i].parts.val;
 }
 
-static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool keep_indices, float gbAlpha, double model_multiplier, double gbClamp,
-                                            norm_type norm, sort_mode_t sort_mode, gb_projection_t* projection) {
+static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool keep_indices, bool keep_y_sorted, float gbAlpha, double model_multiplier,
+                                         double gbClamp, norm_type norm, sort_mode_t sort_mode, gb_projection_t* projection) {
     if (!buffer || !projection || !buffer->buf || !buffer->buf[0] || !buffer->buf[1] || !buffer->buf[2] || buffer->n == 0) return false;
 
-    kvpair* input = (kvpair*)(buffer->buf[0]);
     kvpair* sorted = (kvpair*)(buffer->buf[1]);
     uint64_t* sort_in = (uint64_t*)(buffer->buf[0]);
     uint64_t* sort_out = (uint64_t*)(buffer->buf[1]);
@@ -755,25 +1355,14 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
 
     if (keep_indices) {
         /* Prewhitening path: pack full 32-bit index so n > 65535 never truncates */
-        for (uint32_t i = 0; i < buffer->n; i++) {
-            sort_in[i] = phase_pack_index(phase_key_for_mode(buffer->x[i] * freq, resolved_sort), i);
-        }
+        phase_pack_kv_index(buffer->x, buffer->n, freq, resolved_sort, sort_in);
+        phase_sort64(sort_in, buffer->n, sort_out, resolved_sort, buffer->rhAux, buffer->rhAuxCap);
     } else if (norm == NORM_L1) {
         uint16_t w_one = float_to_bf16(1.0f);
-        for (uint32_t i = 0; i < buffer->n; i++) {
-            input[i].packed.key = phase_key_for_mode(buffer->x[i] * freq, resolved_sort);
-            input[i].packed.weight = w_one;
-            input[i].packed.val = buffer->y[i];
-        }
+        phase_pack_and_sort_val(buffer->x, buffer->y, buffer->n, freq, resolved_sort, w_one, sort_in, sort_out, buffer->rhAux, buffer->rhAuxCap);
     } else {
-        for (uint32_t i = 0; i < buffer->n; i++) {
-            input[i].parts.key = phase_key_for_mode(buffer->x[i] * freq, resolved_sort);
-            input[i].parts.idx = 0U;
-            input[i].parts.val = buffer->y[i];
-        }
+        phase_pack_and_sort_val(buffer->x, buffer->y, buffer->n, freq, resolved_sort, 0U, sort_in, sort_out, buffer->rhAux, buffer->rhAuxCap);
     }
-
-    phase_sort64(sort_in, buffer->n, sort_out, resolved_sort, buffer->rhAux, buffer->rhAuxCap);
 
     if (norm == NORM_L1 && buffer->buf[3] && buffer->buf[4]) {
         double* conv_w = (double*)(buffer->buf[0]);
@@ -788,8 +1377,14 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
 
         /* Iteration 0: uniform weights (Cw == 1), convolve y once */
         if (keep_indices) {
-            for (int i = 0; i < n; i++) model[i] = (double)gb_sorted_y(buffer, sorted, true, i);
-            convolve_array_ext(model, tmp, model, r, n, scratch_elems);
+            const int W0 = (2 * r) + 1;
+            if (r > 0 && W0 < n && scratch_elems >= (size_t)(n + (2 * r) + 8)) {
+                kv_unpack_idx_to_double(sort_out, buffer->y, model + r, n);
+                convolve_array_preloaded_ext(tmp, model, r, n);
+            } else {
+                kv_unpack_idx_to_double(sort_out, buffer->y, model, n);
+                convolve_array_ext(model, tmp, model, r, n, scratch_elems);
+            }
         } else {
             convolve_ext(sorted, tmp, model, r, n, scratch_elems);
         }
@@ -973,6 +1568,7 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
 
         projection->sorted = sorted;
         projection->model = model;
+        projection->y_sorted = NULL;
         projection->scale = scale;
         projection->min_model = min_model;
         projection->max_model = max_model;
@@ -988,9 +1584,24 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
     /* NORM_L2 unweighted fast path */
     double* tmp = (double*)(buffer->buf[0]);
     double* output = (double*)(buffer->buf[2]);
-    if (keep_indices) {
-        for (int i = 0; i < n; i++) output[i] = (double)gb_sorted_y(buffer, sorted, true, i);
-        convolve_array_ext(output, tmp, output, r, n, scratch_elems);
+    double* y_sorted = (keep_y_sorted && buffer->buf[3]) ? (double*)(buffer->buf[3]) : NULL;
+    const int W_l2 = (2 * r) + 1;
+    const bool can_preload = (r > 0 && W_l2 < n && scratch_elems >= (size_t)(n + (2 * r) + 8));
+    if (y_sorted) {
+        if (keep_indices) {
+            kv_unpack_idx_to_double(sort_out, buffer->y, y_sorted, n);
+        } else {
+            kv_unpack_val_to_double(sort_out, y_sorted, n);
+        }
+        convolve_array_ext(y_sorted, tmp, output, r, n, scratch_elems);
+    } else if (keep_indices) {
+        if (can_preload) {
+            kv_unpack_idx_to_double(sort_out, buffer->y, output + r, n);
+            convolve_array_preloaded_ext(tmp, output, r, n);
+        } else {
+            kv_unpack_idx_to_double(sort_out, buffer->y, output, n);
+            convolve_array_ext(output, tmp, output, r, n, scratch_elems);
+        }
     } else {
         convolve_ext(sorted, tmp, output, r, n, scratch_elems);
     }
@@ -1001,16 +1612,30 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
     double Syy = 0.0;
     double Sxy = 0.0;
     double correction = corr(r);
-    for (int i = 0; i < n; i++) {
-        double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
-        double smooth_val = (output[i] - (correction * y_val)) * model_multiplier;
-        output[i] = smooth_val;
-        if (i == 0 || smooth_val < min_model) min_model = smooth_val;
-        if (i == 0 || smooth_val > max_model) max_model = smooth_val;
+    if (y_sorted) {
+        for (int i = 0; i < n; i++) {
+            double y_val = y_sorted[i];
+            double smooth_val = (output[i] - (correction * y_val)) * model_multiplier;
+            output[i] = smooth_val;
+            if (i == 0 || smooth_val < min_model) min_model = smooth_val;
+            if (i == 0 || smooth_val > max_model) max_model = smooth_val;
 
-        Sxx += smooth_val * smooth_val;
-        Syy += y_val * y_val;
-        Sxy += y_val * smooth_val;
+            Sxx += smooth_val * smooth_val;
+            Syy += y_val * y_val;
+            Sxy += y_val * smooth_val;
+        }
+    } else {
+        for (int i = 0; i < n; i++) {
+            double y_val = (double)gb_sorted_y(buffer, sorted, keep_indices, i);
+            double smooth_val = (output[i] - (correction * y_val)) * model_multiplier;
+            output[i] = smooth_val;
+            if (i == 0 || smooth_val < min_model) min_model = smooth_val;
+            if (i == 0 || smooth_val > max_model) max_model = smooth_val;
+
+            Sxx += smooth_val * smooth_val;
+            Syy += y_val * y_val;
+            Sxy += y_val * smooth_val;
+        }
     }
 
     double scale = 0.0;
@@ -1042,6 +1667,7 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
 
     projection->sorted = sorted;
     projection->model = output;
+    projection->y_sorted = y_sorted;
     projection->scale = scale;
     projection->min_model = min_model;
     projection->max_model = max_model;
@@ -1054,16 +1680,67 @@ static inline bool gb_prepare_projection_ex(buffer_t* buffer, double freq, bool 
     return true;
 }
 
-/* Backwards-compatible wrapper defaulting to SORT_MODE_AUTO. */
-static inline bool gb_prepare_projection(buffer_t* buffer, double freq, bool keep_indices, float gbAlpha, double model_multiplier, double gbClamp,
-                                         norm_type norm, gb_projection_t* projection) {
-    return gb_prepare_projection_ex(buffer, freq, keep_indices, gbAlpha, model_multiplier, gbClamp, norm, SORT_MODE_AUTO, projection);
+static inline double gb_l2_compute_likelihood(double Sxx, double Syy, double Sxy, double gbClamp, int n, double* scale_out, double* r2_out) {
+    double scale = 0.0;
+    double R2 = 0.0;
+    double likelihood = 0.0;
+    if (Sxx > 0.0 && Syy > 0.0) {
+        double raw_scale = Sxy / Sxx;
+        scale = clamp_gbls_scale(raw_scale, gbClamp);
+        double explained = ((2.0 * scale * Sxy) - (scale * scale * Sxx)) / Syy;
+        R2 = explained;
+        if (R2 <= 0.0) R2 = 0.0;
+        if (R2 > (1.0 - 1e-15)) R2 = 1.0 - 1e-15;
+
+        if (gbClamp >= 1.0) {
+            if (n > 2) {
+                if (raw_scale > 0.0) {
+                    likelihood = gbls_one_sided_nll(lnFAP(2, 1, R2, n), true);
+                } else {
+                    double neg_r2 = (raw_scale * Sxy) / Syy;
+                    if (neg_r2 < 0.0) neg_r2 = 0.0;
+                    if (neg_r2 > (1.0 - 1e-15)) neg_r2 = 1.0 - 1e-15;
+                    likelihood = gbls_one_sided_nll(lnFAP(2, 1, neg_r2, n), false);
+                }
+            }
+        } else {
+            likelihood = lnFAP(2, 1, R2, n);
+        }
+    }
+    if (scale_out) *scale_out = scale;
+    if (r2_out) *r2_out = R2;
+    return likelihood;
 }
 
-static inline float get_r2_ex(buffer_t* buffer, double freq, float* amp, bool prewhiten, float gbAlpha, double gbClamp, norm_type norm, sort_mode_t sort_mode,
-                              float* likelihood_out) {
+static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewhiten, float gbAlpha, double gbClamp, norm_type norm, sort_mode_t sort_mode,
+                           float* likelihood_out) {
+    /* Fast fused Pass-3 + SIMD OLS path for unweighted non-prewhitening GBLS
+     * (all direct-grid sweeps and peak scoring): skips Pass-3 output writes and
+     * the 5th OLS pass completely. */
+    if (!prewhiten && norm == NORM_L2 && buffer && buffer->buf && buffer->buf[0] && buffer->buf[1] && buffer->buf[2] && buffer->n > 0U) {
+        int r = gb_convolution_radius(buffer->n, gbAlpha);
+        int n = (int)buffer->n;
+        int W = (2 * r) + 1;
+        if (r > 0 && W < n && buffer->gbBufElems >= (size_t)(n + (2 * r) + 8)) {
+            uint64_t* sort_in = (uint64_t*)(buffer->buf[0]);
+            uint64_t* sort_out = (uint64_t*)(buffer->buf[1]);
+            sort_mode_t resolved_sort = sort_resolve_gb(sort_mode, buffer->n, r);
+            phase_pack_and_sort_val(buffer->x, buffer->y, buffer->n, freq, resolved_sort, 0U, sort_in, sort_out, buffer->rhAux, buffer->rhAuxCap);
+
+            double* tmp = (double*)(buffer->buf[0]);
+            double* output = (double*)(buffer->buf[2]);
+            gb_l2_reduce_t red = gb_convolve_pass3_reduce_l2(sort_out, tmp, output, r, n, corr(r), 1.0, false, amp != NULL);
+
+            double scale = 0.0, R2 = 0.0;
+            double likelihood = gb_l2_compute_likelihood(red.Sxx, red.Syy, red.Sxy, gbClamp, n, &scale, &R2);
+            if (likelihood_out) *likelihood_out = (float)likelihood;
+            if (amp) *amp = (float)(fabs(scale) * (red.max_model - red.min_model));
+            return (float)R2;
+        }
+    }
+
     gb_projection_t projection = {0};
-    if (!gb_prepare_projection_ex(buffer, freq, prewhiten, gbAlpha, 1.0, gbClamp, norm, sort_mode, &projection)) return 0.0f;
+    if (!gb_prepare_projection(buffer, freq, prewhiten, false, gbAlpha, 1.0, gbClamp, norm, sort_mode, &projection)) return 0.0f;
 
     float stat = (float)projection.stat;
     if (likelihood_out) {
@@ -1081,36 +1758,58 @@ static inline float get_r2_ex(buffer_t* buffer, double freq, float* amp, bool pr
     return stat;
 }
 
-static inline float get_r2(buffer_t* buffer, double freq, float* amp, bool prewhiten, float gbAlpha, double gbClamp, norm_type norm, float* likelihood_out) {
-    return get_r2_ex(buffer, freq, amp, prewhiten, gbAlpha, gbClamp, norm, SORT_MODE_AUTO, likelihood_out);
-}
-
-static inline float get_gbaw_t_ex(buffer_t* buffer, double freq, float* amp, float gbAlpha, double gbClamp, sort_mode_t sort_mode) {
+static inline float get_gbaw_t(buffer_t* buffer, double freq, float* amp, float gbAlpha, double gbClamp, sort_mode_t sort_mode) {
     if (!buffer || buffer->n == 0) return 0.0f;
-    double ref = 0.0;
-    double res = 0.0;
 
     int r = gb_convolution_radius(buffer->n, gbAlpha);
+    int n = (int)buffer->n;
     double correction = corr(r);
     double multiplier = 1.0 / (1.0 - correction);
-    gb_projection_t projection = {0};
-    if (!gb_prepare_projection_ex(buffer, freq, false, gbAlpha, multiplier, gbClamp, NORM_L2, sort_mode, &projection)) return 0.0f;
+    int W = (2 * r) + 1;
 
-    for (int i = 0; i < projection.n; i++) {
-        double y_val = (double)(projection.sorted[i].parts.val);
-        double model = projection.model[i];
-        res += (y_val - model) * (y_val - model);
-        ref += (y_val + model) * (y_val + model);
+    /* Fast fused Pass-3 + SIMD GBAW path: eliminates buf[3] y_sorted copy,
+     * Pass-3 output writes, second residual loop, and dead lnFAP evaluation. */
+    if (buffer->buf && buffer->buf[0] && buffer->buf[1] && buffer->buf[2] && r > 0 && W < n && buffer->gbBufElems >= (size_t)(n + (2 * r) + 8)) {
+        uint64_t* sort_in = (uint64_t*)(buffer->buf[0]);
+        uint64_t* sort_out = (uint64_t*)(buffer->buf[1]);
+        sort_mode_t resolved_sort = sort_resolve_gb(sort_mode, buffer->n, r);
+        phase_pack_and_sort_val(buffer->x, buffer->y, buffer->n, freq, resolved_sort, 0U, sort_in, sort_out, buffer->rhAux, buffer->rhAuxCap);
+
+        double* tmp = (double*)(buffer->buf[0]);
+        double* output = (double*)(buffer->buf[2]);
+        gb_l2_reduce_t red = gb_convolve_pass3_reduce_l2(sort_out, tmp, output, r, n, correction, multiplier, true, amp != NULL);
+        if (amp) {
+            double scale = (red.Sxx > 0.0 && red.Syy > 0.0) ? clamp_gbls_scale(red.Sxy / red.Sxx, gbClamp) : 0.0;
+            *amp = (float)(fabs(scale) * (red.max_model - red.min_model));
+        }
+        return (float)(red.ref / red.res);
+    }
+
+    double ref = 0.0;
+    double res = 0.0;
+    gb_projection_t projection = {0};
+    if (!gb_prepare_projection(buffer, freq, false, true, gbAlpha, multiplier, gbClamp, NORM_L2, sort_mode, &projection)) return 0.0f;
+
+    if (projection.y_sorted) {
+        for (int i = 0; i < projection.n; i++) {
+            double y_val = projection.y_sorted[i];
+            double model = projection.model[i];
+            res += (y_val - model) * (y_val - model);
+            ref += (y_val + model) * (y_val + model);
+        }
+    } else {
+        for (int i = 0; i < projection.n; i++) {
+            double y_val = (double)(projection.sorted[i].parts.val);
+            double model = projection.model[i];
+            res += (y_val - model) * (y_val - model);
+            ref += (y_val + model) * (y_val + model);
+        }
     }
 
     if (amp) {
         *amp = (float)(fabs(projection.scale) * (projection.max_model - projection.min_model));
     }
     return (float)(ref / res);
-}
-
-static inline float get_gbaw_t(buffer_t* buffer, double freq, float* amp, float gbAlpha, double gbClamp) {
-    return get_gbaw_t_ex(buffer, freq, amp, gbAlpha, gbClamp, SORT_MODE_AUTO);
 }
 #endif /* IHSNPEAKS_CONV_KERNELS_ONLY */
 
@@ -1224,6 +1923,138 @@ static inline int gb_calibrate_runtime(conv_scaling_t* out, int level) {
     out->valid = 1U;
     free(src);
     free(tmp);
+    free(dst);
+    free(ref);
+    return 0;
+}
+
+/*
+ * Benchmark kvpair -> double unpack strategies (packed value & indexed gather)
+ * across the 6 N buckets using realistic phase-permuted indices, verify bit-exact
+ * equality against scalar, and populate out->unpack_val_strat & unpack_idx_strat.
+ */
+static inline int kv_unpack_calibrate_runtime(conv_scaling_t* out, int level) {
+    if (!out) return -1;
+    const int rounds = (level <= 0) ? 3 : ((level == 1) ? 5 : 9);
+    const int max_n = CONV_BUCKET_CALIB_N[CONV_N_BUCKETS - 1];
+    const size_t bytes_u64 = (((size_t)max_n * sizeof(uint64_t)) + 63U) & ~((size_t)63U);
+    const size_t bytes_f32 = (((size_t)max_n * sizeof(float)) + 63U) & ~((size_t)63U);
+    const size_t bytes_f64 = (((size_t)max_n * sizeof(double)) + 63U) & ~((size_t)63U);
+
+    uint64_t* kv_val = (uint64_t*)aligned_alloc(64, bytes_u64);
+    uint64_t* kv_idx = (uint64_t*)aligned_alloc(64, bytes_u64);
+    float* y = (float*)aligned_alloc(64, bytes_f32);
+    double* dst = (double*)aligned_alloc(64, bytes_f64);
+    double* ref = (double*)aligned_alloc(64, bytes_f64);
+    if (!kv_val || !kv_idx || !y || !dst || !ref) {
+        free(kv_val);
+        free(kv_idx);
+        free(y);
+        free(dst);
+        free(ref);
+        return -1;
+    }
+
+    for (int i = 0; i < max_n; ++i) {
+        float fv = (float)(sin((double)i * 0.037) + 0.35 * cos((double)i * 0.113));
+        y[i] = fv;
+        uint32_t fb;
+        memcpy(&fb, &fv, sizeof(fb));
+        kv_val[i] = (((uint64_t)fb) << 32U) | (uint64_t)((unsigned)i & 0xFFFFU);
+    }
+
+    double val_samples[KV_UNPACK_VAL_STRAT_COUNT][16];
+    double idx_samples[KV_UNPACK_IDX_STRAT_COUNT][16];
+    volatile double sink = 0.0;
+
+#if (VEC_BYTES == 64 && defined(__AVX512F__)) || (VEC_BYTES == 32 && defined(__AVX2__))
+    const int val_strat_count = KV_UNPACK_VAL_STRAT_COUNT;
+    const int idx_strat_count = KV_UNPACK_IDX_STRAT_COUNT;
+#else
+    const int val_strat_count = 2; /* scalar vs shuffle; no hardware vgatherdps */
+    const int idx_strat_count = 1; /* scalar only; no hardware vgatherdps */
+#endif
+
+    for (int b = 0; b < CONV_N_BUCKETS; ++b) {
+        int n = CONV_BUCKET_CALIB_N[b];
+        /* Construct a realistic coprime phase permutation of [0..n-1] for indexed gather. */
+        uint32_t stride = (uint32_t)((n > 7) ? ((n * 618033U) / 1000000U) | 1U : 1U);
+        uint32_t mask = (uint32_t)(n - 1); /* all calibration N are powers of two */
+        for (int i = 0; i < n; ++i) {
+            uint32_t idx = ((uint32_t)i * stride) & mask;
+            kv_idx[i] = (((uint64_t)idx) << 16U) | (uint64_t)((unsigned)i & 0xFFFFU);
+        }
+
+        int iters = (n <= 256) ? 1000 : ((n <= 2048) ? 300 : ((n <= 16384) ? 80 : 24));
+        if (level <= 0 && iters > 40) iters /= 2;
+
+        /* 1. Packed-value unpack calibration */
+        kv_unpack_val_to_double_strat(kv_val, ref, n, KV_UNPACK_VAL_SCALAR);
+        bool valid_v[KV_UNPACK_VAL_STRAT_COUNT] = {true, false, false};
+        for (int s = 1; s < val_strat_count; ++s) {
+            kv_unpack_val_to_double_strat(kv_val, dst, n, (kv_unpack_val_strat_t)s);
+            valid_v[s] = (memcmp(dst, ref, (size_t)n * sizeof(double)) == 0);
+        }
+        for (int rnd = 0; rnd < rounds; ++rnd) {
+            for (int k = 0; k < val_strat_count; ++k) {
+                int s = (k + rnd) % val_strat_count;
+                if (!valid_v[s]) {
+                    val_samples[s][rnd] = 1e30;
+                    continue;
+                }
+                double t0 = gb_cal_now_sec();
+                for (int it = 0; it < iters; ++it) {
+                    kv_unpack_val_to_double_strat(kv_val, dst, n, (kv_unpack_val_strat_t)s);
+                    sink += dst[it & mask];
+                }
+                val_samples[s][rnd] = (gb_cal_now_sec() - t0) / (double)iters;
+            }
+        }
+        int best_v = KV_UNPACK_VAL_SCALAR;
+        double best_tv = 1e30;
+        for (int s = 0; s < val_strat_count; ++s) {
+            if (!valid_v[s]) continue;
+            double med = gb_cal_median(val_samples[s], rounds);
+            if (med < best_tv) {
+                best_tv = med;
+                best_v = s;
+            }
+        }
+        out->unpack_val_strat[b] = (uint8_t)best_v;
+
+        /* 2. Indexed-gather unpack calibration */
+        if (idx_strat_count <= 1) {
+            out->unpack_idx_strat[b] = KV_UNPACK_IDX_SCALAR;
+        } else {
+            kv_unpack_idx_to_double_strat(kv_idx, y, ref, n, KV_UNPACK_IDX_SCALAR);
+            kv_unpack_idx_to_double_strat(kv_idx, y, dst, n, KV_UNPACK_IDX_GATHER);
+            bool gather_ok = (memcmp(dst, ref, (size_t)n * sizeof(double)) == 0);
+            for (int rnd = 0; rnd < rounds; ++rnd) {
+                for (int k = 0; k < idx_strat_count; ++k) {
+                    int s = (k + rnd) % idx_strat_count;
+                    if (s == KV_UNPACK_IDX_GATHER && !gather_ok) {
+                        idx_samples[s][rnd] = 1e30;
+                        continue;
+                    }
+                    double t0 = gb_cal_now_sec();
+                    for (int it = 0; it < iters; ++it) {
+                        kv_unpack_idx_to_double_strat(kv_idx, y, dst, n, (kv_unpack_idx_strat_t)s);
+                        sink += dst[it & mask];
+                    }
+                    idx_samples[s][rnd] = (gb_cal_now_sec() - t0) / (double)iters;
+                }
+            }
+            double med_s = gb_cal_median(idx_samples[KV_UNPACK_IDX_SCALAR], rounds);
+            double med_g = gather_ok ? gb_cal_median(idx_samples[KV_UNPACK_IDX_GATHER], rounds) : 1e30;
+            out->unpack_idx_strat[b] = (med_g < med_s) ? KV_UNPACK_IDX_GATHER : KV_UNPACK_IDX_SCALAR;
+        }
+    }
+
+    (void)sink;
+    out->valid = 1U;
+    free(kv_val);
+    free(kv_idx);
+    free(y);
     free(dst);
     free(ref);
     return 0;

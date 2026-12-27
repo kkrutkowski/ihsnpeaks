@@ -71,9 +71,11 @@ static inline void rhsort64_16(const uint64_t* in, size_t n, uint64_t* out, uint
         return;
     }
 
-    /* For 16-bit keys (range <= 65536), n > 16384 guarantees range/4 < n;
-     * skip the min/max scan and dispatch straight to 2-pass 8+8-bit LSD radix. */
-    if (RHSORT_UNLIKELY(n > 16384U)) {
+    /* Empirically under 32T SMT, 2-pass 8+8-bit LSD radix beats Robin Hood
+     * probing by 1.37-1.76x for N >= 256 (while rhsort wins at tiny N <= 128).
+     * Dispatch straight to radix_sort64_16 above 128 elements, skipping the
+     * min/max scan entirely. */
+    if (RHSORT_UNLIKELY(n > 128U)) {
         radix_sort64_16(in, n, out, aux, aux_cap);
         return;
     }

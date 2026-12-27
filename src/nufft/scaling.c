@@ -707,13 +707,29 @@ int main(int argc, char **argv) {
             "#define CONV_BLS_MULTI_STRAT_B2 %u\n"
             "#define CONV_BLS_MULTI_STRAT_B3 %u\n"
             "#define CONV_BLS_MULTI_STRAT_B4 %u\n"
-            "#define CONV_BLS_MULTI_STRAT_B5 %u\n",
+            "#define CONV_BLS_MULTI_STRAT_B5 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B0 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B1 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B2 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B3 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B4 %u\n"
+            "#define CONV_UNPACK_VAL_STRAT_B5 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B0 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B1 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B2 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B3 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B4 %u\n"
+            "#define CONV_UNPACK_IDX_STRAT_B5 %u\n",
             b_alpha, b_alpha, b_fuse, b_beta21, b_pre21, gamma21, b_beta43, b_pre43, gamma43, use_cobravo, (unsigned)conv_sc.gb_strat[0],
             (unsigned)conv_sc.gb_strat[1], (unsigned)conv_sc.gb_strat[2], (unsigned)conv_sc.gb_strat[3], (unsigned)conv_sc.gb_strat[4],
             (unsigned)conv_sc.gb_strat[5], (unsigned)conv_sc.bls_single_strat[0], (unsigned)conv_sc.bls_single_strat[1], (unsigned)conv_sc.bls_single_strat[2],
             (unsigned)conv_sc.bls_single_strat[3], (unsigned)conv_sc.bls_single_strat[4], (unsigned)conv_sc.bls_single_strat[5],
             (unsigned)conv_sc.bls_multi_strat[0], (unsigned)conv_sc.bls_multi_strat[1], (unsigned)conv_sc.bls_multi_strat[2],
-            (unsigned)conv_sc.bls_multi_strat[3], (unsigned)conv_sc.bls_multi_strat[4], (unsigned)conv_sc.bls_multi_strat[5]);
+            (unsigned)conv_sc.bls_multi_strat[3], (unsigned)conv_sc.bls_multi_strat[4], (unsigned)conv_sc.bls_multi_strat[5],
+            (unsigned)conv_sc.unpack_val_strat[0], (unsigned)conv_sc.unpack_val_strat[1], (unsigned)conv_sc.unpack_val_strat[2],
+            (unsigned)conv_sc.unpack_val_strat[3], (unsigned)conv_sc.unpack_val_strat[4], (unsigned)conv_sc.unpack_val_strat[5],
+            (unsigned)conv_sc.unpack_idx_strat[0], (unsigned)conv_sc.unpack_idx_strat[1], (unsigned)conv_sc.unpack_idx_strat[2],
+            (unsigned)conv_sc.unpack_idx_strat[3], (unsigned)conv_sc.unpack_idx_strat[4], (unsigned)conv_sc.unpack_idx_strat[5]);
     fclose(f);
     return 0;
 }
