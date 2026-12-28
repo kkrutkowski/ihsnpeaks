@@ -195,7 +195,11 @@ typedef struct VkAutotuneEntry {
 void vk_autotune_resolve_cache_path(const char* explicit_path, char* out, size_t out_cap);
 void vk_autotune_make_key(const VkDeviceFftConfig* cfg, const char* prec_tag_str, int logN, const char* slot_tag, int sign, char* out, size_t out_cap);
 bool vk_autotune_cache_get(const char* path, const char* key, VkAutotuneEntry* out);
+bool vk_autotune_cache_get_nearest_spread(const char* path, const VkDeviceFftConfig* cfg, const char* prec_tag_str, int logN, int sign, int w, int want_m_bin,
+                                          int want_bs_bin, VkAutotuneEntry* out);
 void vk_autotune_cache_put(const char* path, const char* key, const VkAutotuneEntry* val);
+void vk_autotune_set_persist_enabled(bool enabled);
+void vk_autotune_cache_prune(const char* path, const char* keep_code_hash, const char* const* disabled_dev_names, size_t n_disabled);
 void vk_autotune_cache_clear_memory(void);
 
 /* Mirrored Interleaved Micro-Benchmarker */

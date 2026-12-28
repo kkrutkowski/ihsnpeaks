@@ -30,6 +30,10 @@ typedef struct {
     size_t cobra_len;
 } nufft1_external_sizes;
 
+#define NUFFT1_FFT_LOG_MIN 4  /* block = 16    (Nfft = 32)     */
+#define NUFFT1_FFT_LOG_MAX 16 /* block = 65536 (Nfft = 131072) */
+#define NUFFT1_FFT_TABLE_LEN (NUFFT1_FFT_LOG_MAX - NUFFT1_FFT_LOG_MIN + 1)
+
 typedef struct {
     double f_alpha;
     double f_b_alpha;
@@ -43,6 +47,13 @@ typedef struct {
     double pswf43_pre;
     double pswf43_gamma;
     double bench_score_ns; /* lower = faster (representative NuFFT ns/point for best_variant selection) */
+    /* Physical single-thread timing constants (ns) populated by nufft1_calibrate_runtime() */
+    int phys_valid;
+    double fft_breadth_ns[NUFFT1_FFT_TABLE_LEN]; /* aggregate breadth-batch FFT + bitrev ns for log2(block) = 4..16 */
+    double pswf43_pre_ns_pt;
+    double pswf43_spread_ns_pt; /* spreading ns per measurement per breadth batch (excl. FFT) */
+    double pswf21_pre_ns_pt;
+    double pswf21_spread_ns_pt;
 } nufft1_scaling_t;
 
 const nufft1_scaling_t *nufft1_get_scaling(void);

@@ -76,8 +76,14 @@ int vk_engine_run_ihs_peaks_half(const double* t, const float* y, const float* d
                                  int* out_npeaks, int* out_overflow);
 
 /* Pre-warm probes, FFT/bitrev autotune, and VkPipelineCache for a Vulkan device.
- * level: 0 = fast, 1 = default (logN 8..18), 2 = exhaustive (logN 6..22). */
+ * level: -1 = screen-only (in-memory throwaway cache, writes nothing to disk),
+ *         0 = fast, 1 = standard, 2 = exhaustive. */
 int vk_engine_generate_device_cache(int device_id, int level);
+
+/* Rebuild clean winning-only VkPipelineCaches for enabled_ids[0..n_enabled-1] in parallel,
+ * disable disk persistence for all other GPUs, and prune stale hash / disabled-GPU files
+ * and rows from ~/.ihsnpeaks/. */
+int vk_engine_finalize_device_caches(const int* enabled_ids, int n_enabled);
 
 /* Override/reconfigure active stream slot count for a Vulkan device (0 = reset to default/cached). */
 int vk_engine_set_device_streams(int device_id, int n_streams);
@@ -130,6 +136,9 @@ typedef struct VkCDeviceLatencyInfo {
     double eval_warm_load_ms;
     double readback_ms;
     double readback_gb_s;
+    double vram_gb_s;
+    uint64_t l2_cache_bytes;
+    int smem_eval_max_M;
     uint64_t pipe_cache_bytes;
     int pipe_cache_valid;
     int eval_waves_per_cu;

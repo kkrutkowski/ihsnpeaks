@@ -314,8 +314,24 @@ static bool resolve_sp_for(VkDifFftPlan* plan, int logN, bool apply_override, bo
         vk_batch_fill(&batch, vk_buf_slice(&bb, 0, bytes), bytes, 0u);
         vk_batch_submit_and_wait(&batch);
 
+        /* Precompile all single-pass FFT candidates concurrently into the throwaway scratch cache */
+        VkPipeKey cand_keys[16];
+        size_t n_ck = 0u;
+        for (size_t ci = 0u; ci < ncands && n_ck < 16u; ++ci) {
+            VkSpecConstEntry specs[7] = {
+                {0u, (uint32_t)cands[ci].row_stride}, {1u, (uint32_t)cands[ci].stride2}, {2u, (uint32_t)cands[ci].smem_elems_per_buf},
+                {3u, (plan->sign > 0) ? 1u : 0u},     {4u, 0u},                          {5u, 0u},
+                {15u, plan->df_use_veltkamp ? 1u : 0u},
+            };
+            size_t nspecs = (plan->prec == VK_PREC_DF) ? 7u : 6u;
+            cand_keys[n_ck++] = vk_pipe_key_make(cands[ci].shader_id, 3u, 16u, specs, nspecs, 0u);
+        }
+        (void)vk_ctx_precompile_pipelines_parallel(plan->ctx, cand_keys, n_ck, true);
+
         SpTuneCtx tc = {plan, cands, &batch, vk_buf_slice(&ba, 0, bytes), vk_buf_slice(&bb, 0, bytes), bs};
+        vk_ctx_autotune_push();
         VkInterleavedBenchResult res = vk_run_interleaved_bench(ncands, sp_bench_run, sp_bench_conserv, &tc, 5, 2.0, 12, 0.03, 0.08);
+        vk_ctx_autotune_pop();
         if (res.ok) {
             winner = (int)res.chosen_idx;
             if (allow_cache || force_tune) {

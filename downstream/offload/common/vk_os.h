@@ -180,8 +180,10 @@ static inline bool vk_os_amd_kfd_l2_bytes(uint32_t vendor_id, uint32_t device_id
 
 #else /* POSIX (Linux / macOS) */
 
+#    include <dirent.h>
 #    include <dlfcn.h>
 #    include <pthread.h>
+#    include <stdatomic.h>
 #    include <sys/stat.h>
 #    if defined(__APPLE__)
 #        include <sys/sysctl.h>
@@ -431,5 +433,226 @@ static inline bool vk_os_amd_kfd_l2_bytes(uint32_t vendor_id, uint32_t device_id
 }
 
 #endif /* _WIN32 */
+
+/* ============================================================================
+ * Cross-Platform Work-Stealing Threadpool & Cache Maintenance Helpers
+ * ============================================================================ */
+
+typedef void (*vk_parallel_fn)(size_t idx, size_t worker_id, void* ud);
+
+#if defined(_WIN32)
+typedef struct VkParPoolState {
+    volatile LONG64 next_idx;
+    size_t n_items;
+    vk_parallel_fn fn;
+    void* ud;
+} VkParPoolState;
+
+typedef struct VkParWorkerArg {
+    VkParPoolState* st;
+    size_t worker_id;
+} VkParWorkerArg;
+
+static DWORD WINAPI vk_par_worker_win(LPVOID p) {
+    VkParWorkerArg* a = (VkParWorkerArg*)p;
+    VkParPoolState* st = a->st;
+    size_t wid = a->worker_id;
+    for (;;) {
+        LONG64 i = InterlockedIncrement64(&st->next_idx) - 1;
+        if (i < 0 || (size_t)i >= st->n_items) break;
+        st->fn((size_t)i, wid, st->ud);
+    }
+    return 0;
+}
+
+static inline size_t vk_parallel_for(size_t n_items, size_t max_workers, vk_parallel_fn fn, void* ud) {
+    if (n_items == 0u || !fn) return 0u;
+    size_t nw = max_workers;
+    if (nw == 0u) {
+        long ncpu = vk_os_cpu_count();
+        nw = (ncpu > 1) ? (size_t)ncpu : 1u;
+    }
+    const char* env_t = getenv("IHSNPEAKS_VK_COMPILE_THREADS");
+    if (env_t && env_t[0] != '\0') {
+        int ov = atoi(env_t);
+        if (ov >= 1) nw = (size_t)ov;
+    }
+    if (nw > n_items) nw = n_items;
+    if (nw > 32u) nw = 32u;
+    if (nw <= 1u) {
+        for (size_t i = 0u; i < n_items; ++i) fn(i, 0u, ud);
+        return 1u;
+    }
+    VkParPoolState st = {0, n_items, fn, ud};
+    HANDLE ths[32];
+    VkParWorkerArg args[32];
+    size_t spawned = 0u;
+    for (size_t w = 1u; w < nw; ++w) {
+        args[w].st = &st;
+        args[w].worker_id = w;
+        ths[w] = CreateThread(nullptr, 0, vk_par_worker_win, &args[w], 0, nullptr);
+        if (ths[w]) ++spawned;
+    }
+    VkParWorkerArg main_arg = {&st, 0u};
+    vk_par_worker_win(&main_arg);
+    for (size_t w = 1u; w < nw; ++w) {
+        if (ths[w]) {
+            WaitForSingleObject(ths[w], INFINITE);
+            CloseHandle(ths[w]);
+        }
+    }
+    return spawned + 1u;
+}
+
+static inline bool vk_os_pci_is_suspended(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t fn, bool* out_has_pm) {
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)fn;
+    if (out_has_pm) *out_has_pm = false;
+    return false;
+}
+
+static inline void vk_os_prune_pipe_caches(const char* dir, const char* current_hash, const uint64_t* keep_vd, size_t n_keep) {
+    (void)dir;
+    (void)current_hash;
+    (void)keep_vd;
+    (void)n_keep;
+}
+#else
+typedef struct VkParPoolState {
+    _Atomic size_t next_idx;
+    size_t n_items;
+    vk_parallel_fn fn;
+    void* ud;
+} VkParPoolState;
+
+typedef struct VkParWorkerArg {
+    VkParPoolState* st;
+    size_t worker_id;
+} VkParWorkerArg;
+
+static inline void* vk_par_worker_posix(void* p) {
+    VkParWorkerArg* a = (VkParWorkerArg*)p;
+    VkParPoolState* st = a->st;
+    size_t wid = a->worker_id;
+    for (;;) {
+        size_t i = atomic_fetch_add_explicit(&st->next_idx, 1u, memory_order_relaxed);
+        if (i >= st->n_items) break;
+        st->fn(i, wid, st->ud);
+    }
+    return nullptr;
+}
+
+static inline size_t vk_parallel_for(size_t n_items, size_t max_workers, vk_parallel_fn fn, void* ud) {
+    if (n_items == 0u || !fn) return 0u;
+    size_t nw = max_workers;
+    if (nw == 0u) {
+        long ncpu = vk_os_cpu_count();
+        nw = (ncpu > 1) ? (size_t)ncpu : 1u;
+    }
+    const char* env_t = getenv("IHSNPEAKS_VK_COMPILE_THREADS");
+    if (env_t && env_t[0] != '\0') {
+        int ov = atoi(env_t);
+        if (ov >= 1) nw = (size_t)ov;
+    }
+    if (nw > n_items) nw = n_items;
+    if (nw > 32u) nw = 32u;
+    if (nw <= 1u) {
+        for (size_t i = 0u; i < n_items; ++i) fn(i, 0u, ud);
+        return 1u;
+    }
+    VkParPoolState st;
+    atomic_init(&st.next_idx, 0u);
+    st.n_items = n_items;
+    st.fn = fn;
+    st.ud = ud;
+    pthread_t ths[32];
+    bool ok_th[32];
+    VkParWorkerArg args[32];
+    memset(ok_th, 0, sizeof(ok_th));
+    size_t spawned = 0u;
+    for (size_t w = 1u; w < nw; ++w) {
+        args[w].st = &st;
+        args[w].worker_id = w;
+        if (pthread_create(&ths[w], nullptr, vk_par_worker_posix, &args[w]) == 0) {
+            ok_th[w] = true;
+            ++spawned;
+        }
+    }
+    VkParWorkerArg main_arg = {&st, 0u};
+    vk_par_worker_posix(&main_arg);
+    for (size_t w = 1u; w < nw; ++w) {
+        if (ok_th[w]) pthread_join(ths[w], nullptr);
+    }
+    return spawned + 1u;
+}
+
+static inline bool vk_os_pci_is_suspended(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t fn, bool* out_has_pm) {
+    if (out_has_pm) *out_has_pm = false;
+#    if defined(__APPLE__)
+    (void)domain;
+    (void)bus;
+    (void)dev;
+    (void)fn;
+    return false;
+#    else
+    char path[160], buf[64];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/power/control", domain, bus, dev, fn);
+    FILE* fc = fopen(path, "r");
+    if (fc) {
+        if (fgets(buf, sizeof(buf), fc) && strncmp(buf, "auto", 4) == 0 && out_has_pm) {
+            *out_has_pm = true;
+        }
+        fclose(fc);
+    }
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%x/power/runtime_status", domain, bus, dev, fn);
+    FILE* fs = fopen(path, "r");
+    if (!fs) return false;
+    bool susp = false;
+    if (fgets(buf, sizeof(buf), fs)) {
+        susp = (strncmp(buf, "suspended", 9) == 0 || strncmp(buf, "suspending", 10) == 0);
+    }
+    fclose(fs);
+    return susp;
+#    endif
+}
+
+static inline void vk_os_prune_pipe_caches(const char* dir, const char* current_hash, const uint64_t* keep_vd, size_t n_keep) {
+    if (!dir || dir[0] == '\0') return;
+    DIR* d = opendir(dir);
+    if (!d) return;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != nullptr) {
+        const char* name = ent->d_name;
+        if (name[0] == '.') continue;
+        bool remove_it = false;
+        if (strstr(name, ".tmp.") != nullptr && (strncmp(name, "vk_pipe_", 8) == 0 || strncmp(name, "vulkan_", 7) == 0)) {
+            remove_it = true;
+        } else if (strncmp(name, "vk_pipe_", 8) == 0) {
+            unsigned v = 0u, dev = 0u;
+            char hbuf[64] = {0};
+            if (sscanf(name + 8, "%x_%x_%63[^.].bin", &v, &dev, hbuf) == 3) {
+                bool hash_ok = (current_hash && strcmp(hbuf, current_hash) == 0);
+                bool dev_ok = false;
+                uint64_t vd = ((uint64_t)v << 32) | (uint64_t)dev;
+                for (size_t k = 0u; k < n_keep; ++k) {
+                    if (keep_vd[k] == vd) {
+                        dev_ok = true;
+                        break;
+                    }
+                }
+                if (!hash_ok || !dev_ok) remove_it = true;
+            }
+        }
+        if (remove_it) {
+            char full[768];
+            snprintf(full, sizeof(full), "%s/%s", dir, name);
+            (void)unlink(full);
+        }
+    }
+    closedir(d);
+}
+#endif
 
 #endif /* TLS_VK_OS_H */

@@ -22,6 +22,35 @@ static inline bool cpu_scaling_cache_path(char *out, size_t cap) {
     return n > 0 && (size_t)n < cap;
 }
 
+static inline bool cpu_parse_fft_ns_csv(const char *csv, double out[NUFFT1_FFT_TABLE_LEN]) {
+    if (!csv || !out) return false;
+    double tmp[NUFFT1_FFT_TABLE_LEN];
+    const char *p = csv;
+    for (int i = 0; i < NUFFT1_FFT_TABLE_LEN; ++i) {
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p || !(v >= 0.0)) return false;
+        tmp[i] = v;
+        p = end;
+        if (i + 1 < NUFFT1_FFT_TABLE_LEN) {
+            if (*p != ',') return false;
+            ++p;
+        }
+    }
+    memcpy(out, tmp, sizeof(tmp));
+    return true;
+}
+
+static inline void cpu_format_fft_ns_csv(const double vals[NUFFT1_FFT_TABLE_LEN], char *buf, size_t cap) {
+    size_t pos = 0U;
+    buf[0] = '\0';
+    for (int i = 0; i < NUFFT1_FFT_TABLE_LEN && pos + 2U < cap; ++i) {
+        int n = snprintf(buf + pos, cap - pos, "%s%.2f", (i > 0) ? "," : "", vals[i]);
+        if (n <= 0) break;
+        pos += (size_t)n;
+    }
+}
+
 static inline bool cpu_scaling_load_variant(const char *variant_name, nufft1_scaling_t *out, conv_scaling_t *conv_out, char *best_variant_out, size_t best_cap,
                                             double *cpu_lc_per_s_out) {
     char path[512];
@@ -89,6 +118,16 @@ static inline bool cpu_scaling_load_variant(const char *variant_name, nufft1_sca
             tmp.pswf43_gamma = strtod(v, NULL);
         else if (strcmp(k, "bench_score_ns") == 0)
             tmp.bench_score_ns = strtod(v, NULL);
+        else if (strcmp(k, "fft_breadth_ns") == 0 && cpu_parse_fft_ns_csv(v, tmp.fft_breadth_ns))
+            tmp.phys_valid = 1;
+        else if (strcmp(k, "pswf43_pre_ns_pt") == 0)
+            tmp.pswf43_pre_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf43_spread_ns_pt") == 0)
+            tmp.pswf43_spread_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf21_pre_ns_pt") == 0)
+            tmp.pswf21_pre_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf21_spread_ns_pt") == 0)
+            tmp.pswf21_spread_ns_pt = strtod(v, NULL);
         else if (strcmp(k, "gb_strat") == 0 && conv_parse_bucket_csv(v, ctmp.gb_strat, CONV_STRAT_COUNT))
             has_conv = true;
         else if (strcmp(k, "bls_single_strat") == 0 && conv_parse_bucket_csv(v, ctmp.bls_single_strat, CONV_STRAT_COUNT))
@@ -121,9 +160,28 @@ typedef struct {
 
 typedef struct {
     char best_variant[64];
-    double cpu_lc_per_s;
-    double cpu_bls_pts_per_s; /* weighted M * nfreq * widths / s across host CPUs */
-    double cpu_gb_pts_per_s;  /* weighted M * nfreq / s across host CPUs */
+    double cpu_lc_per_s;      /* legacy fallback only */
+    double cpu_bls_pts_per_s; /* legacy fallback only */
+    double cpu_gb_pts_per_s;  /* legacy fallback only */
+    /* Physical single-thread CPU cost model constants (ns) + multi-core scaling */
+    int phys_model_valid;
+    double read_ns_per_pt;         /* .dat read + preprocess slope (ns/measurement) */
+    double read_file_ns;           /* per-file open/stat/close overhead (ns/file) */
+    double aov_solve_d2_ns;        /* AoV O(d^2) Levinson quadratic coeff (ns/freq) */
+    double aov_solve_d1_ns;        /* AoV Levinson linear coeff (ns/freq) */
+    double aov_solve_d0_ns;        /* AoV Levinson constant coeff (ns/freq) */
+    double aov_bayes_extra_ns;     /* extra Bayes lnFAP/Pochhammer cost (ns/freq) */
+    double ihs_d1_ns;              /* IHS per-harmonic accumulation cost (ns/freq) */
+    double ihs_d0_ns;              /* IHS base deconv/power cost (ns/freq) */
+    double sort_csort_ns_pt;       /* counting sort (csort-6..10) slope (ns/pt) */
+    double sort_csort_bin_ns;      /* counting sort per-bin histogram/prefix (ns/bin) */
+    double sort_rhsort_ns_pt;      /* Robin Hood sort (M <= 128) (ns/pt) */
+    double sort_radix_ns_pt;       /* 2-pass 8+8-bit LSD radix sort (M > 128) (ns/pt) */
+    double bls_prefix_ns_pt;       /* BLS unpack + prefix-sum build (ns/pt/freq) */
+    double bls_scan_ns_pt_w;       /* BLS boxcar width scan (ns/pt/width/freq) */
+    double gb_blur_ns_pt;          /* GB unpack + 4-pass blur (ns/pt/freq) */
+    double cpu_eff_threads_batch;  /* measured effective parallel speedup in batch mode */
+    double cpu_eff_threads_single; /* measured effective parallel speedup in single-target mode */
     cpu_scaling_entry_t entries[32];
     int n_entries;
 } cpu_scaling_cache_t;
@@ -169,6 +227,41 @@ static inline bool cpu_scaling_cache_load(cpu_scaling_cache_t *cache) {
                 cache->cpu_bls_pts_per_s = strtod(v, NULL);
             } else if (strcmp(k, "cpu_gb_pts_per_s") == 0) {
                 cache->cpu_gb_pts_per_s = strtod(v, NULL);
+            } else if (strcmp(k, "read_ns_per_pt") == 0) {
+                cache->read_ns_per_pt = strtod(v, NULL);
+                cache->phys_model_valid = 1;
+            } else if (strcmp(k, "read_file_ns") == 0) {
+                cache->read_file_ns = strtod(v, NULL);
+            } else if (strcmp(k, "aov_solve_d2_ns") == 0) {
+                cache->aov_solve_d2_ns = strtod(v, NULL);
+            } else if (strcmp(k, "aov_solve_d1_ns") == 0) {
+                cache->aov_solve_d1_ns = strtod(v, NULL);
+            } else if (strcmp(k, "aov_solve_d0_ns") == 0) {
+                cache->aov_solve_d0_ns = strtod(v, NULL);
+            } else if (strcmp(k, "aov_bayes_extra_ns") == 0) {
+                cache->aov_bayes_extra_ns = strtod(v, NULL);
+            } else if (strcmp(k, "ihs_d1_ns") == 0) {
+                cache->ihs_d1_ns = strtod(v, NULL);
+            } else if (strcmp(k, "ihs_d0_ns") == 0) {
+                cache->ihs_d0_ns = strtod(v, NULL);
+            } else if (strcmp(k, "sort_csort_ns_pt") == 0) {
+                cache->sort_csort_ns_pt = strtod(v, NULL);
+            } else if (strcmp(k, "sort_csort_bin_ns") == 0) {
+                cache->sort_csort_bin_ns = strtod(v, NULL);
+            } else if (strcmp(k, "sort_rhsort_ns_pt") == 0) {
+                cache->sort_rhsort_ns_pt = strtod(v, NULL);
+            } else if (strcmp(k, "sort_radix_ns_pt") == 0) {
+                cache->sort_radix_ns_pt = strtod(v, NULL);
+            } else if (strcmp(k, "bls_prefix_ns_pt") == 0) {
+                cache->bls_prefix_ns_pt = strtod(v, NULL);
+            } else if (strcmp(k, "bls_scan_ns_pt_w") == 0) {
+                cache->bls_scan_ns_pt_w = strtod(v, NULL);
+            } else if (strcmp(k, "gb_blur_ns_pt") == 0) {
+                cache->gb_blur_ns_pt = strtod(v, NULL);
+            } else if (strcmp(k, "cpu_eff_threads_batch") == 0) {
+                cache->cpu_eff_threads_batch = strtod(v, NULL);
+            } else if (strcmp(k, "cpu_eff_threads_single") == 0) {
+                cache->cpu_eff_threads_single = strtod(v, NULL);
             }
             continue;
         }
@@ -198,6 +291,16 @@ static inline bool cpu_scaling_cache_load(cpu_scaling_cache_t *cache) {
             s->pswf43_gamma = strtod(v, NULL);
         else if (strcmp(k, "bench_score_ns") == 0)
             s->bench_score_ns = strtod(v, NULL);
+        else if (strcmp(k, "fft_breadth_ns") == 0 && cpu_parse_fft_ns_csv(v, s->fft_breadth_ns))
+            s->phys_valid = 1;
+        else if (strcmp(k, "pswf43_pre_ns_pt") == 0)
+            s->pswf43_pre_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf43_spread_ns_pt") == 0)
+            s->pswf43_spread_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf21_pre_ns_pt") == 0)
+            s->pswf21_pre_ns_pt = strtod(v, NULL);
+        else if (strcmp(k, "pswf21_spread_ns_pt") == 0)
+            s->pswf21_spread_ns_pt = strtod(v, NULL);
         else if (strcmp(k, "gb_strat") == 0 && conv_parse_bucket_csv(v, c->gb_strat, CONV_STRAT_COUNT))
             c->valid = 1U;
         else if (strcmp(k, "bls_single_strat") == 0 && conv_parse_bucket_csv(v, c->bls_single_strat, CONV_STRAT_COUNT))
@@ -235,21 +338,8 @@ static inline void cpu_scaling_cache_upsert(cpu_scaling_cache_t *cache, const ch
     }
 }
 
-static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s,
-                                               double cpu_bls_pts_per_s, double cpu_gb_pts_per_s);
-
 static inline bool cpu_scaling_cache_save(const cpu_scaling_cache_t *cache) {
     if (!cache) return false;
-    return cpu_scaling_save_entries_ex(cache->entries, cache->n_entries, cache->best_variant, cache->cpu_lc_per_s, cache->cpu_bls_pts_per_s,
-                                       cache->cpu_gb_pts_per_s);
-}
-
-static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s) {
-    return cpu_scaling_save_entries_ex(entries, n_entries, best_variant, cpu_lc_per_s, 0.0, 0.0);
-}
-
-static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s,
-                                               double cpu_bls_pts_per_s, double cpu_gb_pts_per_s) {
     const char *home = getenv("HOME");
     if (!home || home[0] == '\0') return false;
     char dir[512], path[576], tmp[600];
@@ -260,16 +350,35 @@ static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entrie
 
     FILE *fp = fopen(tmp, "w");
     if (!fp) return false;
-    fprintf(fp, "# ihsnpeaks host CPU NuFFT + convolution scaling constants v2\n");
-    fprintf(fp, "best_variant=%s\n", (best_variant && best_variant[0]) ? best_variant : IHSNPEAKS_VARIANT_NAME);
-    fprintf(fp, "cpu_lc_per_s=%.3f\n", cpu_lc_per_s);
-    if (cpu_bls_pts_per_s > 0.0) fprintf(fp, "cpu_bls_pts_per_s=%.3f\n", cpu_bls_pts_per_s);
-    if (cpu_gb_pts_per_s > 0.0) fprintf(fp, "cpu_gb_pts_per_s=%.3f\n", cpu_gb_pts_per_s);
+    fprintf(fp, "# ihsnpeaks host CPU NuFFT + convolution physical scaling constants v3\n");
+    fprintf(fp, "best_variant=%s\n", (cache->best_variant[0]) ? cache->best_variant : IHSNPEAKS_VARIANT_NAME);
+    if (cache->cpu_lc_per_s > 0.0) fprintf(fp, "cpu_lc_per_s=%.3f\n", cache->cpu_lc_per_s);
+    if (cache->cpu_bls_pts_per_s > 0.0) fprintf(fp, "cpu_bls_pts_per_s=%.3f\n", cache->cpu_bls_pts_per_s);
+    if (cache->cpu_gb_pts_per_s > 0.0) fprintf(fp, "cpu_gb_pts_per_s=%.3f\n", cache->cpu_gb_pts_per_s);
+    if (cache->phys_model_valid) {
+        fprintf(fp, "read_ns_per_pt=%.4f\n", cache->read_ns_per_pt);
+        fprintf(fp, "read_file_ns=%.2f\n", cache->read_file_ns);
+        fprintf(fp, "aov_solve_d2_ns=%.6f\n", cache->aov_solve_d2_ns);
+        fprintf(fp, "aov_solve_d1_ns=%.6f\n", cache->aov_solve_d1_ns);
+        fprintf(fp, "aov_solve_d0_ns=%.6f\n", cache->aov_solve_d0_ns);
+        fprintf(fp, "aov_bayes_extra_ns=%.6f\n", cache->aov_bayes_extra_ns);
+        fprintf(fp, "ihs_d1_ns=%.6f\n", cache->ihs_d1_ns);
+        fprintf(fp, "ihs_d0_ns=%.6f\n", cache->ihs_d0_ns);
+        fprintf(fp, "sort_csort_ns_pt=%.6f\n", cache->sort_csort_ns_pt);
+        fprintf(fp, "sort_csort_bin_ns=%.6f\n", cache->sort_csort_bin_ns);
+        fprintf(fp, "sort_rhsort_ns_pt=%.6f\n", cache->sort_rhsort_ns_pt);
+        fprintf(fp, "sort_radix_ns_pt=%.6f\n", cache->sort_radix_ns_pt);
+        fprintf(fp, "bls_prefix_ns_pt=%.6f\n", cache->bls_prefix_ns_pt);
+        fprintf(fp, "bls_scan_ns_pt_w=%.6f\n", cache->bls_scan_ns_pt_w);
+        fprintf(fp, "gb_blur_ns_pt=%.6f\n", cache->gb_blur_ns_pt);
+        fprintf(fp, "cpu_eff_threads_batch=%.3f\n", cache->cpu_eff_threads_batch);
+        fprintf(fp, "cpu_eff_threads_single=%.3f\n", cache->cpu_eff_threads_single);
+    }
     fprintf(fp, "\n");
-    for (int i = 0; i < n_entries; ++i) {
-        const nufft1_scaling_t *s = &entries[i].scaling;
-        const conv_scaling_t *c = &entries[i].conv;
-        fprintf(fp, "[%s]\n", entries[i].name);
+    for (int i = 0; i < cache->n_entries; ++i) {
+        const nufft1_scaling_t *s = &cache->entries[i].scaling;
+        const conv_scaling_t *c = &cache->entries[i].conv;
+        fprintf(fp, "[%s]\n", cache->entries[i].name);
         fprintf(fp, "f_alpha=%.9g\n", s->f_alpha);
         fprintf(fp, "f_b_alpha=%.9g\n", s->f_b_alpha);
         fprintf(fp, "f_b_fft_ratio=%.9g\n", s->f_b_fft_ratio);
@@ -282,6 +391,15 @@ static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entrie
         fprintf(fp, "pswf43_pre=%.9g\n", s->pswf43_pre);
         fprintf(fp, "pswf43_gamma=%.9g\n", s->pswf43_gamma);
         fprintf(fp, "bench_score_ns=%.6f\n", s->bench_score_ns);
+        if (s->phys_valid) {
+            char fcsv[256];
+            cpu_format_fft_ns_csv(s->fft_breadth_ns, fcsv, sizeof(fcsv));
+            fprintf(fp, "fft_breadth_ns=%s\n", fcsv);
+            fprintf(fp, "pswf43_pre_ns_pt=%.6f\n", s->pswf43_pre_ns_pt);
+            fprintf(fp, "pswf43_spread_ns_pt=%.6f\n", s->pswf43_spread_ns_pt);
+            fprintf(fp, "pswf21_pre_ns_pt=%.6f\n", s->pswf21_pre_ns_pt);
+            fprintf(fp, "pswf21_spread_ns_pt=%.6f\n", s->pswf21_spread_ns_pt);
+        }
         if (c->valid) {
             char csv[64];
             conv_format_bucket_csv(c->gb_strat, csv, sizeof(csv));
@@ -299,6 +417,23 @@ static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entrie
     }
     fclose(fp);
     return rename(tmp, path) == 0;
+}
+
+static inline bool cpu_scaling_save_entries_ex(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s,
+                                               double cpu_bls_pts_per_s, double cpu_gb_pts_per_s) {
+    cpu_scaling_cache_t cache;
+    if (!cpu_scaling_cache_load(&cache)) memset(&cache, 0, sizeof(cache));
+    if (best_variant && best_variant[0]) snprintf(cache.best_variant, sizeof(cache.best_variant), "%s", best_variant);
+    if (cpu_lc_per_s > 0.0) cache.cpu_lc_per_s = cpu_lc_per_s;
+    if (cpu_bls_pts_per_s > 0.0) cache.cpu_bls_pts_per_s = cpu_bls_pts_per_s;
+    if (cpu_gb_pts_per_s > 0.0) cache.cpu_gb_pts_per_s = cpu_gb_pts_per_s;
+    cache.n_entries = (n_entries < 32) ? n_entries : 32;
+    for (int i = 0; i < cache.n_entries; ++i) cache.entries[i] = entries[i];
+    return cpu_scaling_cache_save(&cache);
+}
+
+static inline bool cpu_scaling_save_entries(const cpu_scaling_entry_t *entries, int n_entries, const char *best_variant, double cpu_lc_per_s) {
+    return cpu_scaling_save_entries_ex(entries, n_entries, best_variant, cpu_lc_per_s, 0.0, 0.0);
 }
 
 static inline void cpu_scaling_apply_cached(void) {

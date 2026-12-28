@@ -33,6 +33,7 @@ typedef int (*pfn_fastchi2_peaks)(const double *, const float *, const float *, 
 typedef int (*pfn_ihs_peaks)(const double *, const float *, const float *, int, double, double, int, int, int, int, int, float, float, int,
                              ihs_vk_peak_out_t *, int *, int *);
 typedef int (*pfn_generate_cache)(int, int);
+typedef int (*pfn_finalize_caches)(const int *, int);
 typedef int (*pfn_eval_grid)(const double *, const float *, int, double, double, int, const VkCEvalConfig *, int, float *, VkCEvalPeakOut *, int *, int *);
 typedef int (*pfn_nufft_eval_peaks)(int, int, const double *, const float *, const float *, int, double, double, int, int, int, int, const VkCEvalConfig *,
                                     int, float *, VkCEvalPeakOut *, int *, int *);
@@ -54,6 +55,7 @@ static pfn_fastchi2_peaks g_fn_h_fc2_peaks = NULL;
 static pfn_ihs_peaks g_fn_f_ihs_peaks = NULL;
 static pfn_ihs_peaks g_fn_h_ihs_peaks = NULL;
 static pfn_generate_cache g_fn_gen_cache = NULL;
+static pfn_finalize_caches g_fn_finalize_caches = NULL;
 static pfn_generate_cache g_fn_set_streams = NULL;
 static pfn_eval_grid g_fn_eval_grid = NULL;
 static pfn_nufft_eval_peaks g_fn_nufft_eval_peaks = NULL;
@@ -131,6 +133,7 @@ static int load_embedded_engine(const uint8_t *bytes, size_t size, char *err, si
     g_fn_f_ihs_peaks = (pfn_ihs_peaks)dlsym(g_engine_lib, "tls_vk_f_ihs_peaks");
     g_fn_h_ihs_peaks = (pfn_ihs_peaks)dlsym(g_engine_lib, "tls_vk_h_ihs_peaks");
     g_fn_gen_cache = (pfn_generate_cache)dlsym(g_engine_lib, "tls_vk_generate_device_cache");
+    g_fn_finalize_caches = (pfn_finalize_caches)dlsym(g_engine_lib, "tls_vk_finalize_device_caches");
     g_fn_set_streams = (pfn_generate_cache)dlsym(g_engine_lib, "tls_vk_set_device_streams");
     g_fn_eval_grid = (pfn_eval_grid)dlsym(g_engine_lib, "tls_vk_eval_grid");
     g_fn_nufft_eval_peaks = (pfn_nufft_eval_peaks)dlsym(g_engine_lib, "tls_vk_nufft_eval_peaks");
@@ -230,6 +233,9 @@ static void *bridge_worker_thread(void *arg) {
                     break;
                 case IHS_VK_OP_MEASURE_LATENCIES:
                     rc = g_fn_measure_latencies ? g_fn_measure_latencies(s->device_id, s->latency_out) : -7;
+                    break;
+                case IHS_VK_OP_FINALIZE_CACHES:
+                    rc = g_fn_finalize_caches ? g_fn_finalize_caches(s->enabled_ids, s->n_enabled_ids) : -7;
                     break;
                 default:
                     rc = -1;

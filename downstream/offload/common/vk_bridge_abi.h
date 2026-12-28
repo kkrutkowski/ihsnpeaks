@@ -38,6 +38,7 @@ enum {
     IHS_VK_OP_NUFFT_EVAL_PEAKS = 14,
     IHS_VK_OP_QUERY_EVAL_FP64 = 15,
     IHS_VK_OP_MEASURE_LATENCIES = 16,
+    IHS_VK_OP_FINALIZE_CACHES = 17,
     IHS_VK_OP_SHUTDOWN = 99,
 };
 
@@ -78,6 +79,8 @@ typedef struct ihs_vk_bridge_slot_t {
     const VkCEvalConfig *eval_cfg;
     VkCEvalPeakOut *eval_peaks_out;
     VkCDeviceLatencyInfo *latency_out;
+    const int *enabled_ids;
+    int n_enabled_ids;
 
     char err_msg[512];
 } ihs_vk_bridge_slot_t;

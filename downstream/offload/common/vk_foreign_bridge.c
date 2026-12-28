@@ -515,6 +515,17 @@ int ihs_vk_generate_device_cache(int device_id, int level) {
     return rc;
 }
 
+int ihs_vk_finalize_device_caches(const int *enabled_ids, int n_enabled) {
+    if (!bridge_ensure()) return -7;
+    int idx = acquire_slot();
+    ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
+    s->enabled_ids = enabled_ids;
+    s->n_enabled_ids = n_enabled;
+    int rc = dispatch_slot(idx, IHS_VK_OP_FINALIZE_CACHES);
+    release_slot(idx);
+    return rc;
+}
+
 int ihs_vk_set_device_streams(int device_id, int n_streams) {
     if (!bridge_ensure()) return -7;
     int idx = acquire_slot();
@@ -648,6 +659,10 @@ int ihs_vk_run_ihs_peaks(bool fp16, const double *t, const float *y, const float
 
 int ihs_vk_generate_device_cache(int device_id, int level) {
     return vk_engine_generate_device_cache(device_id, level);
+}
+
+int ihs_vk_finalize_device_caches(const int *enabled_ids, int n_enabled) {
+    return vk_engine_finalize_device_caches(enabled_ids, n_enabled);
 }
 
 int ihs_vk_set_device_streams(int device_id, int n_streams) {

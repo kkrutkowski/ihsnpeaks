@@ -26,6 +26,7 @@ typedef struct VkNufft1LaunchConfig {
     size_t chunk_bytes_override;
     bool use_geo_scale_fp16; /* true = geo-mean-1 FP16 table (FP16 IHS) */
     bool use_fp64_precomp;   /* true = native FP64 points/weights/deconv-table */
+    bool force_spread_exact; /* true = during --generate M-bin sweep, don't use nearest-bin fallback */
 } VkNufft1LaunchConfig;
 
 static inline VkNufft1LaunchConfig vk_nufft1_launch_config_default(void) {

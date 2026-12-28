@@ -1378,6 +1378,16 @@ static bool allocate_window_buckets(VkNufft1Plan* plan) {
     return true;
 }
 
+static int spread_m_bin_for(int M) {
+    if (M <= 32) return 0;
+    int lg = 0;
+    while (lg < 20 && (1 << (lg + 1)) <= M) ++lg;
+    int bin = lg - 5; /* 32->0, 64->1, 128->2, ..., 262144->13 */
+    if (bin < 0) bin = 0;
+    if (bin > 13) bin = 13;
+    return bin;
+}
+
 bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind prec, int sign, int M, int N, int w, VkPswfMode mode, size_t max_bs,
                          const VkNufft1LaunchConfig* cfg) {
     memset(plan, 0, sizeof(*plan));
@@ -1449,8 +1459,8 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
     size_t chosen_spread = 0;
     bool need_spread_tune = false;
     bool has_spread_ov = plan->launch_cfg.spread_variant_override[0] != '\0' || plan->launch_cfg.fft_cfg.allow_emulated_local_mem;
-    bool allow_rt_tune = (M >= 512) || (plan->max_bs >= 8u) || (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_FORCE);
-    int m_bin = (M <= 256) ? 0 : ((M <= 1536) ? 1 : ((M <= 8192) ? 2 : ((M <= 40960) ? 3 : 4)));
+    bool allow_rt_tune = (M >= 32) || (plan->max_bs >= 8u) || (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_FORCE);
+    int m_bin = spread_m_bin_for(M);
     int bs_bin = (max_bs <= 2u) ? 0 : ((max_bs <= 8u) ? 1 : 2);
     char spr_slot[64], spr_key[512];
     snprintf(spr_slot, sizeof(spr_slot), "nufft1_spr5_w%d_m%d_b%d", w, m_bin, bs_bin);
@@ -1471,7 +1481,13 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
         }
     } else if (plan->launch_cfg.fft_cfg.autotune == VK_AUTOTUNE_AUTO && !has_spread_ov) {
         VkAutotuneEntry cached = {0};
-        if (vk_autotune_cache_get(plan->cache_path, spr_key, &cached)) {
+        bool got_entry = vk_autotune_cache_get(plan->cache_path, spr_key, &cached);
+        if (!got_entry && !plan->launch_cfg.force_spread_exact) {
+            /* Nearest-neighbor fallback for the same (prec, logN, w) eliminates multi-second
+             * mid-batch autotune stalls on varied-M light-curve batches like LMC_ECL. */
+            got_entry = vk_autotune_cache_get_nearest_spread(plan->cache_path, dev_cfg, vk_prec_tag(prec), plan->log_nfft, plan->sign, w, m_bin, bs_bin, &cached);
+        }
+        if (got_entry) {
             for (size_t i = 0; i < ncands; ++i) {
                 if (strcmp(cands[i].variant_id, cached.variant_id) == 0) {
                     chosen_spread = i;
@@ -1623,9 +1639,63 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                         vk_batch_upload_sync(&init_batch, h_w, vk_buf_slice(&plan->d_weights, 0, VK_WHOLE_SIZE), (size_t)M * (size_t)w * plan->scalar_bytes) &&
                         vk_batch_upload_sync(&init_batch, h_shift, vk_buf_slice(&plan->d_shift, 0, VK_WHOLE_SIZE), (size_t)M * plan->complex_bytes);
                     if (up_ok) {
+                        vk_ctx_autotune_push();
                         VkBucketCacheEntry bcache[16];
                         memset(bcache, 0, sizeof(bcache));
                         size_t bcache_len = 0;
+
+                        /* Precompile Phase A candidate spreading pipelines in parallel into scratch cache */
+                        {
+                            VkPipeKey sp_keys[24];
+                            size_t n_spk = 0u;
+                            for (size_t k = 0u; k < n_pa && n_spk < 24u; ++k) {
+                                const VkSpreadConfig* sc = &cands[phase_a[k]].cfg;
+                                if (sc->use_point_atomic) {
+                                    uint32_t tj = (uint32_t)(sc->t_j > 0 ? sc->t_j : 1);
+                                    uint32_t mp = (tj > 1u && tj < (uint32_t)plan->w) ? 1u : 0u;
+                                    VkSpecConstEntry specs[5] = {
+                                        {0u, (uint32_t)sc->wg_size}, {1u, (uint32_t)plan->w}, {2u, tj}, {3u, (uint32_t)log2_pow2_i((int)tj)}, {4u, mp},
+                                    };
+                                    sp_keys[n_spk++] = vk_pipe_key_make(shader_spread_point_atomic(plan->prec), 5u, sizeof(VkSpreadPointAtomicPush), specs, 5u, 0u);
+                                } else if (sc->use_smem && sc->use_reg_acc) {
+                                    int q_val = sc->win_elems / (sc->t_j > 0 ? sc->t_j : 1);
+                                    VkShaderId sid = shader_spread_reg(plan->prec, q_val);
+                                    if (sid != VK_SHADER_COUNT) {
+                                        uint32_t sy_s = (uint32_t)(sc->b_per_wg + 1);
+                                        uint32_t mp = (sc->t_j < plan->w) ? 1u : 0u;
+                                        uint32_t ti = (sc->num_wins > 1) ? 1u : 0u;
+                                        VkSpecConstEntry specs[14] = {
+                                            {0u, (uint32_t)sc->wg_size},          {1u, (uint32_t)plan->w},
+                                            {2u, (uint32_t)sc->t_j},              {3u, (uint32_t)log2_pow2_i(sc->t_j)},
+                                            {4u, (uint32_t)sc->b_per_wg},         {5u, (uint32_t)sc->tile_m},
+                                            {6u, (uint32_t)log2_pow2_i(sc->tile_m)}, {9u, (uint32_t)sc->tile_m * sy_s},
+                                            {10u, (uint32_t)sc->tile_m * (uint32_t)plan->w}, {11u, mp},
+                                            {12u, 1u},                            {13u, 1u},
+                                            {14u, ti},                            {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
+                                        };
+                                        size_t nspec = (plan->prec == VK_PREC_DF) ? 14u : 13u;
+                                        sp_keys[n_spk++] = vk_pipe_key_make(sid, 9u, sizeof(VkSpreadPush), specs, nspec, 0u);
+                                    }
+                                } else if (sc->use_smem) {
+                                    uint32_t sy_s = (uint32_t)(sc->b_per_wg + 1);
+                                    uint32_t mp = (sc->t_j < plan->w) ? 1u : 0u;
+                                    uint32_t ti = (sc->num_wins > 1) ? 1u : 0u;
+                                    VkSpecConstEntry specs[15] = {
+                                        {0u, (uint32_t)sc->wg_size},          {1u, (uint32_t)plan->w},
+                                        {2u, (uint32_t)sc->t_j},              {3u, (uint32_t)log2_pow2_i(sc->t_j)},
+                                        {4u, (uint32_t)sc->b_per_wg},         {5u, (uint32_t)sc->tile_m},
+                                        {6u, (uint32_t)log2_pow2_i(sc->tile_m)}, {7u, (uint32_t)sc->grid_stride},
+                                        {8u, (uint32_t)(sc->b_per_wg * sc->grid_stride)}, {9u, (uint32_t)sc->tile_m * sy_s},
+                                        {10u, (uint32_t)sc->tile_m * (uint32_t)plan->w}, {11u, mp},
+                                        {12u, 1u},                            {14u, ti},
+                                        {15u, plan->fft_plan.df_use_veltkamp ? 1u : 0u},
+                                    };
+                                    size_t nspec = (plan->prec == VK_PREC_DF) ? 15u : 14u;
+                                    sp_keys[n_spk++] = vk_pipe_key_make(shader_spread_smem(plan->prec), 9u, sizeof(VkSpreadPush), specs, nspec, 0u);
+                                }
+                            }
+                            if (n_spk > 0u) (void)vk_ctx_precompile_pipelines_parallel(ctx, sp_keys, n_spk, true);
+                        }
 
                         for (size_t k = 0; k < n_pa; ++k) {
                             const VkSpreadConfig* sc = &cands[phase_a[k]].cfg;
@@ -1743,6 +1813,7 @@ bool vk_nufft1_plan_init(VkNufft1Plan* plan, VkDeviceContext* ctx, VkPrecKind pr
                             vk_buf_destroy(&bcache[bi].red);
                             vk_buf_destroy(&bcache[bi].ind);
                         }
+                        vk_ctx_autotune_pop();
                     }
                 }
                 free(h_y);

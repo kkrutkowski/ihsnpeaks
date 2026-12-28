@@ -909,6 +909,9 @@ typedef struct CacheFileTable {
 static vk_mutex_t g_cache_mtx = VK_MUTEX_INITIALIZER;
 static CacheFileTable* g_tables = nullptr;
 static size_t g_ntables = 0;
+static _Thread_local bool g_tls_autotune_persist = true;
+
+void vk_autotune_set_persist_enabled(bool enabled) { g_tls_autotune_persist = enabled; }
 
 static void mkdir_p_parent(const char* filepath) { vk_os_mkdir_p_parent(filepath); }
 
@@ -1046,11 +1049,92 @@ bool vk_autotune_cache_get(const char* path, const char* key, VkAutotuneEntry* o
     return found;
 }
 
+bool vk_autotune_cache_get_nearest_spread(const char* path, const VkDeviceFftConfig* cfg, const char* prec_tag_str, int logN, int sign, int w, int want_m_bin,
+                                          int want_bs_bin, VkAutotuneEntry* out) {
+    if (!path || !cfg || !out) return false;
+    char id_key[512];
+    vk_device_identity_key(cfg, id_key, sizeof(id_key));
+    char prefix[640];
+    snprintf(prefix, sizeof(prefix), "v1|%s|%s|%s|s%d|nufft1_spr5_w%d_m", vk_kernel_code_hash(), id_key, prec_tag_str ? prec_tag_str : "f", sign, w);
+    size_t plen = strlen(prefix);
+    char suffix[32];
+    snprintf(suffix, sizeof(suffix), "|logN=%d", logN);
+    size_t slen = strlen(suffix);
+
+    vk_mutex_lock(&g_cache_mtx);
+    CacheFileTable* t = get_or_load_table_unlocked(path);
+    bool found = false;
+    int best_dist = 1000000;
+    if (t) {
+        for (size_t i = 0; i < t->count; ++i) {
+            const char* k = t->rows[i].key;
+            size_t klen = strlen(k);
+            if (klen <= plen + slen) continue;
+            if (strncmp(k, prefix, plen) != 0) continue;
+            if (strcmp(k + klen - slen, suffix) != 0) continue;
+            int mb = -1, bb = -1;
+            if (sscanf(k + plen, "%d_b%d|", &mb, &bb) == 2 && mb >= 0 && bb >= 0) {
+                int dm = abs(mb - want_m_bin);
+                int db = abs(bb - want_bs_bin);
+                int dist = dm * 4 + db;
+                if (!found || dist < best_dist) {
+                    best_dist = dist;
+                    *out = t->rows[i].val;
+                    found = true;
+                }
+            }
+        }
+    }
+    vk_mutex_unlock(&g_cache_mtx);
+    return found;
+}
+
 void vk_autotune_cache_put(const char* path, const char* key, const VkAutotuneEntry* val) {
     vk_mutex_lock(&g_cache_mtx);
     CacheFileTable* t = get_or_load_table_unlocked(path);
     if (t) {
         table_upsert(t, key, val);
+        if (g_tls_autotune_persist) {
+            save_table_unlocked(t);
+        }
+    }
+    vk_mutex_unlock(&g_cache_mtx);
+}
+
+void vk_autotune_cache_prune(const char* path, const char* keep_code_hash, const char* const* disabled_dev_names, size_t n_disabled) {
+    if (!path || path[0] == '\0') return;
+    vk_mutex_lock(&g_cache_mtx);
+    CacheFileTable* t = get_or_load_table_unlocked(path);
+    if (t) {
+        size_t w = 0u;
+        for (size_t i = 0u; i < t->count; ++i) {
+            const char* k = t->rows[i].key;
+            /* Format: v1|<code_hash>|<device_name>|... */
+            bool drop = false;
+            const char* p1 = strchr(k, '|');
+            const char* p2 = p1 ? strchr(p1 + 1, '|') : nullptr;
+            const char* p3 = p2 ? strchr(p2 + 1, '|') : nullptr;
+            if (p1 && p2 && keep_code_hash && keep_code_hash[0] != '\0') {
+                size_t hlen = (size_t)(p2 - (p1 + 1));
+                if (hlen != strlen(keep_code_hash) || strncmp(p1 + 1, keep_code_hash, hlen) != 0) {
+                    drop = true;
+                }
+            }
+            if (!drop && p2 && p3 && disabled_dev_names && n_disabled > 0u) {
+                size_t dlen = (size_t)(p3 - (p2 + 1));
+                for (size_t d = 0u; d < n_disabled; ++d) {
+                    if (disabled_dev_names[d] && strlen(disabled_dev_names[d]) == dlen && strncmp(p2 + 1, disabled_dev_names[d], dlen) == 0) {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if (!drop) {
+                if (w != i) t->rows[w] = t->rows[i];
+                ++w;
+            }
+        }
+        t->count = w;
         save_table_unlocked(t);
     }
     vk_mutex_unlock(&g_cache_mtx);

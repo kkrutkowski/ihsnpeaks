@@ -13,6 +13,8 @@
 #include "common/vk_context.h"
 #include "periodogram/vk_peakscan.h"
 
+#define VK_EVAL_SMEM_MAX_M 1024
+
 typedef enum VkEvalMethodKind {
     VK_EVAL_METHOD_GBLS = 0,
     VK_EVAL_METHOD_GBAW = 1,

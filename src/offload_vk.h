@@ -87,7 +87,78 @@ typedef struct {
     double readback_gb_s;
     int eval_waves_per_cu;
     char pipe_cache_file[128];
+    /* Extended v3 hardware & GPU analytical model fields */
+    char pci_bdf[24];      /* e.g. "0000:01:00.0" or "" */
+    double d3cold_wake_ms; /* PCIe RTD3 wakeup penalty when runtime_status=suspended */
+    double vram_gb_s;      /* measured device-local STREAM Copy bandwidth (GB/s) */
+    double l2_mib;         /* effective GPU L2 cache size (MiB) */
+    int smem_eval_max_M;   /* max M that fits in SMEM for eval_* (e.g. 4096) */
+    int gpu_model_calibrated;
+    double gpu_nufft_ns_elem;         /* GPU NuFFT spread+FFT effective ns / (n_exec * N_est) */
+    double gpu_aov_d2_ns;             /* GPU AoV O(d^2) Levinson solve ns / (N_est * d^2) */
+    double gpu_dispatch_us;           /* per-target GPU dispatch/sync floor (us) */
+    double gpu_bls_smem_ns_pt;        /* GPU SMEM BLS ns / (M * nfreq * eff_w) */
+    double gpu_bls_glob_csort_ns_pt;  /* GPU global 10-bit sort+prefix ns / (M * nfreq) */
+    double gpu_bls_glob_rhsort_ns_pt; /* GPU global 16-bit sort+prefix ns / (M * nfreq) */
+    double gpu_bls_glob_scan_ns_pt_w; /* GPU global BLS scan ns / (M * nfreq * eff_w) */
+    double gpu_gb_smem_ns_pt;         /* GPU SMEM GB ns / (M * nfreq) */
+    double gpu_gb_glob_csort_ns_pt;   /* GPU global 10-bit GB ns / (M * nfreq) */
+    double gpu_gb_glob_rhsort_ns_pt;  /* GPU global 16-bit GB ns / (M * nfreq) */
 } offload_vk_device_tuning_t;
+
+typedef struct {
+    double cpu_sec;
+    double gpu_exec_sec;
+    double gpu_overhead_sec;
+    double gpu_total_sec;
+    double predicted_speedup;
+    double est_nfreq;
+    bool pci_suspended;
+    bool cache_warm;
+    bool gpu_vram_walled;
+    bool gpu_host_walled;
+    bool hybrid_active;
+} offload_vk_cost_report_t;
+
+static inline bool offload_vk_pci_bdf_is_suspended(const char *pci_bdf) {
+    if (!pci_bdf || pci_bdf[0] == '\0' || strcmp(pci_bdf, "-") == 0) return false;
+#    if defined(__linux__)
+    char path[160], buf[64];
+    int n = snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.32s/power/runtime_status", pci_bdf);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    bool susp = false;
+    if (fgets(buf, sizeof(buf), fp)) {
+        susp = (strncmp(buf, "suspended", 9) == 0 || strncmp(buf, "suspending", 10) == 0);
+    }
+    fclose(fp);
+    return susp;
+#    else
+    (void)pci_bdf;
+    return false;
+#    endif
+}
+
+static inline bool offload_vk_pci_bdf_has_auto_pm(const char *pci_bdf) {
+    if (!pci_bdf || pci_bdf[0] == '\0' || strcmp(pci_bdf, "-") == 0) return false;
+#    if defined(__linux__)
+    char path[160], buf[64];
+    int n = snprintf(path, sizeof(path), "/sys/bus/pci/devices/%.32s/power/control", pci_bdf);
+    if (n <= 0 || (size_t)n >= sizeof(path)) return false;
+    FILE *fp = fopen(path, "r");
+    if (!fp) return false;
+    bool is_auto = false;
+    if (fgets(buf, sizeof(buf), fp)) {
+        is_auto = (strncmp(buf, "auto", 4) == 0);
+    }
+    fclose(fp);
+    return is_auto;
+#    else
+    (void)pci_bdf;
+    return false;
+#    endif
+}
 
 static inline int offload_vk_spares_path(char *out, size_t out_sz) {
     const char *home = getenv("HOME");
@@ -127,9 +198,17 @@ static inline bool offload_vk_parse_tuning_line(const char *val_str, offload_vk_
     char pcache[128] = "-";
     double gs_ratio = 0.0;
     unsigned bls_rm = 0xEu, gb_rm = 0xEu; /* default: m3/m4/m6 on GPU, m2 on CPU */
-    int nf = sscanf(val_str, "%d|%llu|%llu|%u|%lf|%d|%d|%lf|%lf|%d|%d|%d|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%d|%127[^|\r\n]|%lf|%x|%x", &opt_s, &min_aov, &min_ihs,
-                    &max_m, &ratio, &auto_ok, &ev_cal, &bls_rat, &gb_rat, &bls_sp, &gb_sp, &ev_auto, &vk_init, &nc_ms, &nw_ms, &ec_ms, &ew_ms, &rb_ms, &rb_gbs,
-                    &ew_waves, pcache, &gs_ratio, &bls_rm, &gb_rm);
+    char bdf[24] = "-";
+    double d3_ms = 0.0, vram_gbs = 0.0, l2_mib = 0.0;
+    int smem_m = 4096;
+    double g_nufft = 0.0, g_aov2 = 0.0, g_disp = 0.0;
+    double g_bsm = 0.0, g_bcs = 0.0, g_brh = 0.0, g_bsc = 0.0, g_gsm = 0.0, g_gcs = 0.0, g_grh = 0.0;
+    int nf = sscanf(val_str,
+                    "%d|%llu|%llu|%u|%lf|%d|%d|%lf|%lf|%d|%d|%d|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%d|%127[^|\r\n]|%lf|%x|%x|"
+                    "%23[^|\r\n]|%lf|%lf|%lf|%d|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf|%lf",
+                    &opt_s, &min_aov, &min_ihs, &max_m, &ratio, &auto_ok, &ev_cal, &bls_rat, &gb_rat, &bls_sp, &gb_sp, &ev_auto, &vk_init, &nc_ms, &nw_ms,
+                    &ec_ms, &ew_ms, &rb_ms, &rb_gbs, &ew_waves, pcache, &gs_ratio, &bls_rm, &gb_rm, bdf, &d3_ms, &vram_gbs, &l2_mib, &smem_m, &g_nufft, &g_aov2,
+                    &g_disp, &g_bsm, &g_bcs, &g_brh, &g_bsc, &g_gsm, &g_gcs, &g_grh);
     if (nf < 6) return false;
     out->optimal_streams = (opt_s >= 1 && opt_s <= 32) ? opt_s : 0;
     out->min_spares_work_aov = (uint64_t)min_aov;
@@ -159,6 +238,26 @@ static inline bool offload_vk_parse_tuning_line(const char *val_str, offload_vk_
     if (nf >= 20) out->eval_waves_per_cu = ew_waves;
     if (nf >= 21 && strcmp(pcache, "-") != 0) {
         snprintf(out->pipe_cache_file, sizeof(out->pipe_cache_file), "%.127s", pcache);
+    }
+    if (nf >= 25 && strcmp(bdf, "-") != 0) {
+        snprintf(out->pci_bdf, sizeof(out->pci_bdf), "%.23s", bdf);
+    }
+    if (nf >= 26) out->d3cold_wake_ms = (d3_ms >= 0.0) ? d3_ms : 0.0;
+    if (nf >= 27) out->vram_gb_s = (vram_gbs > 0.0) ? vram_gbs : 0.0;
+    if (nf >= 28) out->l2_mib = (l2_mib > 0.0) ? l2_mib : 0.0;
+    if (nf >= 29) out->smem_eval_max_M = smem_m;
+    if (nf >= 39 && g_nufft > 0.0) {
+        out->gpu_model_calibrated = 1;
+        out->gpu_nufft_ns_elem = g_nufft;
+        out->gpu_aov_d2_ns = g_aov2;
+        out->gpu_dispatch_us = g_disp;
+        out->gpu_bls_smem_ns_pt = g_bsm;
+        out->gpu_bls_glob_csort_ns_pt = g_bcs;
+        out->gpu_bls_glob_rhsort_ns_pt = g_brh;
+        out->gpu_bls_glob_scan_ns_pt_w = g_bsc;
+        out->gpu_gb_smem_ns_pt = g_gsm;
+        out->gpu_gb_glob_csort_ns_pt = g_gcs;
+        out->gpu_gb_glob_rhsort_ns_pt = g_grh;
     }
     return true;
 }
@@ -215,18 +314,26 @@ static inline int offload_vk_save_device_tuning(const char *dev_name, const offl
 
     FILE *fw = fopen(path, "w");
     if (!fw) return -1;
-    fprintf(fw, "# ihsnpeaks vulkan device tuning (streams, spares, GB/BLS calibration, compile & readout latencies)\n");
+    fprintf(fw, "# ihsnpeaks vulkan device tuning v3 (streams, spares, GB/BLS calibration, latencies, PCIe D3cold & memory-wall model)\n");
     fprintf(fw,
             "# device_name|streams|min_aov|min_ihs|max_M|ratio|auto|eval_cal|bls_rat|gb_rat|bls_sp|gb_sp|eval_auto|"
-            "init_ms|nufft_cold_ms|nufft_warm_ms|eval_cold_ms|eval_warm_ms|rb_ms|rb_gbs|eval_waves|pipe_cache|gs_ratio|bls_rm|gb_rm\n");
+            "init_ms|nufft_cold_ms|nufft_warm_ms|eval_cold_ms|eval_warm_ms|rb_ms|rb_gbs|eval_waves|pipe_cache|gs_ratio|bls_rm|gb_rm|"
+            "pci_bdf|d3cold_ms|vram_gbs|l2_mib|smem_M|g_nufft|g_aov2|g_disp|g_bsm|g_bcs|g_brh|g_bsc|g_gsm|g_gcs|g_grh\n");
     for (int i = 0; i < n_kept; ++i) fprintf(fw, "%s\n", kept[i]);
     const char *pcache = (t->pipe_cache_file[0] != '\0') ? t->pipe_cache_file : "-";
+    const char *bdf = (t->pci_bdf[0] != '\0') ? t->pci_bdf : "-";
     double gs_rat = (t->gpu_spares_vs_cpu_ratio > t->gpu_vs_cpu_ratio) ? t->gpu_spares_vs_cpu_ratio : t->gpu_vs_cpu_ratio;
-    fprintf(fw, "%s|%d|%" PRIu64 "|%" PRIu64 "|%u|%.2f|%d|%d|%.2f|%.2f|%d|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.3f|%.2f|%d|%s|%.2f|%x|%x\n", dev_name,
-            t->optimal_streams, t->min_spares_work_aov, t->min_spares_work_ihs, t->max_spares_M, t->gpu_vs_cpu_ratio, t->auto_offload ? 1 : 0,
+    fprintf(fw,
+            "%s|%d|%" PRIu64 "|%" PRIu64
+            "|%u|%.2f|%d|%d|%.2f|%.2f|%d|%d|%d|%.2f|%.2f|%.2f|%.2f|%.2f|%.3f|%.2f|%d|%s|%.2f|%x|%x|"
+            "%s|%.1f|%.2f|%.2f|%d|%.5f|%.5f|%.2f|%.6f|%.6f|%.6f|%.6f|%.6f|%.6f|%.6f\n",
+            dev_name, t->optimal_streams, t->min_spares_work_aov, t->min_spares_work_ihs, t->max_spares_M, t->gpu_vs_cpu_ratio, t->auto_offload ? 1 : 0,
             t->eval_calibrated ? 1 : 0, t->bls_gpu_vs_cpu_ratio, t->gb_gpu_vs_cpu_ratio, t->bls_spares_beneficial, t->gb_spares_beneficial,
             t->eval_auto_offload ? 1 : 0, t->vk_init_ms, t->nufft_cold_compile_ms, t->nufft_warm_load_ms, t->eval_cold_compile_ms, t->eval_warm_load_ms,
-            t->readback_ms, t->readback_gb_s, t->eval_waves_per_cu, pcache, gs_rat, t->bls_refine_mask & 0xFu, t->gb_refine_mask & 0xFu);
+            t->readback_ms, t->readback_gb_s, t->eval_waves_per_cu, pcache, gs_rat, t->bls_refine_mask & 0xFu, t->gb_refine_mask & 0xFu, bdf, t->d3cold_wake_ms,
+            t->vram_gb_s, t->l2_mib, t->smem_eval_max_M, t->gpu_nufft_ns_elem, t->gpu_aov_d2_ns, t->gpu_dispatch_us, t->gpu_bls_smem_ns_pt,
+            t->gpu_bls_glob_csort_ns_pt, t->gpu_bls_glob_rhsort_ns_pt, t->gpu_bls_glob_scan_ns_pt_w, t->gpu_gb_smem_ns_pt, t->gpu_gb_glob_csort_ns_pt,
+            t->gpu_gb_glob_rhsort_ns_pt);
     fclose(fw);
     return 0;
 }
@@ -234,6 +341,11 @@ static inline int offload_vk_save_device_tuning(const char *dev_name, const offl
 static inline int offload_vk_generate_device_cache(int device_id, int level) {
     if (offload_vk_runtime_disabled_by_env()) return -1;
     return ihs_vk_generate_device_cache(device_id, level);
+}
+
+static inline int offload_vk_finalize_device_caches(const int *enabled_ids, int n_enabled) {
+    if (offload_vk_runtime_disabled_by_env()) return -1;
+    return ihs_vk_finalize_device_caches(enabled_ids, n_enabled);
 }
 
 static inline int offload_vk_measure_device_latencies(int device_id, VkCDeviceLatencyInfo *out) {
@@ -251,25 +363,218 @@ static inline int offload_vk_query_eval_fp64(int device_id) {
     return ihs_vk_query_eval_fp64(device_id);
 }
 
-static inline double offload_vk_estimate_cpu_sec(const parameters *params, const cpu_scaling_cache_t *csc) {
+static inline double offload_vk_est_target_nfreq(const parameters *params) {
+    if (!params || params->maxFreqCount == 0U) return 1.0;
+    const size_t n_targets = kv_size(params->targets);
+    double nf = (double)params->maxFreqCount;
+    /* In batch mode, metadata.h inflates maxFreqCount by sqrt(3) (Popoviciu upper bound)
+     * solely to size buffers safely. Undo sqrt(3) for expected base frequency count. */
+    if (n_targets > 1U || params->isList) {
+        nf /= 1.7320508075688772;
+    }
+    return (nf >= 1.0) ? nf : 1.0;
+}
+
+static inline double offload_vk_lookup_cpu_fft_ns(const nufft1_scaling_t *sc, int block) {
+    int lg = 4;
+    while ((1 << lg) < block && lg < 24) ++lg;
+    if (sc && sc->phys_valid) {
+        int idx = lg - NUFFT1_FFT_LOG_MIN;
+        if (idx < 0) idx = 0;
+        if (idx < NUFFT1_FFT_TABLE_LEN && sc->fft_breadth_ns[idx] > 0.0) {
+            return sc->fft_breadth_ns[idx];
+        }
+        if (idx >= NUFFT1_FFT_TABLE_LEN && sc->fft_breadth_ns[NUFFT1_FFT_TABLE_LEN - 1] > 0.0) {
+            double top_b = (double)(1 << NUFFT1_FFT_LOG_MAX);
+            double ratio = ((double)block / top_b) * ((double)(lg + 1) / (double)(NUFFT1_FFT_LOG_MAX + 1));
+            return sc->fft_breadth_ns[NUFFT1_FFT_TABLE_LEN - 1] * ratio;
+        }
+    }
+    /* Conservative uncalibrated fallback (~0.8 ns/elem/lane across VEC_LEN breadth lanes) */
+    return (double)(2 * block) * (double)VEC_LEN * 0.85 * ((double)(lg + 1) / 10.0);
+}
+
+static inline double offload_vk_estimate_cpu_read_1target_ns(const parameters *params, const cpu_scaling_cache_t *csc, double M) {
+    (void)params;
+    double per_pt = (csc && csc->phys_model_valid && csc->read_ns_per_pt > 0.0) ? csc->read_ns_per_pt : 28.0;
+    double per_file = (csc && csc->phys_model_valid && csc->read_file_ns > 0.0) ? csc->read_file_ns : 15000.0;
+    return per_file + M * per_pt;
+}
+
+static inline double offload_vk_estimate_cpu_eval_1freq_ns(const parameters *params, const cpu_scaling_cache_t *csc, double M, sort_mode_t *out_sm) {
+    if (!params || M < 1.0) return 0.0;
+    uint32_t m_u32 = (M > (double)UINT32_MAX) ? UINT32_MAX : (uint32_t)M;
+    sort_mode_t sm = SORT_MODE_RHSORT_16;
+    if (params->gbEvalMode == GB_EVAL_BLS) {
+        int w_min = 1, w_max = 1;
+        bls_width_bounds(params, (int)m_u32, &w_min, &w_max);
+        sm = sort_resolve_bls(params->sortMode, m_u32, w_min);
+    } else {
+        int r = gb_convolution_radius(m_u32, params->gbAlpha);
+        sm = sort_resolve_gb(params->sortMode, m_u32, r);
+    }
+    if (out_sm) *out_sm = sm;
+
+    const bool has_phys = (csc && csc->phys_model_valid && csc->sort_csort_ns_pt > 0.0);
+    double t_sort = 0.0;
+    if (sm == SORT_MODE_RHSORT_16) {
+        /* rhsort64_16 dispatches to Robin Hood for M <= 128 and 2-pass 8+8-bit LSD radix for M > 128 */
+        if (m_u32 <= 128U) {
+            double ns_pt = (has_phys && csc->sort_rhsort_ns_pt > 0.0) ? csc->sort_rhsort_ns_pt : 14.0;
+            t_sort = M * ns_pt;
+        } else {
+            double ns_pt = (has_phys && csc->sort_radix_ns_pt > 0.0) ? csc->sort_radix_ns_pt : 9.0;
+            t_sort = M * ns_pt;
+        }
+    } else {
+        unsigned bits = sort_mode_bits(sm);
+        double bins = (double)(1U << bits);
+        double ns_pt = has_phys ? csc->sort_csort_ns_pt : 4.5;
+        double ns_bin = (has_phys && csc->sort_csort_bin_ns > 0.0) ? csc->sort_csort_bin_ns : 1.0;
+        t_sort = M * ns_pt + bins * ns_bin;
+    }
+
+    if (params->gbEvalMode == GB_EVAL_BLS) {
+        double eff_w = (params->blsWidthCount == 0) ? fmax(1.0, (params->blsMaxRelWidth - params->blsMinRelWidth) * M * 0.25)
+                                                    : (double)(params->blsWidthCount > 0 ? params->blsWidthCount : 10);
+        double pre_ns = (has_phys && csc->bls_prefix_ns_pt > 0.0) ? csc->bls_prefix_ns_pt : 2.5;
+        double scan_ns = (has_phys && csc->bls_scan_ns_pt_w > 0.0) ? csc->bls_scan_ns_pt_w : 0.45;
+        return t_sort + M * (pre_ns + eff_w * scan_ns);
+    } else {
+        double blur_ns = (has_phys && csc->gb_blur_ns_pt > 0.0) ? csc->gb_blur_ns_pt : 4.0;
+        return t_sort + M * blur_ns;
+    }
+}
+
+/* Single-thread CPU NuFFT + O(d^2) AoV / O(d) IHS periodogram cost (ns) for one target,
+ * using the exact runtime nufft1_optimize_plan_size() heuristic + per-size FFT timings.
+ * CPU working sets stay L2+L3 cache-resident (no DRAM memory wall assumed). */
+static inline double offload_vk_estimate_cpu_nufft_1target_ns(const parameters *params, const cpu_scaling_cache_t *csc, double M, double N_est,
+                                                              size_t cache_bytes_per_thread) {
+    const nufft1_scaling_t *sc = nufft1_get_scaling();
+    const bool is_aov = params_may_use_aov(params);
+    const int d = (params->nterms > 0) ? params->nterms : 1;
+    const int backend = (params->gridMode == NUFFT1_PSWF21) ? 2 : 1;
+
+    double beta_exec = (params->gridMode == NUFFT1_PSWF21) ? sc->pswf21_beta : sc->pswf43_beta;
+    double beta_pre = (params->gridMode == NUFFT1_PSWF21) ? sc->pswf21_pre : sc->pswf43_pre;
+    double gamma = (params->gridMode == NUFFT1_PSWF21) ? sc->pswf21_gamma : sc->pswf43_gamma;
+    int opt_nf = (N_est > (double)INT_MAX) ? INT_MAX : (int)ceil(N_est);
+    int opt_m = (M > (double)INT_MAX) ? INT_MAX : (int)ceil(M);
+    if (opt_m < 1) opt_m = 1;
+
+    int block = nufft1_optimize_plan_size(opt_nf, opt_m, d, is_aov ? 1 : 0, sc->f_b_alpha, beta_exec, beta_pre, gamma, sc->f_b_fft_ratio, backend);
+    if (block < 16) block = 16;
+    if (block > (1 << 20)) block = 1 << 20;
+    if (cache_bytes_per_thread > (size_t)(256U * 1024U)) {
+        while (block > 128) {
+            size_t fft_len = (size_t)block * 2U;
+            size_t out_len = (params->gridMode == NUFFT1_PSWF43) ? (size_t)nufft1_pswf43_output_len_for_plan(block) : (size_t)block;
+            size_t ws_b = is_aov ? ((4U * fft_len + (6U * (size_t)d + 6U + ((params->statistic == STATISTIC_BAYES) ? 2U : 0U)) * out_len) * (size_t)VEC_BYTES)
+                                 : ((2U * fft_len + 3U * out_len) * (size_t)VEC_BYTES);
+            if (ws_b <= cache_bytes_per_thread) break;
+            block >>= 1;
+        }
+    }
+
+    double block_eff = (params->gridMode == NUFFT1_PSWF43) ? (double)nufft1_pswf43_output_len_for_plan(block) : (double)block;
+    double n_batches = ceil(N_est / ((double)VEC_LEN * block_eff));
+    if (n_batches < 1.0) n_batches = 1.0;
+
+    double pre_ns_pt = (sc->phys_valid) ? ((params->gridMode == NUFFT1_PSWF21) ? sc->pswf21_pre_ns_pt : sc->pswf43_pre_ns_pt) : 14.0;
+    double spr_ns_pt = (sc->phys_valid) ? ((params->gridMode == NUFFT1_PSWF21) ? sc->pswf21_spread_ns_pt : sc->pswf43_spread_ns_pt) : 45.0;
+    if (!(pre_ns_pt > 0.0)) pre_ns_pt = 14.0;
+    if (!(spr_ns_pt > 0.0)) spr_ns_pt = 45.0;
+    double t_fft = offload_vk_lookup_cpu_fft_ns(sc, block);
+
+    double n_factors = is_aov ? (double)(2 * d) : (double)d;
+    /* AoV harmonics 1..d share trig/ppoly spreading via nufft1_execute_breadth_pair (~1.35x spread, 2x FFT),
+     * while harmonics d+1..2d run single-input execute_breadth (1x spread, 1x FFT). */
+    double n_spread_equiv = is_aov ? (2.35 * (double)d) : (double)d;
+    double n_ffts = is_aov ? (3.0 * (double)d) : (double)d;
+
+    double t_pre = n_factors * M * pre_ns_pt;
+    double t_batch = n_batches * (n_spread_equiv * M * spr_ns_pt + n_ffts * t_fft);
+
+    const bool has_phys = (csc && csc->phys_model_valid && csc->aov_solve_d2_ns > 0.0);
+    double t_solve = 0.0;
+    if (is_aov) {
+        double c2 = has_phys ? csc->aov_solve_d2_ns : 0.45;
+        double c1 = has_phys ? csc->aov_solve_d1_ns : 1.20;
+        double c0 = has_phys ? csc->aov_solve_d0_ns : 2.50;
+        double bayes = (params->statistic == STATISTIC_BAYES) ? (has_phys ? csc->aov_bayes_extra_ns : 6.0) : 0.0;
+        t_solve = N_est * (c2 * (double)(d * d) + c1 * (double)d + c0 + bayes);
+    } else {
+        double i1 = (has_phys && csc->ihs_d1_ns > 0.0) ? csc->ihs_d1_ns : 0.35;
+        double i0 = (has_phys && csc->ihs_d0_ns > 0.0) ? csc->ihs_d0_ns : 0.80;
+        t_solve = N_est * (i1 * (double)d + i0);
+    }
+
+    double t_read = offload_vk_estimate_cpu_read_1target_ns(params, csc, M);
+    return t_read + t_pre + t_batch + t_solve;
+}
+
+static inline double offload_vk_effective_cpu_threads(const parameters *params, const cpu_scaling_cache_t *csc, size_t n_targets) {
+    long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
+    double ncpu = (ncpu_l > 0) ? (double)ncpu_l : 1.0;
+    double cap = (params->jobs > 0 && (double)params->jobs < ncpu) ? (double)params->jobs : ncpu;
+    if (n_targets == 1U && !params->isList) {
+        double eff_s = (csc && csc->phys_model_valid && csc->cpu_eff_threads_single > 0.5) ? csc->cpu_eff_threads_single : (ncpu * 0.45);
+        if (eff_s > cap) eff_s = cap;
+        return (eff_s >= 1.0) ? eff_s : 1.0;
+    }
+    double eff_b = (csc && csc->phys_model_valid && csc->cpu_eff_threads_batch > 0.5) ? csc->cpu_eff_threads_batch : (ncpu * 0.65);
+    if (eff_b > cap) eff_b = cap;
+    if ((double)n_targets < eff_b) eff_b = (double)n_targets;
+    return (eff_b >= 1.0) ? eff_b : 1.0;
+}
+
+static inline size_t offload_vk_cache_bytes_per_thread(const parameters *params, const topo_config_t *topo) {
+    if (!params || !topo) return 0U;
+    int n_targets = (int)kv_size(params->targets);
+    int nw = (params->jobs > 0) ? params->jobs : topo->total_workers;
+    if (nw > topo->total_workers && topo->total_workers > 0) nw = topo->total_workers;
+    if (n_targets > 1 && nw > n_targets) nw = n_targets;
+    if (nw <= 1) return 0U;
+    return topo_l2_l3_bytes_per_thread(topo, nw, params->bind_mode != BIND_FALSE);
+}
+
+static inline double offload_vk_estimate_cpu_sec(const parameters *params, const cpu_scaling_cache_t *csc, const topo_config_t *topo) {
     if (!params) return 0.0;
     const size_t n_targets = kv_size(params->targets);
     if (n_targets == 0U) return 0.0;
 
+    double M = (params->avgLen > 0U) ? (double)params->avgLen : (double)params->maxLen;
+    if (M < 1.0) M = 1.0;
+    double N_est = offload_vk_est_target_nfreq(params);
+    double eff_threads = offload_vk_effective_cpu_threads(params, csc, n_targets);
+    size_t cache_b = offload_vk_cache_bytes_per_thread(params, topo);
+
+    const bool has_phys = (csc && csc->phys_model_valid);
     if (params->mode >= 3) {
-        double M = (params->avgLen > 0U) ? (double)params->avgLen : (double)params->maxLen;
-        double nfreq = (double)params->maxFreqCount;
         double os = (params->oversamplingFactor >= 2.0f) ? (double)params->oversamplingFactor : 2.0;
-        double evals_per_target = nfreq;
-        if (params->mode == 3) {
-            evals_per_target = nfreq / os;
-        } else if (params->mode == 4) {
-            evals_per_target = (nfreq / os) * 25.0;
-        } else if (params->mode == 5) {
-            evals_per_target = nfreq;
-        } else if (params->mode == 6) {
-            evals_per_target = nfreq * (1.0 + 25.0 / os);
+        if (has_phys) {
+            double eval_1f_ns = offload_vk_estimate_cpu_eval_1freq_ns(params, csc, M, NULL);
+            double per_target_ns = 0.0;
+            if (params->mode == 3) {
+                per_target_ns = offload_vk_estimate_cpu_nufft_1target_ns(params, csc, M, N_est, cache_b) + (N_est / os) * eval_1f_ns;
+            } else if (params->mode == 4) {
+                per_target_ns = offload_vk_estimate_cpu_nufft_1target_ns(params, csc, M, N_est, cache_b) + (N_est / os) * 25.0 * eval_1f_ns;
+            } else if (params->mode == 5) {
+                per_target_ns = offload_vk_estimate_cpu_read_1target_ns(params, csc, M) + N_est * eval_1f_ns;
+            } else {
+                per_target_ns = offload_vk_estimate_cpu_read_1target_ns(params, csc, M) + N_est * (1.0 + 25.0 / os) * eval_1f_ns;
+            }
+            return ((double)n_targets * per_target_ns * 1e-9) / eff_threads;
         }
+        /* Legacy v2 fallback */
+        double evals_per_target = N_est;
+        if (params->mode == 3)
+            evals_per_target = N_est / os;
+        else if (params->mode == 4)
+            evals_per_target = (N_est / os) * 25.0;
+        else if (params->mode == 6)
+            evals_per_target = N_est * (1.0 + 25.0 / os);
         if (params->gbEvalMode == GB_EVAL_BLS) {
             double eff_w = (params->blsWidthCount == 0) ? fmax(1.0, (params->blsMaxRelWidth - params->blsMinRelWidth) * M * 0.25)
                                                         : (double)(params->blsWidthCount > 0 ? params->blsWidthCount : 10);
@@ -281,8 +586,19 @@ static inline double offload_vk_estimate_cpu_sec(const parameters *params, const
         }
     }
 
+    if (has_phys || nufft1_get_scaling()->phys_valid) {
+        double per_target_ns = offload_vk_estimate_cpu_nufft_1target_ns(params, csc, M, N_est, cache_b);
+        if (params->mode == 1 || params->mode == 2) {
+            double npk = (params->npeaks > 0) ? (double)params->npeaks : 10.0;
+            double eval_1f_ns = offload_vk_estimate_cpu_eval_1freq_ns(params, csc, M, NULL);
+            per_target_ns += npk * ((params->mode == 2) ? 13.0 : 1.0) * eval_1f_ns;
+        }
+        return ((double)n_targets * per_target_ns * 1e-9) / eff_threads;
+    }
+
+    /* Legacy v2 fallback when cpu_scaling.conf hasn't been regenerated yet */
     double cpu_lc_per_s = (csc && csc->cpu_lc_per_s > 1.0) ? csc->cpu_lc_per_s : 300.0;
-    const double ref_work = 1125000.0; /* M=500, N=250k, d=3, AoV calibration point */
+    const double ref_work = 1125000.0;
     double work = (double)batch_spares_work_score(params);
     if (work < 1.0) work = 1.0;
     double method_scale = params_may_use_aov(params) ? 1.0 : 0.35;
@@ -299,45 +615,195 @@ static inline bool offload_vk_hybrid_eval_available(const parameters *params) {
     return eff >= 4;
 }
 
-/* Latency-aware cost model comparing predicted wall-clock time on GPU (or GPU+CPU hybrid)
- * including real measured Vulkan init, SPIR-V compile/cached-load, and readback latencies
- * against CPU-only execution. Returns predicted speedup (>1.08 means GPU offload wins). */
-static inline double offload_vk_device_predicted_speedup(const parameters *params, const offload_vk_device_tuning_t *tun, bool has_tun, bool is_discrete,
-                                                         double cpu_sec) {
+/* Latency- and memory-wall-aware analytical cost model comparing predicted wall-clock time
+ * on GPU (or GPU+CPU hybrid/spares) including Vulkan init, PCIe D3cold wakeup, SPIR-V
+ * compile/cached load, readback, VRAM bandwidth ceiling, and host feeder ceiling against
+ * L2/L3-resident CPU execution. */
+static inline double offload_vk_device_predicted_speedup_ex(const parameters *params, const cpu_scaling_cache_t *csc, const offload_vk_device_tuning_t *tun,
+                                                            bool has_tun, bool is_discrete, double cpu_sec, offload_vk_cost_report_t *out_rep) {
+    if (out_rep) memset(out_rep, 0, sizeof(*out_rep));
     if (!params || !(cpu_sec > 0.0)) return 0.0;
     const bool is_eval = (params->mode >= 3);
     const bool hybrid = is_eval && offload_vk_hybrid_eval_available(params);
     const double n_targets = (double)kv_size(params->targets);
+    double M = (params->avgLen > 0U) ? (double)params->avgLen : (double)params->maxLen;
+    if (M < 1.0) M = 1.0;
+    double N_est = offload_vk_est_target_nfreq(params);
+    const bool is_aov = params_may_use_aov(params);
+    const int d = (params->nterms > 0) ? params->nterms : 1;
 
-    double ratio = 0.0;
     if (is_eval) {
-        if (!has_tun || !tun->eval_calibrated) return 0.0;
-        ratio = (params->gbEvalMode == GB_EVAL_BLS) ? tun->bls_gpu_vs_cpu_ratio : tun->gb_gpu_vs_cpu_ratio;
-        if (hybrid) {
-            if (ratio < 0.15) return 0.0; /* Avoid activating tiny iGPUs that add overhead without meaningful share */
-        } else {
-            if (ratio < 0.85) return 0.0;
-        }
+        if (!has_tun || !tun->eval_calibrated || tun->eval_auto_offload == 0) return 0.0;
     } else {
         if (!is_discrete && has_tun && tun->auto_offload == 0) return 0.0;
-        ratio = (has_tun && tun->gpu_vs_cpu_ratio > 0.05) ? tun->gpu_vs_cpu_ratio : (is_discrete ? 6.0 : 0.5);
-        /* For batch m0 with calibrated spares or batch m1/m2 (where CPU cores run concurrent
-         * peak reevaluation alongside GPU NuFFT sweeps), account for combined GPU+CPU throughput! */
-        if (has_tun && n_targets > 1.0 && !params->idle) {
-            bool m0_spares_active = false;
-            if (params->mode == 0) {
-                uint32_t m_cap = (tun->max_spares_M > 0U) ? tun->max_spares_M : 20000U;
-                uint64_t thr = params_may_use_aov(params) ? tun->min_spares_work_aov : tun->min_spares_work_ihs;
-                m0_spares_active = (params->avgLen < m_cap) && (thr != UINT64_MAX) && (batch_spares_work_score(params) >= thr);
+    }
+
+    double rb_ms = (has_tun && tun->latency_calibrated && tun->readback_ms > 0.0) ? tun->readback_ms : 0.25;
+    double rb_gbs = (has_tun && tun->latency_calibrated && tun->readback_gb_s > 0.1) ? tun->readback_gb_s : 8.0;
+    double vram_gbs = (has_tun && tun->vram_gb_s > 1.0) ? tun->vram_gb_s : (is_discrete ? 250.0 : 40.0);
+    double l2_bytes = (has_tun && tun->l2_mib > 0.1) ? (tun->l2_mib * 1048576.0) : (is_discrete ? 16.0 * 1048576.0 : 2.0 * 1048576.0);
+    double streams = (has_tun && tun->optimal_streams > 0) ? (double)tun->optimal_streams : 8.0;
+    double feeder_w = fmin(n_targets, streams);
+    if (feeder_w < 1.0) feeder_w = 1.0;
+
+    /* Host feeder ceiling: file read + preprocess + PCIe upload on feeder threads */
+    double t_read_1_ns = offload_vk_estimate_cpu_read_1target_ns(params, csc, M);
+    double upload_bytes = M * (is_eval ? 12.0 : 16.0);
+    double host_feed_s = (n_targets * (t_read_1_ns * 1e-9 + upload_bytes / (rb_gbs * 1e9))) / feeder_w;
+
+    double gpu_exec_s = 0.0;
+    bool vram_walled = false;
+    bool host_walled = false;
+
+    if (has_tun && tun->gpu_model_calibrated) {
+        if (is_eval) {
+            double os = (params->oversamplingFactor >= 2.0f) ? (double)params->oversamplingFactor : 2.0;
+            double evals_per_target = N_est;
+            if (params->mode == 3)
+                evals_per_target = N_est / os;
+            else if (params->mode == 4)
+                evals_per_target = (N_est / os) * 25.0;
+            else if (params->mode == 6)
+                evals_per_target = N_est * (1.0 + 25.0 / os);
+
+            sort_mode_t sm = SORT_MODE_RHSORT_16;
+            (void)offload_vk_estimate_cpu_eval_1freq_ns(params, csc, M, &sm);
+            bool is_rh = (sm == SORT_MODE_RHSORT_16);
+            int smem_cap = (tun->smem_eval_max_M > 0) ? tun->smem_eval_max_M : 1024;
+            bool use_smem = (M <= (double)smem_cap);
+
+            double gpu_eval_comp_s = 0.0;
+            double gpu_eval_mem_s = 0.0;
+            if (params->gbEvalMode == GB_EVAL_BLS) {
+                double eff_w = (params->blsWidthCount == 0) ? fmax(1.0, (params->blsMaxRelWidth - params->blsMinRelWidth) * M * 0.25)
+                                                            : (double)(params->blsWidthCount > 0 ? params->blsWidthCount : 10);
+                if (use_smem && tun->gpu_bls_smem_ns_pt > 0.0) {
+                    gpu_eval_comp_s = n_targets * evals_per_target * M * eff_w * tun->gpu_bls_smem_ns_pt * 1e-9;
+                } else {
+                    double sort_ns = is_rh ? tun->gpu_bls_glob_rhsort_ns_pt : tun->gpu_bls_glob_csort_ns_pt;
+                    double scan_ns = tun->gpu_bls_glob_scan_ns_pt_w;
+                    gpu_eval_comp_s = n_targets * evals_per_target * M * (sort_ns + eff_w * scan_ns) * 1e-9;
+                    /* Global VRAM traffic per frequency: radix sort passes + prefix scan */
+                    double sort_passes = is_rh ? 4.0 : 2.0;
+                    double slot_bytes = M * 24.0;
+                    double est_active_slots = fmax(32.0, streams * 16.0);
+                    double l2_disc = (est_active_slots * slot_bytes <= l2_bytes) ? 0.35 : 1.0;
+                    double dram_b = M * (sort_passes * 16.0 + 16.0) * l2_disc;
+                    gpu_eval_mem_s = (n_targets * evals_per_target * dram_b) / (vram_gbs * 1e9);
+                }
+            } else {
+                if (use_smem && tun->gpu_gb_smem_ns_pt > 0.0) {
+                    gpu_eval_comp_s = n_targets * evals_per_target * M * tun->gpu_gb_smem_ns_pt * 1e-9;
+                } else {
+                    double g_ns = is_rh ? tun->gpu_gb_glob_rhsort_ns_pt : tun->gpu_gb_glob_csort_ns_pt;
+                    gpu_eval_comp_s = n_targets * evals_per_target * M * g_ns * 1e-9;
+                    double sort_passes = is_rh ? 4.0 : 2.0;
+                    double slot_bytes = M * 24.0;
+                    double est_active_slots = fmax(32.0, streams * 16.0);
+                    double l2_disc = (est_active_slots * slot_bytes <= l2_bytes) ? 0.35 : 1.0;
+                    double dram_b = M * (sort_passes * 16.0 + 32.0) * l2_disc;
+                    gpu_eval_mem_s = (n_targets * evals_per_target * dram_b) / (vram_gbs * 1e9);
+                }
             }
-            if ((m0_spares_active || params->mode >= 1) && tun->gpu_spares_vs_cpu_ratio > ratio) {
-                ratio = tun->gpu_spares_vs_cpu_ratio;
+
+            double gpu_nufft_part_s = 0.0;
+            if (params->mode == 3 || params->mode == 4) {
+                double n_exec = is_aov ? (double)(3 * d) : (double)d;
+                gpu_nufft_part_s = n_targets * (n_exec * N_est * tun->gpu_nufft_ns_elem + (is_aov ? N_est * (double)(d * d) * tun->gpu_aov_d2_ns : 0.0)) * 1e-9;
             }
+            double eval_raw = gpu_eval_comp_s;
+            if (gpu_eval_mem_s > eval_raw) {
+                eval_raw = gpu_eval_mem_s;
+                vram_walled = true;
+            }
+            gpu_exec_s = gpu_nufft_part_s + eval_raw;
+            if (host_feed_s > gpu_exec_s) {
+                gpu_exec_s = host_feed_s;
+                host_walled = true;
+            }
+            double eff_ratio = (gpu_exec_s > 1e-9) ? (cpu_sec / gpu_exec_s) : 0.0;
+            if (hybrid) {
+                if (eff_ratio < 0.15) return 0.0;
+            } else {
+                if (eff_ratio < 0.85) return 0.0;
+            }
+        } else {
+            double n_exec = is_aov ? (double)(3 * d) : (double)d;
+            double fp16_mult = (params->gridPrecision == GRID_PRECISION_FP16) ? 0.65 : 1.0;
+            double cbytes = (params->gridPrecision == GRID_PRECISION_FP16) ? 4.0 : 8.0;
+            double w_kern = (params->gridPrecision == GRID_PRECISION_FP16) ? 5.0 : 9.0;
+            double comp_1_ns = n_exec * N_est * tun->gpu_nufft_ns_elem * fp16_mult + (is_aov ? N_est * (double)(d * d) * tun->gpu_aov_d2_ns : 0.0) +
+                               tun->gpu_dispatch_us * 1e3;
+            double gpu_comp_s = n_targets * comp_1_ns * 1e-9;
+
+            /* GPU DRAM memory-wall ceiling for FFT-based periodograms:
+             * active stream working set spills L2 when streams * (FFT + trig buffers) > L2. */
+            double active_ws_bytes = fmin(n_targets, streams) * (n_exec * (N_est / 0.75) * cbytes * 0.25);
+            double l2_spill_factor = (active_ws_bytes > l2_bytes) ? 1.0 : 0.30;
+            double dram_bytes_1 = (2.0 * n_exec * (N_est * 1.333) * cbytes + n_exec * M * w_kern * cbytes) * l2_spill_factor + N_est * 4.0;
+            double gpu_mem_s = (n_targets * dram_bytes_1) / (vram_gbs * 1e9);
+
+            gpu_exec_s = gpu_comp_s;
+            if (gpu_mem_s > gpu_exec_s) {
+                gpu_exec_s = gpu_mem_s;
+                vram_walled = true;
+            }
+            if (host_feed_s > gpu_exec_s) {
+                gpu_exec_s = host_feed_s;
+                host_walled = true;
+            }
+            /* Account for m1/m2 peak refinement cost (done on CPU or GPU depending on refine mask) */
+            if (params->mode == 1 || params->mode == 2) {
+                double npk = (params->npeaks > 0) ? (double)params->npeaks : 10.0;
+                double eval_1f_ns = offload_vk_estimate_cpu_eval_1freq_ns(params, csc, M, NULL);
+                double eff_c = offload_vk_effective_cpu_threads(params, csc, (size_t)n_targets);
+                double ref_s = (n_targets * npk * ((params->mode == 2) ? 13.0 : 1.0) * eval_1f_ns * 1e-9) / eff_c;
+                gpu_exec_s = fmax(gpu_exec_s, ref_s);
+            }
+        }
+    } else {
+        /* Fallback ratio path for uncalibrated / v2 vulkan_spares.conf */
+        double ratio = 0.0;
+        if (is_eval) {
+            ratio = (params->gbEvalMode == GB_EVAL_BLS) ? tun->bls_gpu_vs_cpu_ratio : tun->gb_gpu_vs_cpu_ratio;
+            if (hybrid) {
+                if (ratio < 0.15) return 0.0;
+            } else {
+                if (ratio < 0.85) return 0.0;
+            }
+        } else {
+            ratio = (has_tun && tun->gpu_vs_cpu_ratio > 0.05) ? tun->gpu_vs_cpu_ratio : (is_discrete ? 6.0 : 0.5);
+        }
+        gpu_exec_s = cpu_sec / ratio;
+    }
+
+    /* Account for GPU + CPU spares / hybrid co-execution when enabled */
+    bool spares_or_hybrid = hybrid;
+    double combined_exec_s = gpu_exec_s;
+    if (hybrid) {
+        /* Dynamic chunk stealing: GPU and CPU workers run in parallel */
+        combined_exec_s = 1.0 / ((1.0 / fmax(gpu_exec_s, 1e-9)) + (0.85 / fmax(cpu_sec, 1e-9)));
+    } else if (!is_eval && has_tun && n_targets > 1.0 && !params->idle) {
+        bool m0_spares = false;
+        if (params->mode == 0) {
+            uint32_t m_cap = (tun->max_spares_M > 0U) ? tun->max_spares_M : 20000U;
+            uint64_t thr = is_aov ? tun->min_spares_work_aov : tun->min_spares_work_ihs;
+            m0_spares = (params->avgLen < m_cap) && (thr != UINT64_MAX) && (batch_spares_work_score(params) >= thr);
+        }
+        if (m0_spares) {
+            spares_or_hybrid = true;
+            /* Disjoint-core spares add ~0.65x of CPU throughput alongside GPU */
+            combined_exec_s = 1.0 / ((1.0 / fmax(gpu_exec_s, 1e-9)) + (0.65 / fmax(cpu_sec, 1e-9)));
         }
     }
 
     bool cache_warm = has_tun && offload_vk_pipe_cache_exists_valid(tun->pipe_cache_file);
+    bool pci_susp = has_tun && offload_vk_pci_bdf_is_suspended(tun->pci_bdf);
     double init_ms = (has_tun && tun->latency_calibrated && tun->vk_init_ms > 0.0) ? tun->vk_init_ms : 45.0;
+    if (pci_susp) {
+        double d3_ms = (tun->d3cold_wake_ms > 100.0) ? tun->d3cold_wake_ms : 2200.0;
+        init_ms += d3_ms;
+    }
     double comp_ms = 0.0;
     if (has_tun && tun->latency_calibrated) {
         if (is_eval) {
@@ -346,19 +812,37 @@ static inline double offload_vk_device_predicted_speedup(const parameters *param
             comp_ms = cache_warm ? tun->nufft_warm_load_ms : tun->nufft_cold_compile_ms;
         }
     } else {
-        comp_ms = cache_warm ? 20.0 : (is_eval ? 180.0 : 140.0);
+        comp_ms = cache_warm ? 10.0 : (is_eval ? 150.0 : 120.0);
     }
-    double rb_ms = (has_tun && tun->latency_calibrated && tun->readback_ms > 0.0) ? tun->readback_ms : 0.25;
-    double rb_gbs = (has_tun && tun->latency_calibrated && tun->readback_gb_s > 0.1) ? tun->readback_gb_s : 8.0;
     double grid_xfer_ms = params->spectrum ? (n_targets * (double)params->maxFreqCount * 4.0 / (rb_gbs * 1e6)) : 0.0;
     double overhead_s = (init_ms + comp_ms + n_targets * rb_ms + grid_xfer_ms) / 1000.0;
 
-    double pred_s = hybrid ? (overhead_s + cpu_sec / (1.0 + ratio)) : (overhead_s + cpu_sec / ratio);
-    if (!(pred_s > 1e-9)) return 0.0;
-    return cpu_sec / pred_s;
+    double pred_s = overhead_s + combined_exec_s;
+    double speedup = (pred_s > 1e-9) ? (cpu_sec / pred_s) : 0.0;
+    if (out_rep) {
+        out_rep->cpu_sec = cpu_sec;
+        out_rep->gpu_exec_sec = combined_exec_s;
+        out_rep->gpu_overhead_sec = overhead_s;
+        out_rep->gpu_total_sec = pred_s;
+        out_rep->predicted_speedup = speedup;
+        out_rep->est_nfreq = N_est;
+        out_rep->pci_suspended = pci_susp;
+        out_rep->cache_warm = cache_warm;
+        out_rep->gpu_vram_walled = vram_walled;
+        out_rep->gpu_host_walled = host_walled;
+        out_rep->hybrid_active = spares_or_hybrid;
+    }
+    return speedup;
 }
 
-static inline bool offload_vk_auto_should_offload(const parameters *params) {
+static inline double offload_vk_device_predicted_speedup(const parameters *params, const offload_vk_device_tuning_t *tun, bool has_tun, bool is_discrete,
+                                                         double cpu_sec) {
+    cpu_scaling_cache_t csc;
+    bool has_csc = cpu_scaling_cache_load(&csc);
+    return offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, tun, has_tun, is_discrete, cpu_sec, NULL);
+}
+
+static inline bool offload_vk_auto_should_offload(const parameters *params, const topo_config_t *topo) {
     if (!params) return false;
     cpu_scaling_cache_t csc;
     bool has_csc = cpu_scaling_cache_load(&csc);
@@ -366,15 +850,18 @@ static inline bool offload_vk_auto_should_offload(const parameters *params) {
     /* For m3-m6, stay on CPU until --generate calibrates CPU & GPU throughput + latencies. */
     if (params->mode >= 3) {
         if (!has_csc) return false;
-        double rate = (params->gbEvalMode == GB_EVAL_BLS) ? csc.cpu_bls_pts_per_s : csc.cpu_gb_pts_per_s;
-        if (!(rate > 1e3)) return false;
+        if (!csc.phys_model_valid) {
+            double rate = (params->gbEvalMode == GB_EVAL_BLS) ? csc.cpu_bls_pts_per_s : csc.cpu_gb_pts_per_s;
+            if (!(rate > 1e3)) return false;
+        }
     }
 
-    double cpu_sec = offload_vk_estimate_cpu_sec(params, has_csc ? &csc : NULL);
+    double cpu_sec = offload_vk_estimate_cpu_sec(params, has_csc ? &csc : NULL, topo);
     if (!(cpu_sec > 0.0)) return false;
 
     /* Fast pre-Vulkan cost check against calibrated devices in ~/.ihsnpeaks/vulkan_spares.conf
-     * so short runs never even load libvulkan.so when startup + compile + readout won't pay off! */
+     * (including zero-cost sysfs PCIe runtime_status D3cold check) so short runs never even load
+     * libvulkan.so or wake a suspended discrete GPU when startup + compile + readout won't pay off! */
     char path[512];
     if (offload_vk_spares_path(path, sizeof(path)) == 0) {
         FILE *f = fopen(path, "r");
@@ -389,10 +876,17 @@ static inline bool offload_vk_auto_should_offload(const parameters *params) {
                 offload_vk_device_tuning_t tun;
                 if (!offload_vk_parse_tuning_line(p1 + 1, &tun)) continue;
                 saw_entry = true;
-                double sp = offload_vk_device_predicted_speedup(params, &tun, true, tun.auto_offload != 0, cpu_sec);
+                offload_vk_cost_report_t rep;
+                double sp = offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, &tun, true, tun.auto_offload != 0, cpu_sec, &rep);
+                if (params->debug) {
+                    *p1 = '\0';
+                    printf("\tOffload cost [%s]: CPU=%.3fs, GPU=%.3fs (exec=%.3fs + oh=%.3fs%s%s%s%s) => %.2fx\n", line, rep.cpu_sec, rep.gpu_total_sec,
+                           rep.gpu_exec_sec, rep.gpu_overhead_sec, rep.pci_suspended ? " D3cold" : "", rep.cache_warm ? " warm" : " cold",
+                           rep.gpu_vram_walled ? " VRAM-wall" : "", rep.gpu_host_walled ? " host-wall" : "", sp);
+                }
                 if (sp >= 1.08) {
                     any_beneficial = true;
-                    break;
+                    if (!params->debug) break;
                 }
             }
             fclose(f);
@@ -403,7 +897,7 @@ static inline bool offload_vk_auto_should_offload(const parameters *params) {
     /* Uncalibrated fallback (no vulkan_spares.conf yet): m3-m6 stays on CPU; m0-m2 uses conservative
      * cold-startup cost inequality assuming typical discrete GPU (~250 ms startup + compile). */
     if (params->mode >= 3) return false;
-    if (kv_size(params->targets) <= 1U && (!has_csc || csc.cpu_lc_per_s <= 1.0)) return false;
+    if (kv_size(params->targets) <= 1U && (!has_csc || (!csc.phys_model_valid && csc.cpu_lc_per_s <= 1.0))) return false;
     return (0.25 + cpu_sec / 6.0) < (cpu_sec * 0.92);
 }
 
@@ -470,7 +964,7 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
     if (params->offloadMode == OFFLOAD_MODE_OFF) return 0;
     if (offload_vk_runtime_disabled_by_env()) return 0;
     /* In auto mode, skip loading Vulkan entirely for tiny workloads or uncalibrated m3-m6. */
-    if (params->offloadMode == OFFLOAD_MODE_AUTO && !offload_vk_auto_should_offload(params)) return 0;
+    if (params->offloadMode == OFFLOAD_MODE_AUTO && !offload_vk_auto_should_offload(params, topo)) return 0;
 
     int total = ihs_vk_device_count();
     if (total <= 0) {
@@ -490,10 +984,11 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
          *    (scales cleanly across dual RTX 5090 / multi-dGPU hosts without stalling on slow cards). */
         cpu_scaling_cache_t csc;
         bool has_csc = cpu_scaling_cache_load(&csc);
-        double cpu_sec = offload_vk_estimate_cpu_sec(params, has_csc ? &csc : NULL);
+        double cpu_sec = offload_vk_estimate_cpu_sec(params, has_csc ? &csc : NULL, topo);
 
         VkCDeviceInfo cand_info[32];
         double cand_ratio[32];
+        double cand_exec_ratio[32];
         int n_cand = 0;
         bool has_good_discrete = false;
         double best_ratio = 0.0;
@@ -506,22 +1001,34 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
             offload_vk_device_tuning_t tun;
             bool has_tun = offload_vk_load_device_tuning(info.name, &tun);
             double dev_ratio = 0.0;
+            double exec_ratio = 0.0;
+            offload_vk_cost_report_t rep;
+            memset(&rep, 0, sizeof(rep));
             if (params->mode >= 3) {
-                if (!has_tun || !tun.eval_calibrated) continue;
+                if (!has_tun || !tun.eval_calibrated || tun.eval_auto_offload == 0) continue;
                 dev_ratio = (params->gbEvalMode == GB_EVAL_BLS) ? tun.bls_gpu_vs_cpu_ratio : tun.gb_gpu_vs_cpu_ratio;
                 if (!info.is_discrete_gpu && dev_ratio < 0.35) continue;
-                double sp = offload_vk_device_predicted_speedup(params, &tun, true, info.is_discrete_gpu != 0, cpu_sec);
+                double sp = offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, &tun, true, info.is_discrete_gpu != 0, cpu_sec, &rep);
                 if (sp < 1.08) continue;
+                if (rep.gpu_exec_sec > 1e-9) {
+                    exec_ratio = cpu_sec / rep.gpu_exec_sec;
+                    dev_ratio = exec_ratio;
+                }
             } else {
                 if (!info.is_discrete_gpu && (!has_tun || tun.auto_offload == 0)) continue;
                 dev_ratio = (has_tun && tun.gpu_vs_cpu_ratio > 0.05) ? tun.gpu_vs_cpu_ratio : (info.is_discrete_gpu ? 6.0 : 0.5);
                 if (has_tun) {
-                    double sp = offload_vk_device_predicted_speedup(params, &tun, true, info.is_discrete_gpu != 0, cpu_sec);
+                    double sp = offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, &tun, true, info.is_discrete_gpu != 0, cpu_sec, &rep);
                     if (sp < 1.08) continue;
+                    if (tun.gpu_model_calibrated && rep.gpu_exec_sec > 1e-9) {
+                        exec_ratio = cpu_sec / rep.gpu_exec_sec;
+                        dev_ratio = exec_ratio;
+                    }
                 }
             }
             cand_info[n_cand] = info;
             cand_ratio[n_cand] = dev_ratio;
+            cand_exec_ratio[n_cand] = exec_ratio;
             n_cand++;
             if (info.is_discrete_gpu) has_good_discrete = true;
             if (dev_ratio > best_ratio) best_ratio = dev_ratio;
@@ -530,7 +1037,18 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
         for (int c = 0; c < n_cand && out_n < max_devs; ++c) {
             if (has_good_discrete && !cand_info[c].is_discrete_gpu) continue;
             if (best_ratio > 0.0 && cand_ratio[c] < best_ratio * 0.35) continue;
-            offload_vk_fill_desc(&cand_info[c], topo, &out_devs[out_n++]);
+            offload_vk_fill_desc(&cand_info[c], topo, &out_devs[out_n]);
+            if (cand_exec_ratio[c] > 0.05) {
+                if (params->mode >= 3) {
+                    if (params->gbEvalMode == GB_EVAL_BLS)
+                        out_devs[out_n].bls_gpu_vs_cpu_ratio = cand_exec_ratio[c];
+                    else
+                        out_devs[out_n].gb_gpu_vs_cpu_ratio = cand_exec_ratio[c];
+                } else {
+                    out_devs[out_n].gpu_vs_cpu_ratio = cand_exec_ratio[c];
+                }
+            }
+            out_n++;
         }
         return out_n;
     }
@@ -942,6 +1460,12 @@ static inline offload_backend_ops_t offload_vk_make_ops(offload_vk_ctx_t *ctx, c
 static inline int offload_vk_generate_device_cache(int device_id, int level) {
     (void)device_id;
     (void)level;
+    return -1;
+}
+
+static inline int offload_vk_finalize_device_caches(const int *enabled_ids, int n_enabled) {
+    (void)enabled_ids;
+    (void)n_enabled;
     return -1;
 }
 

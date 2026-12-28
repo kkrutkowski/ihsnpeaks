@@ -124,6 +124,10 @@ TLS_VK_API int tls_vk_generate_device_cache(int device_id, int level) {
     return vk_engine_generate_device_cache(device_id, level);
 }
 
+TLS_VK_API int tls_vk_finalize_device_caches(const int* enabled_ids, int n_enabled) {
+    return vk_engine_finalize_device_caches(enabled_ids, n_enabled);
+}
+
 TLS_VK_API int tls_vk_set_device_streams(int device_id, int n_streams) {
     return vk_engine_set_device_streams(device_id, n_streams);
 }

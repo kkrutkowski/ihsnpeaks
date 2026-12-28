@@ -16,7 +16,9 @@
 #    define M_PI 3.14159265358979323846
 #endif
 
-#define VK_EVAL_SMEM_MAX_M 1024
+#ifndef VK_EVAL_SMEM_MAX_M
+#    define VK_EVAL_SMEM_MAX_M 1024
+#endif
 #define VK_EVAL_POW_PAD_FLOATS 64u
 
 typedef struct VkEvalPushConst {
@@ -546,7 +548,9 @@ bool vk_eval_query_use_fp64(VkDeviceContext *ctx, bool *out_df_veltkamp) {
             bool ok_d = (vk_eval_prepare_and_upload(ctx, &bc.batch, &bc.es_d, bud, true, false, t, y, M, 0.1, 1e-4, &bcfg, &bc.job_d) == 0) &&
                         es_ensure_buf(&bc.es_d.d_grid_chunk, ctx, (size_t)Nf * sizeof(float), VK_MEM_DEVICE_LOCAL);
             if (ok_df && ok_d) {
+                vk_ctx_autotune_push();
                 VkInterleavedBenchResult bres = vk_run_interleaved_bench(2u, eval_prec_bench_run, eval_prec_bench_conserv, &bc, 5, 2.0, 8, 0.015, 0.06);
+                vk_ctx_autotune_pop();
                 if (bres.ok) {
                     chosen_fp64 = (bres.chosen_idx == 1u);
                     memset(&ent, 0, sizeof(ent));
@@ -927,6 +931,60 @@ int vk_eval_execute_extracted_peaks(VkDeviceContext *ctx, VkCmdBatch *batch, VkE
  * Public Entrypoint: Direct GB/BLS Grid (m5 & m6)
  * ============================================================================ */
 
+static void eval_precompile_active_job(VkDeviceContext *ctx, const VkEvalPreparedJob *job, bool need_binsearch, bool need_gather) {
+    if (!ctx || !job) return;
+    const VkDeviceFftConfig *cfg = vk_ctx_config(ctx);
+    uint32_t req_sg = eval_required_sg_size(cfg);
+    if (req_sg == UINT32_MAX) return;
+    const bool use_vk13 = eval_can_use_vk13(cfg, job->use_fp64);
+    VkSpecConstEntry sp128[2] = {{0u, 128u}, {15u, job->df_veltkamp ? 1u : 0u}};
+    VkSpecConstEntry sp256[2] = {{0u, 256u}, {15u, job->df_veltkamp ? 1u : 0u}};
+    size_t ns = job->use_fp64 ? 1u : 2u;
+    VkPipeKey keys[8];
+    size_t nk = 0u;
+    if (job->use_smem) {
+        VkShaderId sid;
+        if (job->is_bls) {
+            sid = job->is_dense_bls ? (job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_dense_smem_d_vk13 : VK_SHADER_eval_bls_dense_smem_d_vk11)
+                                                     : (use_vk13 ? VK_SHADER_eval_bls_dense_smem_df_vk13 : VK_SHADER_eval_bls_dense_smem_df_vk11))
+                                    : (job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_smem_d_vk13 : VK_SHADER_eval_bls_smem_d_vk11)
+                                                     : (use_vk13 ? VK_SHADER_eval_bls_smem_df_vk13 : VK_SHADER_eval_bls_smem_df_vk11));
+        } else {
+            sid = job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_gb_smem_d_vk13 : VK_SHADER_eval_gb_smem_d_vk11)
+                                : (use_vk13 ? VK_SHADER_eval_gb_smem_df_vk13 : VK_SHADER_eval_gb_smem_df_vk11);
+        }
+        keys[nk++] = vk_pipe_key_make(sid, 9u, sizeof(VkEvalPushConst), sp128, ns, req_sg);
+    } else {
+        VkShaderId sort_id = job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_sort_global_d_vk13 : VK_SHADER_eval_sort_global_d_vk11)
+                                           : (use_vk13 ? VK_SHADER_eval_sort_global_df_vk13 : VK_SHADER_eval_sort_global_df_vk11);
+        keys[nk++] = vk_pipe_key_make(sort_id, 7u, sizeof(VkEvalPushConst), sp256, ns, req_sg);
+        if (job->is_bls) {
+            VkShaderId sid = job->is_dense_bls ? (job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_dense_global_d_vk13 : VK_SHADER_eval_bls_dense_global_d_vk11)
+                                                                : (use_vk13 ? VK_SHADER_eval_bls_dense_global_df_vk13 : VK_SHADER_eval_bls_dense_global_df_vk11))
+                                               : (job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_scan_global_d_vk13 : VK_SHADER_eval_bls_scan_global_d_vk11)
+                                                                : (use_vk13 ? VK_SHADER_eval_bls_scan_global_df_vk13 : VK_SHADER_eval_bls_scan_global_df_vk11));
+            keys[nk++] = vk_pipe_key_make(sid, 9u, sizeof(VkEvalPushConst), sp256, ns, req_sg);
+        } else {
+            VkShaderId sid = job->use_fp64 ? (use_vk13 ? VK_SHADER_eval_gb_conv_global_d_vk13 : VK_SHADER_eval_gb_conv_global_d_vk11)
+                                           : (use_vk13 ? VK_SHADER_eval_gb_conv_global_df_vk13 : VK_SHADER_eval_gb_conv_global_df_vk11);
+            keys[nk++] = vk_pipe_key_make(sid, 10u, sizeof(VkEvalPushConst), sp256, ns, req_sg);
+        }
+    }
+    if (need_binsearch) {
+        VkShaderId bsid = job->use_fp64 ? VK_SHADER_eval_binsearch_step_d : VK_SHADER_eval_binsearch_step_df;
+        keys[nk++] = vk_pipe_key_make(bsid, 6u, sizeof(VkEvalPushConst), sp256, ns, req_sg);
+    }
+    if (need_gather) {
+        const VkPeakScanConfig sc = vk_peakscan_select_config(cfg);
+        VkSpecConstEntry sp_ex[1] = {{0u, sc.extract_wg}};
+        VkSpecConstEntry sp_blk[3] = {{0u, sc.sort_wg}, {1u, sc.block_ipt}, {2u, sc.sort_wg / sc.sg_size}};
+        keys[nk++] = vk_pipe_key_make(VK_SHADER_peak_extract, 5u, 28u, sp_ex, 1u, 0u);
+        keys[nk++] = vk_pipe_key_make(VK_SHADER_peak_block_radix_sort, 3u, 4u, sp_blk, 3u, 0u);
+        keys[nk++] = vk_pipe_key_make(need_binsearch ? VK_SHADER_eval_peak_gather_topk : VK_SHADER_peak_gather_topk, 5u, 8u, sp_ex, 1u, 0u);
+    }
+    if (nk > 0u) (void)vk_ctx_precompile_pipelines_parallel(ctx, keys, nk, false);
+}
+
 int vk_eval_run_direct_grid(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScratch *es, VkPeakScanScratch *ps, size_t slot_budget, bool use_fp64,
                             bool df_veltkamp, const double *t, const float *y, int M, double f0, double fstep, int Nf, const VkEvalConfig *cfg,
                             float *power_out, VkEvalPeakOut *peaks_out, int *out_npeaks, int *out_overflow) {
@@ -938,6 +996,7 @@ int vk_eval_run_direct_grid(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScrat
     VkEvalPreparedJob job;
     int rc = vk_eval_prepare_and_upload(ctx, batch, es, slot_budget, use_fp64, df_veltkamp, t, y, M, f0, fstep, cfg, &job);
     if (rc != TLS_VK_OK) return rc;
+    eval_precompile_active_job(ctx, &job, cfg->do_binsearch != 0, peaks_out != NULL);
 
     const VkDeviceFftConfig *dev_cfg = vk_ctx_config(ctx);
     const VkPeakScanConfig sc = vk_peakscan_select_config(dev_cfg);
@@ -1038,21 +1097,50 @@ int vk_eval_run_direct_grid(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScrat
  * Pipeline Warmup & Autotune for --generate
  * ============================================================================ */
 
+static void eval_collect_prec_pipe_keys(VkDeviceContext *ctx, bool use_fp64, bool df_vk, VkPipeKey *out, size_t *io_n, size_t cap) {
+    const VkDeviceFftConfig *cfg = vk_ctx_config(ctx);
+    uint32_t req_sg = eval_required_sg_size(cfg);
+    if (req_sg == UINT32_MAX) return;
+    const bool use_vk13 = eval_can_use_vk13(cfg, use_fp64);
+    const VkShaderId ids[8] = {
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_smem_d_vk13 : VK_SHADER_eval_bls_smem_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_bls_smem_df_vk13 : VK_SHADER_eval_bls_smem_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_scan_global_d_vk13 : VK_SHADER_eval_bls_scan_global_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_bls_scan_global_df_vk13 : VK_SHADER_eval_bls_scan_global_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_dense_smem_d_vk13 : VK_SHADER_eval_bls_dense_smem_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_bls_dense_smem_df_vk13 : VK_SHADER_eval_bls_dense_smem_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_bls_dense_global_d_vk13 : VK_SHADER_eval_bls_dense_global_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_bls_dense_global_df_vk13 : VK_SHADER_eval_bls_dense_global_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_gb_smem_d_vk13 : VK_SHADER_eval_gb_smem_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_gb_smem_df_vk13 : VK_SHADER_eval_gb_smem_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_gb_conv_global_d_vk13 : VK_SHADER_eval_gb_conv_global_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_gb_conv_global_df_vk13 : VK_SHADER_eval_gb_conv_global_df_vk11),
+        use_fp64 ? (use_vk13 ? VK_SHADER_eval_sort_global_d_vk13 : VK_SHADER_eval_sort_global_d_vk11)
+                 : (use_vk13 ? VK_SHADER_eval_sort_global_df_vk13 : VK_SHADER_eval_sort_global_df_vk11),
+        use_fp64 ? VK_SHADER_eval_binsearch_step_d : VK_SHADER_eval_binsearch_step_df,
+    };
+    const uint32_t nbinds[8] = {9u, 9u, 9u, 9u, 9u, 10u, 7u, 6u};
+    const uint32_t wgs[8] = {128u, 256u, 128u, 256u, 128u, 256u, 256u, 256u};
+    for (int i = 0; i < 8 && *io_n < cap; ++i) {
+        VkSpecConstEntry specs[2];
+        size_t ns = 0u;
+        specs[ns++] = (VkSpecConstEntry){0u, wgs[i]};
+        if (!use_fp64) specs[ns++] = (VkSpecConstEntry){15u, df_vk ? 1u : 0u};
+        out[(*io_n)++] = vk_pipe_key_make(ids[i], nbinds[i], sizeof(VkEvalPushConst), specs, ns, req_sg);
+    }
+    if (*io_n < cap) {
+        VkSpecConstEntry sp = {0u, 256u};
+        out[(*io_n)++] = vk_pipe_key_make(VK_SHADER_eval_peak_gather_topk, 5u, 8u, &sp, 1u, 0u);
+    }
+}
+
 static void warm_eval_prec_pipelines(VkDeviceContext *ctx, bool use_fp64, bool df_vk) {
-    VkEvalPreparedJob j = {.use_fp64 = use_fp64, .df_veltkamp = df_vk};
-    j.is_bls = true;
-    j.is_dense_bls = false;
-    (void)eval_get_smem_pipeline(ctx, &j);
-    (void)eval_get_score_global_pipeline(ctx, &j);
-    j.is_dense_bls = true;
-    (void)eval_get_smem_pipeline(ctx, &j);
-    (void)eval_get_score_global_pipeline(ctx, &j);
-    j.is_bls = false;
-    j.is_dense_bls = false;
-    (void)eval_get_smem_pipeline(ctx, &j);
-    (void)eval_get_score_global_pipeline(ctx, &j);
-    (void)eval_get_sort_global_pipeline(ctx, use_fp64, df_vk);
-    (void)eval_get_binsearch_pipeline(ctx, use_fp64, df_vk);
+    VkPipeKey keys[12];
+    size_t nk = 0u;
+    eval_collect_prec_pipe_keys(ctx, use_fp64, df_vk, keys, &nk, 12u);
+    if (nk > 0u) {
+        (void)vk_ctx_precompile_pipelines_parallel(ctx, keys, nk, false);
+    }
 }
 
 typedef struct EvalWavesBenchCtx {
@@ -1182,14 +1270,10 @@ int vk_eval_warm_device_cache(VkDeviceContext *ctx, int level) {
 
     bool df_vk = false;
     bool use_fp64 = vk_eval_query_use_fp64(ctx, &df_vk);
+    /* Only warm the WINNING precision (never compile losing !use_fp64 into persistent cache!) */
+    warm_eval_prec_pipelines(ctx, use_fp64, df_vk);
     if (level >= 1) {
         (void)vk_eval_autotune_waves_per_cu(ctx, use_fp64, df_vk);
     }
-    warm_eval_prec_pipelines(ctx, use_fp64, df_vk);
-    if (level >= 2 && cfg->has_fp64) {
-        warm_eval_prec_pipelines(ctx, !use_fp64, df_vk);
-    }
-    VkSpecConstEntry sp = {0u, 256u};
-    (void)vk_ctx_get_pipeline(ctx, VK_SHADER_eval_peak_gather_topk, 5u, 8u, &sp, 1u, 0u);
     return TLS_VK_OK;
 }

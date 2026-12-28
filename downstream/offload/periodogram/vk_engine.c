@@ -670,7 +670,9 @@ static bool rt_query_precomp_fp64(VkDeviceRuntime* rt, VkPrecKind prec) {
             vk_batch_fill(&bc.batch, vk_buf_slice(&bc.d_w, 0, VK_WHOLE_SIZE), (VkDeviceSize)bc.d_w.size, 0u);
             vk_batch_fill(&bc.batch, vk_buf_slice(&bc.d_yw, 0, VK_WHOLE_SIZE), (VkDeviceSize)bc.d_yw.size, 0u);
             if (vk_batch_submit_and_wait(&bc.batch)) {
+                vk_ctx_autotune_push();
                 VkInterleavedBenchResult bres = vk_run_interleaved_bench(2u, precomp_bench_run, precomp_bench_conserv, &bc, 5, 1.5, 16, 0.015, 0.06);
+                vk_ctx_autotune_pop();
                 if (bres.ok) {
                     chosen = (bres.chosen_idx == 1u);
                     memset(&ent, 0, sizeof(ent));
@@ -1875,13 +1877,92 @@ int vk_engine_generate_device_cache(int device_id, int level) {
     VkDeviceRuntime* rt = get_device_runtime(device_id);
     if (!rt || !rt->ctx) return TLS_VK_ERR_DEVICE;
 
-    /* 1. Run & persist hardware capability probes */
+    const bool screen_only = (level < 0);
+    if (screen_only) {
+        /* Weak iGPU early-dropout screen: keep everything in throwaway memory, write ZERO files! */
+        vk_ctx_set_persist_enabled(rt->ctx, false);
+        vk_autotune_set_persist_enabled(false);
+        vk_ctx_autotune_push();
+    } else {
+        vk_ctx_set_persist_enabled(rt->ctx, true);
+        vk_autotune_set_persist_enabled(true);
+    }
+
+    /* 1. Run hardware capability probes (probes run in scratch cache; persist only for enabled GPUs) */
     (void)vk_ctx_probe_subgroup(rt->ctx);
     (void)vk_ctx_probe_df_kat(rt->ctx);
     if (devs[device_id].has_fp16) (void)vk_ctx_probe_fp16_kat(rt->ctx);
-    vk_ctx_save_probes(rt->ctx);
+    if (!screen_only) vk_ctx_save_probes(rt->ctx);
 
-    /* 2. Synthetic light curve to warm core pipelines & FFT/bitrev autotune cache */
+    /* 2. In screen-only mode, warm only one minimal d=3 AoV plan + eval precision query in RAM */
+    if (screen_only) {
+        const int M = 512;
+        double t[512];
+        float y[512], dy[512];
+        for (int i = 0; i < M; ++i) {
+            t[i] = (double)i * 0.25 + 0.03 * sin((double)i * 0.7);
+            y[i] = (float)(sin(2.0 * M_PI * 1.2345 * t[i]) + 0.1 * cos(2.0 * M_PI * 2.469 * t[i]));
+            dy[i] = 0.02f;
+        }
+        VkPeakOut pk[32];
+        int n_pk = 0, ovf = 0;
+        (void)vk_engine_run_fastchi2_peaks_float(t, y, dy, M, 0.05, 1e-4, 16384, 3, 1, 0, device_id, 0.2f, 5.0f, 32, pk, &n_pk, &ovf);
+        bool dummy_vk = false;
+        (void)vk_eval_query_use_fp64(rt->ctx, &dummy_vk);
+        vk_ctx_autotune_pop();
+        vk_autotune_set_persist_enabled(true);
+        return TLS_VK_OK;
+    }
+
+    /* 3. Calibrate single-pass FFT & spreading M-bins directly (32..2^18 in exhaustive mode)
+     *    so runtime batches with varied M (like LMC_ECL) never hit mid-batch autotune stalls. */
+    const VkDeviceFftConfig* dev_cfg = vk_ctx_config(rt->ctx);
+    const int n_precs = devs[device_id].has_fp16 ? 2 : 1;
+    static const int kMsFast[] = {512, 8192};
+    static const int kMsStd[] = {64, 512, 4096, 32768, 131072};
+    static const int kMsExh[] = {32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144};
+    const int* m_list = (level == 0) ? kMsFast : ((level == 1) ? kMsStd : kMsExh);
+    const int n_ms = (level == 0) ? 2 : ((level == 1) ? 5 : 14);
+
+    static const int kNblkFast[] = {4096, 16384};
+    static const int kNblkStd[] = {1024, 4096, 16384};
+    static const int kNblkExh[] = {1024, 2048, 4096, 8192, 16384, 32768};
+    const int* nb_list = (level == 0) ? kNblkFast : ((level == 1) ? kNblkStd : kNblkExh);
+    const int n_nbs = (level == 0) ? 2 : ((level == 1) ? 3 : 6);
+
+    int m_steps_total = n_precs * n_nbs * n_ms;
+    int m_steps_done = 0;
+    for (int p = 0; p < n_precs; ++p) {
+        VkPrecKind prec = (p == 1) ? VK_PREC_HALF : VK_PREC_FLOAT;
+        int w = (prec == VK_PREC_HALF) ? 5 : 9;
+        bool use_fp64_pre = rt_query_precomp_fp64(rt, prec);
+        for (int ni = 0; ni < n_nbs; ++ni) {
+            int n_blk = nb_list[ni];
+            for (int mi = 0; mi < n_ms; ++mi) {
+                int m_val = m_list[mi];
+                /* Skip huge-M on tiny-N_block if memory is tight on small-VRAM cards */
+                size_t est_b = (size_t)m_val * 256u + (size_t)n_blk * 2u * 16u * 8u;
+                if (dev_cfg->global_mem_size > 0u && est_b > dev_cfg->global_mem_size / 3u) {
+                    ++m_steps_done;
+                    continue;
+                }
+                VkNufft1LaunchConfig lcfg = vk_nufft1_launch_config_default();
+                lcfg.use_geo_scale_fp16 = (prec == VK_PREC_HALF);
+                lcfg.use_fp64_precomp = use_fp64_pre;
+                lcfg.force_spread_exact = true;
+                VkNufft1Plan tmp_plan;
+                if (vk_nufft1_plan_init(&tmp_plan, rt->ctx, prec, +1, m_val, n_blk, w, VK_PSWF43, 16u, &lcfg)) {
+                    vk_nufft1_plan_destroy(&tmp_plan);
+                }
+                ++m_steps_done;
+                printf("\r    Device [%d] %s: autotuning M-bins %d/%d...", device_id, devs[device_id].name, m_steps_done, m_steps_total);
+                fflush(stdout);
+            }
+        }
+    }
+
+    /* 4. Execute representative winning plans (RAW + BAYES + WILKIE) so ONLY winning active
+     *    pipelines are registered in ctx->pipe_buckets as non-scratch active entries. */
     const int M = 512;
     double t[512];
     float y[512], dy[512];
@@ -1893,7 +1974,6 @@ int vk_engine_generate_device_cache(int device_id, int level) {
     VkPeakOut pk[32];
     int n_pk = 0, ovf = 0;
 
-    /* Warm FastChi2 & IHS FP32 (+ FP16 if supported) across representative degrees & grid sizes */
     const int degrees_fast[] = {3};
     const int degrees_def[] = {1, 2, 3, 4, 6};
     const int degrees_exh[] = {1, 2, 3, 4, 5, 6, 8, 12};
@@ -1906,9 +1986,9 @@ int vk_engine_generate_device_cache(int device_id, int level) {
     const int* nfs = (level <= 0) ? nfreqs_fast : ((level == 1) ? nfreqs_def : nfreqs_exh);
     const int n_nfs = (level <= 0) ? 1 : ((level == 1) ? 3 : 6);
 
-    int total_steps = n_degs * n_nfs * (devs[device_id].has_fp16 ? 2 : 1);
+    int total_steps = n_degs * n_nfs * n_precs;
     int done = 0;
-    for (int p = 0; p < (devs[device_id].has_fp16 ? 2 : 1); ++p) {
+    for (int p = 0; p < n_precs; ++p) {
         bool fp16 = (p == 1);
         for (int ni = 0; ni < n_nfs; ++ni) {
             int nf = nfs[ni];
@@ -1916,20 +1996,84 @@ int vk_engine_generate_device_cache(int device_id, int level) {
                 int d = degs[di];
                 if (fp16) {
                     (void)vk_engine_run_fastchi2_peaks_half(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 0, device_id, 0.2f, 5.0f, 32, pk, &n_pk, &ovf);
-                    if (di == 0) (void)vk_engine_run_ihs_peaks_half(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 5, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                    if (ni == 0 && level >= 1) {
+                        (void)vk_engine_run_fastchi2_peaks_half(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 3, device_id, 0.2f, 5.0f, 32, pk, &n_pk, &ovf);
+                    }
+                    if (di == 0) {
+                        (void)vk_engine_run_ihs_peaks_half(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 5, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                        if (ni == 0 && level >= 1) {
+                            (void)vk_engine_run_ihs_peaks_half(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 6, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                        }
+                    }
                 } else {
                     (void)vk_engine_run_fastchi2_peaks_float(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 0, device_id, 0.2f, 5.0f, 32, pk, &n_pk, &ovf);
-                    if (di == 0) (void)vk_engine_run_ihs_peaks_float(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 5, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                    if (ni == 0 && level >= 1) {
+                        (void)vk_engine_run_fastchi2_peaks_float(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 3, device_id, 0.2f, 5.0f, 32, pk, &n_pk, &ovf);
+                    }
+                    if (di == 0) {
+                        (void)vk_engine_run_ihs_peaks_float(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 5, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                        if (ni == 0 && level >= 1) {
+                            (void)vk_engine_run_ihs_peaks_float(t, y, dy, M, 0.05, 1e-4, nf, d, 1, 6, device_id, 5.0f, 5.0f, 32, pk, &n_pk, &ovf);
+                        }
+                    }
                 }
                 ++done;
-                printf("\r    Device [%d] %s: %d/%d plans warmed...", device_id, devs[device_id].name, done, total_steps);
+                printf("\r    Device [%d] %s: %d/%d plans warmed...        ", device_id, devs[device_id].name, done, total_steps);
                 fflush(stdout);
             }
         }
     }
     printf("\n");
     (void)vk_eval_warm_device_cache(rt->ctx, level);
-    vk_ctx_save_pipeline_cache(rt->ctx);
+
+    /* 5. Build a fresh clean winning-only VkPipelineCache in parallel & atomically overwrite disk file */
+    (void)vk_ctx_rebuild_clean_pipeline_cache(rt->ctx);
+    return TLS_VK_OK;
+}
+
+int vk_engine_finalize_device_caches(const int* enabled_ids, int n_enabled) {
+    clear_last_error();
+    const VkDeviceDescriptor* devs = nullptr;
+    size_t ndevs = vk_enumerate_devices(&devs);
+    uint64_t keep_vd[32];
+    size_t n_keep = 0u;
+    const char* disabled_names[32];
+    size_t n_disabled = 0u;
+
+    for (size_t i = 0u; i < ndevs && i < 32u; ++i) {
+        if (!devs[i].is_gpu) continue;
+        bool is_en = false;
+        for (int e = 0; e < n_enabled; ++e) {
+            if (enabled_ids && enabled_ids[e] == (int)i) {
+                is_en = true;
+                break;
+            }
+        }
+        if (is_en) {
+            keep_vd[n_keep++] = ((uint64_t)devs[i].vendor_id << 32) | (uint64_t)devs[i].device_id;
+            vk_mutex_lock(&g_rt_mgr_mtx);
+            VkDeviceRuntime* rt = g_runtimes[i];
+            vk_mutex_unlock(&g_rt_mgr_mtx);
+            if (rt && rt->ctx) {
+                vk_ctx_set_persist_enabled(rt->ctx, true);
+                (void)vk_ctx_rebuild_clean_pipeline_cache(rt->ctx);
+            }
+        } else {
+            disabled_names[n_disabled++] = devs[i].name;
+            vk_mutex_lock(&g_rt_mgr_mtx);
+            VkDeviceRuntime* rt = g_runtimes[i];
+            vk_mutex_unlock(&g_rt_mgr_mtx);
+            if (rt && rt->ctx) {
+                vk_ctx_set_persist_enabled(rt->ctx, false);
+            }
+        }
+    }
+
+    vk_ctx_prune_cache_files(keep_vd, n_keep);
+    char auto_path[512] = {0};
+    vk_autotune_resolve_cache_path(nullptr, auto_path, sizeof(auto_path));
+    vk_autotune_cache_prune(auto_path, vk_kernel_code_hash(), disabled_names, n_disabled);
+    vk_ctx_prune_probes(disabled_names, n_disabled);
     return TLS_VK_OK;
 }
 
@@ -2024,6 +2168,9 @@ int vk_engine_measure_device_latencies(int device_id, VkCDeviceLatencyInfo* out)
 
     out->vk_init_ms = vk_ctx_init_ms(rt->ctx);
     out->eval_waves_per_cu = (int)vk_eval_query_waves_per_cu(rt->ctx);
+    const VkDeviceFftConfig* dcfg = vk_ctx_config(rt->ctx);
+    out->l2_cache_bytes = (uint64_t)vk_device_effective_l2_bytes(dcfg);
+    out->smem_eval_max_M = (dcfg && dcfg->local_mem_size >= 28672u) ? VK_EVAL_SMEM_MAX_M : 0;
 
     size_t cache_bytes = 0u;
     int cache_valid = 0;
@@ -2042,7 +2189,7 @@ int vk_engine_measure_device_latencies(int device_id, VkCDeviceLatencyInfo* out)
         snprintf(out->pipe_cache_file, sizeof(out->pipe_cache_file), "%.127s", base);
     }
 
-    (void)vk_ctx_benchmark_readback_latency(rt->ctx, &out->readback_ms, &out->readback_gb_s);
+    (void)vk_ctx_benchmark_readback_latency(rt->ctx, &out->readback_ms, &out->readback_gb_s, &out->vram_gb_s);
     return TLS_VK_OK;
 }
 

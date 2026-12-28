@@ -206,6 +206,15 @@ bool vk_peakscan_record_sort_tail(VkDeviceContext *ctx, VkCmdBatch *batch, VkPea
 bool vk_peakscan_record_fused_fastpath(VkDeviceContext *ctx, VkCmdBatch *batch, VkPeakScanScratch *ps, const VkPeakScanConfig *sc,
                                        VkBufferSlice d_power, int Nf, float threshold, float oversampling, uint32_t max_cap, uint32_t max_k) {
     if (!ctx || !batch || !ps || !sc || Nf <= 2 || max_k == 0u) return false;
+    /* Parallel precompile of the 3 fused peak-scan pipelines on first launch (instant no-op once cached). */
+    VkSpecConstEntry sp_ex[1] = {{0u, sc->extract_wg}};
+    VkSpecConstEntry sp_blk[3] = {{0u, sc->sort_wg}, {1u, sc->block_ipt}, {2u, sc->sort_wg / sc->sg_size}};
+    VkPipeKey pkeys[3] = {
+        vk_pipe_key_make(VK_SHADER_peak_extract, 5u, 28u, sp_ex, 1u, 0u),
+        vk_pipe_key_make(VK_SHADER_peak_block_radix_sort, 3u, 4u, sp_blk, 3u, 0u),
+        vk_pipe_key_make(VK_SHADER_peak_gather_topk, 5u, 8u, sp_ex, 1u, 0u),
+    };
+    (void)vk_ctx_precompile_pipelines_parallel(ctx, pkeys, 3u, false);
     vk_peakscan_record_reset(batch, ps);
     if (!vk_peakscan_record_chunk_extract(ctx, batch, ps, sc, d_power, 0u, 0u, Nf, threshold, oversampling, max_cap)) return false;
     return vk_peakscan_record_sort_tail(ctx, batch, ps, sc, max_cap, max_k);

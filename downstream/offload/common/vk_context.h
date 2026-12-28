@@ -47,6 +47,28 @@ typedef struct VkSpecConstEntry {
     uint32_t value;
 } VkSpecConstEntry;
 
+typedef struct VkPipeKey {
+    uint32_t shader_id;
+    uint32_t num_bindings;
+    uint32_t push_const_bytes;
+    uint32_t required_subgroup_size;
+    uint32_t num_specs;
+    VkSpecConstEntry specs[16];
+} VkPipeKey;
+
+static inline VkPipeKey vk_pipe_key_make(VkShaderId shader_id, uint32_t num_bindings, uint32_t push_const_bytes, const VkSpecConstEntry* specs,
+                                         size_t num_specs, uint32_t required_subgroup_size) {
+    VkPipeKey k = {0};
+    k.shader_id = (uint32_t)shader_id;
+    k.num_bindings = num_bindings;
+    k.push_const_bytes = push_const_bytes;
+    k.required_subgroup_size = required_subgroup_size;
+    size_t ns = (num_specs <= 16u) ? num_specs : 16u;
+    k.num_specs = (uint32_t)ns;
+    for (size_t i = 0u; i < ns; ++i) k.specs[i] = specs[i];
+    return k;
+}
+
 typedef struct VkCompiledPipeline {
     VkPipeline pipeline;
     VkPipelineLayout layout;
@@ -126,6 +148,29 @@ bool vk_ctx_submit_queue(VkDeviceContext* ctx, uint32_t queue_idx, VkCommandBuff
 const VkCompiledPipeline* vk_ctx_get_pipeline(VkDeviceContext* ctx, VkShaderId shader_id, uint32_t num_bindings, uint32_t push_const_bytes,
                                               const VkSpecConstEntry* specs, size_t num_specs, uint32_t required_subgroup_size);
 
+/* Compile a batch of pipelines concurrently across a threadpool.
+ * When use_scratch is true, compiles into the non-persistent scratch cache (for autotuning). */
+size_t vk_ctx_precompile_pipelines_parallel(VkDeviceContext* ctx, const VkPipeKey* keys, size_t n_keys, bool use_scratch);
+
+/* Thread-local autotune/probe scope: pipelines compiled while depth > 0 go to the
+ * throwaway scratch_pipeline_cache and are never persisted to vk_pipe_*.bin. */
+void vk_ctx_autotune_push(void);
+void vk_ctx_autotune_pop(void);
+
+/* Enable or disable writing vk_pipe_*.bin for this device context (disabled for auto=off GPUs). */
+void vk_ctx_set_persist_enabled(VkDeviceContext* ctx, bool enabled);
+bool vk_ctx_persist_enabled(const VkDeviceContext* ctx);
+
+/* Rebuild ctx->pipeline_cache from scratch with ONLY the active non-scratch winning
+ * pipelines compiled in parallel, then atomically write vk_pipe_*.bin. */
+bool vk_ctx_rebuild_clean_pipeline_cache(VkDeviceContext* ctx);
+
+/* Remove stale vk_pipe_<v>_<d>_<old_hash>.bin, disabled-GPU vk_pipe_*.bin, and leftover *.tmp.* files. */
+void vk_ctx_prune_cache_files(const uint64_t* keep_vendor_dev, size_t n_keep);
+
+/* Prune stale code-hash rows and disabled-GPU rows from ~/.ihsnpeaks/vulkan_probes.conf. */
+void vk_ctx_prune_probes(const char* const* disabled_dev_names, size_t n_disabled);
+
 VkDeviceProbeResult vk_ctx_probe_subgroup(VkDeviceContext* ctx);
 VkDeviceProbeResult vk_ctx_probe_df_kat(VkDeviceContext* ctx);
 VkDeviceProbeResult vk_ctx_probe_fp16_kat(VkDeviceContext* ctx);
@@ -143,8 +188,8 @@ const char* vk_ctx_pipe_cache_path(const VkDeviceContext* ctx);
 bool vk_ctx_benchmark_pipeline_cache(VkDeviceContext* ctx, int category, double* out_cold_ms, double* out_warm_ms, size_t* out_cache_bytes,
                                      int* out_cache_valid);
 
-/* Benchmark synchronous upload + dispatch + readback fence round-trip latency (ms) and
- * sustained device->host readback bandwidth (GB/s). */
-bool vk_ctx_benchmark_readback_latency(VkDeviceContext* ctx, double* out_readback_ms, double* out_readback_gb_s);
+/* Benchmark synchronous upload + dispatch + readback fence round-trip latency (ms),
+ * sustained device->host readback bandwidth (GB/s), and device-local VRAM copy bandwidth (GB/s). */
+bool vk_ctx_benchmark_readback_latency(VkDeviceContext* ctx, double* out_readback_ms, double* out_readback_gb_s, double* out_vram_gb_s);
 
 #endif /* TLS_VK_CONTEXT_H */

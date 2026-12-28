@@ -417,7 +417,9 @@ static int tune_candidates(VkBitRevEngine* eng, bool in_place, const VkBitRevCan
 
     BitRevTuneCtx tc = {eng,    cands, in_place, &batch, vk_buf_slice(&ba, 0, bytes), in_place ? vk_buf_slice(&ba, 0, bytes) : vk_buf_slice(&bb, 0, bytes),
                         tune_bs};
+    vk_ctx_autotune_push();
     VkInterleavedBenchResult res = vk_run_interleaved_bench(ncands, bitrev_bench_run, bitrev_bench_conserv, &tc, 5, 2.0, 16, 0.03, 0.08);
+    vk_ctx_autotune_pop();
     int winner = res.ok ? (int)res.chosen_idx : 0;
     if (write_cache && res.ok) {
         VkAutotuneEntry e = {0};

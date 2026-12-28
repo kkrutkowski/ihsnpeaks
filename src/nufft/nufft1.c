@@ -1683,7 +1683,7 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
 
     const int rounds = (level <= 0) ? 3 : ((level == 1) ? 5 : 9);
     const int lanes = VECF_LEN;
-    const uint32_t max_n = 16384u;
+    const uint32_t max_n = 131072u; /* Nfft up to 2 * 65536 (log2(block) = 4..16) */
 
     /* 1. Benchmark breadth FFT fuse = 1..4 on N=1024 */
     float *tw_r = (float *)aligned_alloc(64, (size_t)max_n * 4u * sizeof(float));
@@ -1731,32 +1731,46 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
     }
     out->f_b_fft_fuse = best_fuse;
 
-    /* 2. Fit b_alpha from N=256..8192 breadth FFT log-log timing */
-    const uint32_t fft_ns[4] = {256u, 1024u, 4096u, 8192u};
+    /* 2. Measure per-size aggregate breadth FFT timings across block = 16..65536 (Nfft = 32..131072)
+     *    and fit b_alpha from Nfft = 256..8192 log-log timing. */
+    memset(out->fft_breadth_ns, 0, sizeof(out->fft_breadth_ns));
     double sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    int fit_cnt = 0;
     double unit_fft_128 = best_fuse_t / (1024.0 * 10.0) * (128.0 * 7.0);
-    for (int k = 0; k < 4; ++k) {
-        uint32_t n = fft_ns[k];
-        int iters = (n <= 1024u) ? 40 : 12;
-        nufft1_nanofft_plan *p = nufft1_nanofft_make_plan_breadth(n, tw_r, tw_i, 0, best_fuse);
+    for (int logb = NUFFT1_FFT_LOG_MIN; logb <= NUFFT1_FFT_LOG_MAX; ++logb) {
+        int idx = logb - NUFFT1_FFT_LOG_MIN;
+        if (level <= 0 && ((logb & 1) != 0)) continue; /* fast mode measures even powers & interpolates */
+        uint32_t nfft = 1u << (logb + 1);
+        int iters = (nfft <= 256u) ? 128 : ((nfft <= 2048u) ? 40 : ((nfft <= 16384u) ? 10 : ((nfft <= 65536u) ? 4 : 2)));
+        nufft1_nanofft_plan *p = nufft1_nanofft_make_plan_breadth(nfft, tw_r, tw_i, 0, best_fuse);
         if (!p) continue;
-        sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, n, p->fuse);
+        sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, nfft, p->fuse);
         for (int r = 0; r < rounds; ++r) {
             double t0 = cal_now_sec();
-            for (int it = 0; it < iters; ++it) sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, n, p->fuse);
+            for (int it = 0; it < iters; ++it) sande_tukey_in_place_breadth_with_fuse(fr, fi, p->twiddle_real, p->twiddle_imag, nfft, p->fuse);
             samples[r] = (cal_now_sec() - t0) / (double)iters;
         }
         nufft1_nanofft_destroy_plan(p);
         double med = cal_median(samples, rounds);
-        double x = log((double)n);
-        double y = log(med / (double)n);
-        sx += x;
-        sy += y;
-        sxx += x * x;
-        sxy += x * y;
+        out->fft_breadth_ns[idx] = med * 1e9;
+        if (nfft == 256u || nfft == 1024u || nfft == 4096u || nfft == 8192u) {
+            double x = log((double)nfft);
+            double y = log(med / (double)nfft);
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+            fit_cnt++;
+        }
     }
-    double denom = 4.0 * sxx - sx * sx;
-    double slope = (denom > 1e-12) ? ((4.0 * sxy - sx * sy) / denom) : 0.14;
+    /* Log-interpolate any skipped odd slots in fast mode */
+    for (int idx = 1; idx + 1 < NUFFT1_FFT_TABLE_LEN; ++idx) {
+        if (!(out->fft_breadth_ns[idx] > 0.0) && out->fft_breadth_ns[idx - 1] > 0.0 && out->fft_breadth_ns[idx + 1] > 0.0) {
+            out->fft_breadth_ns[idx] = sqrt(out->fft_breadth_ns[idx - 1] * out->fft_breadth_ns[idx + 1]);
+        }
+    }
+    double denom = (double)fit_cnt * sxx - sx * sx;
+    double slope = (fit_cnt >= 2 && denom > 1e-12) ? (((double)fit_cnt * sxy - sx * sy) / denom) : 0.14;
     if (slope < 0.05) slope = 0.05;
     if (slope > 0.45) slope = 0.45;
     out->f_alpha = slope;
@@ -1779,7 +1793,7 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
     t_cob = cal_median(samples, rounds);
     out->f_bitrev_cobravo = (t_cob <= t_tbl) ? 1 : 0;
 
-    /* 4. Measure PSWF21 & PSWF43 precompute + execute ratios + representative ns/point score */
+    /* 4. Measure PSWF21 & PSWF43 precompute + execute ratios + physical spreading ns/pt */
     const int M = 1024;
     double *tx = (double *)malloc((size_t)M * sizeof(double));
     float *vy = (float *)malloc((size_t)M * sizeof(float));
@@ -1787,7 +1801,8 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
     float *out_i = (float *)aligned_alloc(64, 2048u * (size_t)lanes * sizeof(float));
     if (tx && vy && out_r && out_i) {
         for (int i = 0; i < M; ++i) {
-            tx[i] = (double)i * 0.1 + 0.01 * sin((double)i);
+            /* Span [0, 0.99/df) so spreading touches the full FFT grid as in real light curves. */
+            tx[i] = ((double)i / (double)M) * 990.0 + 0.01 * sin((double)i);
             vy[i] = sinf((float)i * 0.25f);
         }
         double score_43 = 0.0;
@@ -1821,6 +1836,12 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
                     samples[r] = (cal_now_sec() - t0) / 20.0;
                 }
                 double t_exe = cal_median(samples, rounds);
+                /* Subtract measured Nfft=2048 breadth FFT time (block=1024 -> idx = 10 - 4 = 6) to isolate pure spreading cost */
+                double fft_sub_s = (out->fft_breadth_ns[10 - NUFFT1_FFT_LOG_MIN] > 0.0) ? (out->fft_breadth_ns[10 - NUFFT1_FFT_LOG_MIN] * 1e-9) : 0.0;
+                double t_spread_only = (t_exe > fft_sub_s * 1.1) ? (t_exe - fft_sub_s) : (t_exe * 0.5);
+                double spread_ns_pt = (t_spread_only * 1e9) / (double)M;
+                double pre_ns_pt = (t_pre * 1e9) / (double)M;
+
                 double denom_u = (unit_fft_128 > 1e-12) ? (unit_fft_128 * (double)M / 128.0) : 1e-6;
                 double beta = t_exe / denom_u;
                 double pre = t_pre / denom_u;
@@ -1831,9 +1852,13 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
                 if (mode == NUFFT1_PSWF21) {
                     out->pswf21_beta = beta;
                     out->pswf21_pre = pre;
+                    out->pswf21_pre_ns_pt = pre_ns_pt;
+                    out->pswf21_spread_ns_pt = spread_ns_pt;
                 } else {
                     out->pswf43_beta = beta;
                     out->pswf43_pre = pre;
+                    out->pswf43_pre_ns_pt = pre_ns_pt;
+                    out->pswf43_spread_ns_pt = spread_ns_pt;
                     score_43 = (t_exe * 1e9) / (double)(out_len * lanes);
                 }
             }
@@ -1847,6 +1872,7 @@ int nufft1_calibrate_runtime(nufft1_scaling_t *out, int level) {
             free(pci);
         }
         out->bench_score_ns = score_43;
+        out->phys_valid = (out->pswf43_spread_ns_pt > 0.0 && out->fft_breadth_ns[10 - NUFFT1_FFT_LOG_MIN] > 0.0) ? 1 : 0;
     }
     free(tx);
     free(vy);

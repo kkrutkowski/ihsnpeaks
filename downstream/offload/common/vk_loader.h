@@ -62,6 +62,7 @@ extern PFN_vkCreateInstance tls_pfn_vkCreateInstance;
     X(vkCreatePipelineCache)                    \
     X(vkDestroyPipelineCache)                   \
     X(vkGetPipelineCacheData)                   \
+    X(vkMergePipelineCaches)                    \
     X(vkCreateShaderModule)                     \
     X(vkDestroyShaderModule)                    \
     X(vkCreateComputePipelines)                 \
@@ -128,6 +129,7 @@ TLS_VK_INSTANCE_FUNCS(TLS_VK_DECL_PFN)
 #define vkCreatePipelineCache tls_pfn_vkCreatePipelineCache
 #define vkDestroyPipelineCache tls_pfn_vkDestroyPipelineCache
 #define vkGetPipelineCacheData tls_pfn_vkGetPipelineCacheData
+#define vkMergePipelineCaches tls_pfn_vkMergePipelineCaches
 #define vkCreateShaderModule tls_pfn_vkCreateShaderModule
 #define vkDestroyShaderModule tls_pfn_vkDestroyShaderModule
 #define vkCreateComputePipelines tls_pfn_vkCreateComputePipelines

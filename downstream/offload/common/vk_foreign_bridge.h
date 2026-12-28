@@ -36,6 +36,7 @@ int ihs_vk_run_ihs_peaks(bool fp16, const double *t, const float *y, const float
                          int *out_npeaks, int *out_overflow);
 
 int ihs_vk_generate_device_cache(int device_id, int level);
+int ihs_vk_finalize_device_caches(const int *enabled_ids, int n_enabled);
 int ihs_vk_set_device_streams(int device_id, int n_streams);
 
 int ihs_vk_run_eval_grid(const double *t, const float *y, int M, double f0, double fstep, int N, const VkCEvalConfig *eval_cfg, int device_id,
