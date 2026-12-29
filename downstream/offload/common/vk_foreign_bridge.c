@@ -233,9 +233,17 @@ static void *boot_ld_linux_thread(void *arg) {
     memcpy(argv0, prog, prog_len);
 
     /* Force glibc ptmalloc2 inside the foreign ld-linux stub to allocate via mmap()
-     * instead of brk(), preventing heap collisions with the outer musl static binary. */
-    static const char env_mmap_thr[] = "MALLOC_MMAP_THRESHOLD_=1";
-    static const char env_tunables[] = "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1";
+     * instead of brk(), preventing heap collisions with the outer musl static binary.
+     * Copy onto the writable bootstrap stack: glibc 2.25-2.33 __tunables_init()
+     * mutates GLIBC_TUNABLES in place (NUL-terminating tokens) and SIGSEGVs on .rodata. */
+    static const char env_mmap_thr_lit[] = "MALLOC_MMAP_THRESHOLD_=1";
+    static const char env_tunables_lit[] = "GLIBC_TUNABLES=glibc.malloc.mmap_threshold=1";
+    sp -= sizeof(env_mmap_thr_lit);
+    char *env_mmap_thr = (char *)sp;
+    memcpy(env_mmap_thr, env_mmap_thr_lit, sizeof(env_mmap_thr_lit));
+    sp -= sizeof(env_tunables_lit);
+    char *env_tunables = (char *)sp;
+    memcpy(env_tunables, env_tunables_lit, sizeof(env_tunables_lit));
 
     int envc = 0;
     if (environ) {
@@ -358,10 +366,10 @@ static void release_slot(int idx) {
 static int dispatch_slot(int idx, int32_t op) {
     ihs_vk_bridge_slot_t *s = &g_handoff.slots[idx];
     s->op = op;
-    __atomic_store_n(&s->state, IHS_VK_SLOT_READY, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->state, IHS_VK_SLOT_READY, __ATOMIC_SEQ_CST);
     futex_wake_i32(&s->state, 1);
-    if (!s->worker_spawned) {
-        __atomic_fetch_add(&g_handoff.notify, 1, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&s->worker_spawned, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&g_handoff.notify, 1, __ATOMIC_SEQ_CST);
         futex_wake_i32(&g_handoff.notify, 1);
     }
     for (;;) {
@@ -611,8 +619,8 @@ int ihs_vk_measure_device_latencies(int device_id, VkCDeviceLatencyInfo *out) {
 
 void ihs_vk_shutdown(void) {
     if (!g_bridge_ok) return;
-    __atomic_store_n(&g_handoff.shutdown, 1, __ATOMIC_RELEASE);
-    __atomic_fetch_add(&g_handoff.notify, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_handoff.shutdown, 1, __ATOMIC_SEQ_CST);
+    __atomic_fetch_add(&g_handoff.notify, 1, __ATOMIC_SEQ_CST);
     futex_wake_i32(&g_handoff.notify, 1);
 }
 

@@ -276,22 +276,28 @@ int main(int argc, char **argv) {
     pthread_t *workers = (pthread_t *)calloc((size_t)(nslots > 0 ? nslots : 1), sizeof(pthread_t));
 
     while (!__atomic_load_n(&h->shutdown, __ATOMIC_ACQUIRE)) {
+        /* Snapshot notify BEFORE scanning slots so any concurrent submission that misses
+         * the scan is guaranteed to advance notify != cur and wake futex_wait immediately. */
+        int32_t cur = __atomic_load_n(&h->notify, __ATOMIC_SEQ_CST);
+        bool spawned_any = false;
         for (int32_t i = 0; i < nslots; ++i) {
-            if (__atomic_load_n(&h->slots[i].state, __ATOMIC_ACQUIRE) == IHS_VK_SLOT_READY && !h->slots[i].worker_spawned) {
+            if (__atomic_load_n(&h->slots[i].state, __ATOMIC_SEQ_CST) == IHS_VK_SLOT_READY &&
+                !__atomic_load_n(&h->slots[i].worker_spawned, __ATOMIC_ACQUIRE)) {
                 bridge_worker_arg_t *wa = (bridge_worker_arg_t *)malloc(sizeof(*wa));
                 if (wa) {
                     wa->h = h;
                     wa->slot_idx = (int)i;
                     if (pthread_create(&workers[i], NULL, bridge_worker_thread, wa) == 0) {
-                        h->slots[i].worker_spawned = 1;
+                        __atomic_store_n(&h->slots[i].worker_spawned, 1, __ATOMIC_RELEASE);
+                        spawned_any = true;
                     } else {
                         free(wa);
                     }
                 }
             }
         }
-        int32_t cur = __atomic_load_n(&h->notify, __ATOMIC_ACQUIRE);
-        if (!__atomic_load_n(&h->shutdown, __ATOMIC_ACQUIRE)) {
+        if (spawned_any) continue;
+        if (!__atomic_load_n(&h->shutdown, __ATOMIC_SEQ_CST)) {
             futex_wait(&h->notify, cur);
         }
     }
