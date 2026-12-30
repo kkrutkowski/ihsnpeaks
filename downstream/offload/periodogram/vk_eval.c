@@ -287,13 +287,13 @@ static uint32_t eval_choose_slots(VkDeviceContext *ctx, const VkDeviceFftConfig 
     return target;
 }
 
-static uint32_t eval_choose_grid_chunk(const VkDeviceFftConfig *dev_cfg, int M, int Nf, const VkEvalConfig *cfg, uint32_t num_slots) {
+static uint32_t eval_choose_grid_chunk(const VkDeviceFftConfig *dev_cfg, int M, int Nf, const VkEvalConfig *cfg, uint32_t num_slots, bool use_smem) {
     uint64_t cost_per_f = (uint64_t)M;
     if (cfg->method == VK_EVAL_METHOD_BLS) {
         uint64_t nw = (cfg->bls_width_count == 0) ? (uint64_t)(M / 4 + 1) : (uint64_t)cfg->bls_width_count;
         cost_per_f = (uint64_t)M * (4ULL + nw / 4ULL);
     } else {
-        cost_per_f = (uint64_t)M * 10ULL;
+        cost_per_f = (uint64_t)M * 5ULL;
     }
     if (cfg->do_binsearch) cost_per_f *= 4ULL;
     if (cost_per_f < 1024ULL) cost_per_f = 1024ULL;
@@ -305,8 +305,12 @@ static uint32_t eval_choose_grid_chunk(const VkDeviceFftConfig *dev_cfg, int M, 
     if (dev_cfg && !dev_cfg->is_discrete_gpu) target_work = (target_work * 3ULL) / 4ULL;
     uint64_t raw = target_work / cost_per_f;
     uint64_t min_ch = (num_slots > 64u) ? (uint64_t)num_slots : 64ULL;
+    uint64_t max_ch = use_smem ? 131072ULL : 65536ULL;
+    if (dev_cfg && dev_cfg->max_wg_count_xyz[0] > 0u && max_ch > (uint64_t)dev_cfg->max_wg_count_xyz[0]) {
+        max_ch = (uint64_t)dev_cfg->max_wg_count_xyz[0];
+    }
     if (raw < min_ch) raw = min_ch;
-    if (raw > 65536ULL) raw = 65536ULL;
+    if (raw > max_ch) raw = max_ch;
     uint32_t ch = (uint32_t)raw;
     if (num_slots > 1u && ch > num_slots) {
         ch = ((ch + num_slots - 1u) / num_slots) * num_slots;
@@ -344,7 +348,7 @@ static VkEvalPushConst eval_make_pc(const VkEvalPreparedJob *job, uint32_t exec_
         pack_real_pair(job->model_mult, job->use_fp64, &pc.c1_a, &pc.c1_b);
     }
     pack_real_pair(job->ln_beta, job->use_fp64, &pc.lnbeta_a, &pc.lnbeta_b);
-    pack_real_pair(job->total_y, job->use_fp64, &pc.total_y_a, &pc.total_y_b);
+    pack_real_pair(job->is_bls ? job->total_y : job->total_y2, job->use_fp64, &pc.total_y_a, &pc.total_y_b);
     return pc;
 }
 
@@ -574,10 +578,13 @@ bool vk_eval_query_use_fp64(VkDeviceContext *ctx, bool *out_df_veltkamp) {
  * Host Prep & Upload
  * ============================================================================ */
 
-int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScratch *es, size_t slot_budget, bool use_fp64, bool df_veltkamp,
-                               const double *t, const float *y, int M, double f0, double fstep, const VkEvalConfig *cfg, VkEvalPreparedJob *out_job) {
+static int vk_eval_prepare_internal(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScratch *es, size_t slot_budget, bool use_fp64, bool df_veltkamp,
+                                    const double *t, const float *y, int M, double f0, double fstep, const VkEvalConfig *cfg, bool defer_upload,
+                                    bool *out_need_upload, size_t *out_w_bytes, VkEvalPreparedJob *out_job) {
     if (!ctx || !batch || !es || !t || !y || !cfg || !out_job || M <= 2) return TLS_VK_ERR_ARGUMENT;
     memset(out_job, 0, sizeof(*out_job));
+    if (out_need_upload) *out_need_upload = false;
+    if (out_w_bytes) *out_w_bytes = 0u;
 
     const VkDeviceFftConfig *dev_cfg = vk_ctx_config(ctx);
     if (!dev_cfg || eval_required_sg_size(dev_cfg) == UINT32_MAX) return TLS_VK_ERR_DEVICE;
@@ -673,7 +680,7 @@ int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalSc
         }
     }
 
-    const bool use_smem = (M <= VK_EVAL_SMEM_MAX_M) && (dev_cfg->local_mem_size >= 28672u) && (eval_required_sg_size(dev_cfg) != UINT32_MAX);
+    const bool use_smem = (M <= VK_EVAL_SMEM_MAX_M) && (dev_cfg->local_mem_size >= 16384u) && (eval_required_sg_size(dev_cfg) != UINT32_MAX);
     uint32_t stride_k = 0u, stride_p = 0u, num_slots = 1u;
     if (!use_smem) {
         stride_k = (uint32_t)((M + 31) & ~31);
@@ -722,14 +729,19 @@ int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalSc
     free(owned_widths);
 
     if (!uma_up) {
-        if (!vk_batch_begin(batch)) return TLS_VK_ERR_RUNTIME;
-        vk_batch_copy(batch, vk_buf_slice(&es->h_x, 0, x_bytes), vk_buf_slice(&es->d_x, 0, x_bytes), x_bytes);
-        vk_batch_copy(batch, vk_buf_slice(&es->h_y, 0, y_bytes), vk_buf_slice(&es->d_y, 0, y_bytes), y_bytes);
-        if (num_widths > 0u) {
-            vk_batch_copy(batch, vk_buf_slice(&es->h_widths, 0, (size_t)num_widths * 4u), vk_buf_slice(&es->d_widths, 0, (size_t)num_widths * 4u),
-                          (size_t)num_widths * 4u);
+        if (defer_upload) {
+            if (out_need_upload) *out_need_upload = true;
+            if (out_w_bytes) *out_w_bytes = (size_t)num_widths * 4u;
+        } else {
+            if (!vk_batch_begin(batch)) return TLS_VK_ERR_RUNTIME;
+            vk_batch_copy(batch, vk_buf_slice(&es->h_x, 0, x_bytes), vk_buf_slice(&es->d_x, 0, x_bytes), x_bytes);
+            vk_batch_copy(batch, vk_buf_slice(&es->h_y, 0, y_bytes), vk_buf_slice(&es->d_y, 0, y_bytes), y_bytes);
+            if (num_widths > 0u) {
+                vk_batch_copy(batch, vk_buf_slice(&es->h_widths, 0, (size_t)num_widths * 4u), vk_buf_slice(&es->d_widths, 0, (size_t)num_widths * 4u),
+                              (size_t)num_widths * 4u);
+            }
+            if (!vk_batch_submit_and_wait(batch)) return TLS_VK_ERR_RUNTIME;
         }
-        if (!vk_batch_submit_and_wait(batch)) return TLS_VK_ERR_RUNTIME;
     }
 
     out_job->valid = true;
@@ -749,6 +761,7 @@ int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalSc
     out_job->mean_y = mean_y;
     out_job->ref_sse = ref_sse;
     out_job->total_y = total_y;
+    out_job->total_y2 = total_y2;
     out_job->corr_r = corr_r;
     out_job->model_mult = model_mult;
     out_job->ln_beta = ln_beta;
@@ -757,6 +770,11 @@ int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalSc
     out_job->fstep = fstep;
     out_job->df_step = cfg->df_step;
     return TLS_VK_OK;
+}
+
+int vk_eval_prepare_and_upload(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScratch *es, size_t slot_budget, bool use_fp64, bool df_veltkamp,
+                               const double *t, const float *y, int M, double f0, double fstep, const VkEvalConfig *cfg, VkEvalPreparedJob *out_job) {
+    return vk_eval_prepare_internal(ctx, batch, es, slot_budget, use_fp64, df_veltkamp, t, y, M, f0, fstep, cfg, false, NULL, NULL, out_job);
 }
 
 /* ============================================================================
@@ -994,13 +1012,15 @@ int vk_eval_run_direct_grid(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScrat
     if (Nf <= 0) return TLS_VK_OK;
 
     VkEvalPreparedJob job;
-    int rc = vk_eval_prepare_and_upload(ctx, batch, es, slot_budget, use_fp64, df_veltkamp, t, y, M, f0, fstep, cfg, &job);
+    bool need_upload = false;
+    size_t upload_w_bytes = 0u;
+    int rc = vk_eval_prepare_internal(ctx, batch, es, slot_budget, use_fp64, df_veltkamp, t, y, M, f0, fstep, cfg, true, &need_upload, &upload_w_bytes, &job);
     if (rc != TLS_VK_OK) return rc;
     eval_precompile_active_job(ctx, &job, cfg->do_binsearch != 0, peaks_out != NULL);
 
     const VkDeviceFftConfig *dev_cfg = vk_ctx_config(ctx);
     const VkPeakScanConfig sc = vk_peakscan_select_config(dev_cfg);
-    const uint32_t chunk_nf = eval_choose_grid_chunk(dev_cfg, M, Nf, cfg, job.num_slots);
+    const uint32_t chunk_nf = eval_choose_grid_chunk(dev_cfg, M, Nf, cfg, job.num_slots, job.use_smem);
     const uint32_t max_k = (cfg->max_peaks > 0) ? (uint32_t)cfg->max_peaks : 16u;
     const uint32_t max_cap = (chunk_nf / 2u + 64u > sc.block_sort_cap) ? (chunk_nf / 2u + 64u) : sc.block_sort_cap;
 
@@ -1023,6 +1043,17 @@ int vk_eval_run_direct_grid(VkDeviceContext *ctx, VkCmdBatch *batch, VkEvalScrat
         bool is_last = (chunk_start + chunk_valid >= (uint32_t)Nf);
 
         if (!vk_batch_begin(batch)) return TLS_VK_ERR_RUNTIME;
+        if (need_upload) {
+            const size_t x_bytes = (size_t)M * 8u;
+            const size_t y_bytes = (size_t)M * 4u;
+            vk_batch_copy(batch, vk_buf_slice(&es->h_x, 0, x_bytes), vk_buf_slice(&es->d_x, 0, x_bytes), x_bytes);
+            vk_batch_copy(batch, vk_buf_slice(&es->h_y, 0, y_bytes), vk_buf_slice(&es->d_y, 0, y_bytes), y_bytes);
+            if (upload_w_bytes > 0u) {
+                vk_batch_copy(batch, vk_buf_slice(&es->h_widths, 0, upload_w_bytes), vk_buf_slice(&es->d_widths, 0, upload_w_bytes), upload_w_bytes);
+            }
+            vk_batch_barrier_t2c(batch);
+            need_upload = false;
+        }
         if (peaks_out) {
             vk_peakscan_record_reset(batch, ps);
         }

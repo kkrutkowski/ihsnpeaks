@@ -723,7 +723,7 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
             }
             double eff_ratio = (gpu_exec_s > 1e-9) ? (cpu_sec / gpu_exec_s) : 0.0;
             if (hybrid) {
-                if (eff_ratio < 0.15) return 0.0;
+                if (eff_ratio < 0.35) return 0.0;
             } else {
                 if (eff_ratio < 0.85) return 0.0;
             }
@@ -767,7 +767,7 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
         if (is_eval) {
             ratio = (params->gbEvalMode == GB_EVAL_BLS) ? tun->bls_gpu_vs_cpu_ratio : tun->gb_gpu_vs_cpu_ratio;
             if (hybrid) {
-                if (ratio < 0.15) return 0.0;
+                if (ratio < 0.35) return 0.0;
             } else {
                 if (ratio < 0.85) return 0.0;
             }
@@ -782,7 +782,7 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
     double combined_exec_s = gpu_exec_s;
     if (hybrid) {
         /* Dynamic chunk stealing: GPU and CPU workers run in parallel */
-        combined_exec_s = 1.0 / ((1.0 / fmax(gpu_exec_s, 1e-9)) + (0.85 / fmax(cpu_sec, 1e-9)));
+        combined_exec_s = 1.0 / ((1.0 / fmax(gpu_exec_s, 1e-9)) + (0.80 / fmax(cpu_sec, 1e-9)));
     } else if (!is_eval && has_tun && n_targets > 1.0 && !params->idle) {
         bool m0_spares = false;
         if (params->mode == 0) {

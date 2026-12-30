@@ -66,8 +66,8 @@ def _glsl_scan_256_helpers(wg128: bool = False) -> str:
         return """
 void scan_256_exclusive_wg128(uint tid, uint sg_id) {
     uint n_sg = gl_NumSubgroups;
-    uint v0 = s_scan[tid];
-    uint v1 = s_scan[tid + 128u];
+    uint v0 = s_pool[1024u + tid];
+    uint v1 = s_pool[1024u + tid + 128u];
     uint e0 = subgroupExclusiveAdd(v0);
     uint s0 = subgroupAdd(v0);
     if (subgroupElect()) s_sg_tot[sg_id] = s0;
@@ -83,8 +83,8 @@ void scan_256_exclusive_wg128(uint tid, uint sg_id) {
         if (lane < n_tot) s_sg_tot[lane] = te;
     }
     barrier();
-    s_scan[tid]        = e0 + s_sg_tot[sg_id];
-    s_scan[tid + 128u] = e1 + s_sg_tot[sg_id + n_sg];
+    s_pool[1024u + tid]        = e0 + s_sg_tot[sg_id];
+    s_pool[1024u + tid + 128u] = e1 + s_sg_tot[sg_id + n_sg];
     barrier();
 }
 """
@@ -134,7 +134,10 @@ real_t r_add(real_t a, real_t b) {{ return df_add(a, b); }}
 real_t r_sub(real_t a, real_t b) {{ return df_sub(a, b); }}
 real_t r_mul(real_t a, real_t b) {{ return df_mul(a, b); }}
 real_t r_mul_f(real_t a, float b) {{ return df_mul_f(a, b); }}
+real_t r_sqr(real_t a) {{ return df_sqr(a); }}
 real_t r_div(real_t a, real_t b) {{ return df_div(a, b); }}
+real_t r_div_fast(real_t a, real_t b) {{ return df_div_fast(a, b); }}
+real_t r_rcp_fast(real_t b) {{ return df_rcp_fast(b); }}
 real_t r_neg(real_t a) {{ return df_neg(a); }}
 real_t r_abs(real_t a) {{ return df_abs(a); }}
 real_t r_floor(real_t a) {{ return df_floor(a); }}
@@ -276,7 +279,10 @@ real_t r_add(real_t a, real_t b) { return a + b; }
 real_t r_sub(real_t a, real_t b) { return a - b; }
 real_t r_mul(real_t a, real_t b) { return a * b; }
 real_t r_mul_f(real_t a, float b) { return a * double(b); }
+real_t r_sqr(real_t a) { return a * a; }
 real_t r_div(real_t a, real_t b) { return a / b; }
+real_t r_div_fast(real_t a, real_t b) { return a / b; }
+real_t r_rcp_fast(real_t b) { return 1.0lf / b; }
 real_t r_neg(real_t a) { return -a; }
 real_t r_abs(real_t a) { return abs(a); }
 real_t r_floor(real_t a) { return floor(a); }
@@ -379,36 +385,77 @@ real_t r_clamp_gbls_scale(real_t scale, float range) {
 def _glsl_stat_helpers(prec: str, include_gb: bool = True) -> str:
     tiny_lit = "vec2(1e-30f, 0.0f)" if prec == "df" else "1e-30lf"
     stop_lit = "1e-7f" if prec == "df" else "1e-13f"
-    core = f"""
+    f32_helper = """
+float betacf_eval_f32(float aa, float bb, float xx) {
+    const float kTiny = 1e-30f;
+    float qab = aa + bb;
+    float qap = aa + 1.0f;
+    float qam = aa - 1.0f;
+    float c = 1.0f;
+    float d = 1.0f - (qab * xx) / qap;
+    if (abs(d) < kTiny) d = kTiny;
+    d = 1.0f / d;
+    float h = d;
+    for (int m = 1; m <= 200; ++m) {
+        float fm = float(m);
+        float fm2 = 2.0f * fm;
+        float num_e = ((bb - fm) * fm * xx) / ((qam + fm2) * (aa + fm2));
+        d = 1.0f + num_e * d;
+        if (abs(d) < kTiny) d = kTiny;
+        c = 1.0f + num_e / c;
+        if (abs(c) < kTiny) c = kTiny;
+        d = 1.0f / d;
+        h *= d * c;
+
+        float num_o = -((aa + fm) * (qab + fm) * xx) / ((aa + fm2) * (qap + fm2));
+        d = 1.0f + num_o * d;
+        if (abs(d) < kTiny) d = kTiny;
+        c = 1.0f + num_o / c;
+        if (abs(c) < kTiny) c = kTiny;
+        d = 1.0f / d;
+        float del = d * c;
+        h *= del;
+        if (abs(del - 1.0f) < 1e-6f) break;
+    }
+    return h;
+}
+""" if prec == "df" else ""
+    fast_entry = """
+    if (xx.x <= 0.998f) {
+        return r_from_f(betacf_eval_f32(aa.x, bb.x, xx.x));
+    }
+""" if prec == "df" else ""
+    core = f32_helper + f"""
 real_t betacf_eval(real_t aa, real_t bb, real_t xx) {{
+{fast_entry}
     const real_t kTiny = {tiny_lit};
     real_t qab = r_add(aa, bb);
     real_t qap = r_add_f(aa, 1.0f);
     real_t qam = r_sub_f(aa, 1.0f);
     real_t c = r_one();
-    real_t d = r_sub(r_one(), r_div(r_mul(qab, xx), qap));
+    real_t d = r_sub(r_one(), r_div_fast(r_mul(qab, xx), qap));
     if (abs(r_to_f(d)) < 1e-30f) d = kTiny;
-    d = r_div(r_one(), d);
+    d = r_rcp_fast(d);
     real_t h = d;
     for (int m = 1; m <= 200; ++m) {{
         float fm = float(m);
         float fm2 = 2.0f * fm;
-        real_t num_e = r_div(r_mul(r_mul_f(r_sub_f(bb, fm), fm), xx),
-                             r_mul(r_add_f(qam, fm2), r_add_f(aa, fm2)));
+        real_t num_e = r_div_fast(r_mul(r_mul_f(r_sub_f(bb, fm), fm), xx),
+                                  r_mul(r_add_f(qam, fm2), r_add_f(aa, fm2)));
         d = r_add(r_one(), r_mul(num_e, d));
         if (abs(r_to_f(d)) < 1e-30f) d = kTiny;
-        c = r_add(r_one(), r_div(num_e, c));
+        c = r_add(r_one(), r_div_fast(num_e, c));
         if (abs(r_to_f(c)) < 1e-30f) c = kTiny;
-        d = r_div(r_one(), d);
+        d = r_rcp_fast(d);
         h = r_mul(h, r_mul(d, c));
 
-        real_t num_o = r_neg(r_div(r_mul(r_mul(r_add_f(aa, fm), r_add_f(qab, fm)), xx),
-                                   r_mul(r_add_f(aa, fm2), r_add_f(qap, fm2))));
+        real_t num_o = r_neg(r_div_fast(r_mul(r_mul(r_add_f(aa, fm), r_add_f(qab, fm)), xx),
+                                        r_mul(r_add_f(aa, fm2), r_add_f(qap, fm2))));
         d = r_add(r_one(), r_mul(num_o, d));
         if (abs(r_to_f(d)) < 1e-30f) d = kTiny;
-        c = r_add(r_one(), r_div(num_o, c));
+        c = r_add(r_one(), r_div_fast(num_o, c));
         if (abs(r_to_f(c)) < 1e-30f) c = kTiny;
-        d = r_div(r_one(), d);
+        d = r_rcp_fast(d);
         real_t del = r_mul(d, c);
         h = r_mul(h, del);
         if (abs(r_to_f(r_sub(del, r_one()))) < {stop_lit}) break;
@@ -423,13 +470,14 @@ float eval_lnfap_2_1(real_t R2, uint n, real_t ln_beta) {{
     real_t x = r_sub(r_one(), R2);
     if (!r_gt_zero(x)) return 0.0f;
 
-    real_t b = r_from_f(0.5f * float(n - 2u));
+    float bf = 0.5f * float(n - 2u);
+    real_t b = r_from_f(bf);
     real_t a = r_from_f(0.5f);
-    real_t split = r_div(r_add_f(b, 1.0f), r_add_f(b, 2.5f));
+    float split_r2 = 1.5f / (bf + 2.5f);
     real_t log_x = r_log1p(r_neg(R2));
     real_t log_r2 = r_log(R2);
 
-    if (r_lt(x, split)) {{
+    if (r_to_f(R2) > split_r2) {{
         real_t cf = betacf_eval(b, a, x);
         real_t ln_Ix = r_sub(r_add(r_mul(b, log_x), r_mul_f(log_r2, 0.5f)),
                              r_add(r_log(b), ln_beta));
@@ -772,6 +820,33 @@ void main() {{
 """
 
 
+def _glsl_smem_pool_accessors(prec: str) -> str:
+    if prec == "df":
+        return """
+real_t s_pool_get_real(uint idx) {
+    uint base = idx * 2u;
+    return vec2(uintBitsToFloat(s_pool[base]), uintBitsToFloat(s_pool[base + 1u]));
+}
+void s_pool_set_real(uint idx, real_t v) {
+    uint base = idx * 2u;
+    s_pool[base]      = floatBitsToUint(v.x);
+    s_pool[base + 1u] = floatBitsToUint(v.y);
+}
+"""
+    return """
+real_t s_pool_get_real(uint idx) {
+    uint base = idx * 2u;
+    return packDouble2x32(uvec2(s_pool[base], s_pool[base + 1u]));
+}
+void s_pool_set_real(uint idx, real_t v) {
+    uint base = idx * 2u;
+    uvec2 u = unpackDouble2x32(v);
+    s_pool[base]      = u.x;
+    s_pool[base + 1u] = u.y;
+}
+"""
+
+
 def _gen_smem_sort_fn() -> str:
     return """
 void smem_fold_and_sort_y(real_t freq, uint M, uint sort_bits) {
@@ -807,7 +882,7 @@ void smem_fold_and_sort_y(real_t freq, uint M, uint sort_bits) {
         uint sh = (pass == 0u) ? shift0 : shift1;
         uint dm = (pass == 0u) ? mask0 : 0xFFu;
 
-        for (uint h = tid; h < num_sg * 256u; h += 128u) s_hist[h] = 0u;
+        for (uint h = tid; h < num_sg * 256u; h += 128u) s_pool[h] = 0u;
         barrier();
 
         uint ranks[8];
@@ -818,10 +893,10 @@ void smem_fold_and_sort_y(real_t freq, uint M, uint sort_bits) {
             uint pr, pc_cnt;
             bool first;
             wlms_rank_8bit(d, valid, pr, pc_cnt, first);
-            uint base_w = s_hist[sg_id * 256u + d];
+            uint base_w = s_pool[sg_id * 256u + d];
             subgroupBarrier();
             ranks[r] = base_w + pr;
-            if (first) s_hist[sg_id * 256u + d] = base_w + pc_cnt;
+            if (first) s_pool[sg_id * 256u + d] = base_w + pc_cnt;
             subgroupMemoryBarrierShared();
             subgroupBarrier();
         }
@@ -830,11 +905,11 @@ void smem_fold_and_sort_y(real_t freq, uint M, uint sort_bits) {
         for (uint b = tid; b < 256u; b += 128u) {
             uint sum = 0u;
             for (uint w = 0u; w < num_sg; ++w) {
-                uint c = s_hist[w * 256u + b];
-                s_hist[w * 256u + b] = sum;
+                uint c = s_pool[w * 256u + b];
+                s_pool[w * 256u + b] = sum;
                 sum += c;
             }
-            s_scan[b] = sum;
+            s_pool[1024u + b] = sum;
         }
         barrier();
 
@@ -845,7 +920,7 @@ void smem_fold_and_sort_y(real_t freq, uint M, uint sort_bits) {
             uint idx = sg_base + r * sg_sz + lane;
             if (idx < M) {
                 uint d = (keys[r] >> sh) & dm;
-                dsts[r] = s_scan[d] + s_hist[sg_id * 256u + d] + ranks[r];
+                dsts[r] = s_pool[1024u + d] + s_pool[sg_id * 256u + d] + ranks[r];
                 s_y[dsts[r]] = uintBitsToFloat(ybits[r]);
             }
         }
@@ -898,16 +973,16 @@ def _gen_bls_smem_shader(prec: str, modern_vk13: bool, dense: bool) -> str:
         float m0 = -1.0f, m1 = -1.0f, m2 = -1.0f, m3 = -1.0f;
         float m4 = -1.0f, m5 = -1.0f, m6 = -1.0f, m7 = -1.0f;
         for (uint s = tid; s < M; s += 128u) {
-            real_t lo = s_py[s];
-            uint j0 = s + w0; m0 = max(m0, abs(r_sub_to_f32((j0 <= M) ? s_py[j0] : r_add(s_py[j0 - M], py_total), lo)));
-            uint j1 = s + w1; m1 = max(m1, abs(r_sub_to_f32((j1 <= M) ? s_py[j1] : r_add(s_py[j1 - M], py_total), lo)));
-            uint j2 = s + w2; m2 = max(m2, abs(r_sub_to_f32((j2 <= M) ? s_py[j2] : r_add(s_py[j2 - M], py_total), lo)));
-            uint j3 = s + w3; m3 = max(m3, abs(r_sub_to_f32((j3 <= M) ? s_py[j3] : r_add(s_py[j3 - M], py_total), lo)));
+            real_t lo = s_pool_get_real(s);
+            uint j0 = s + w0; m0 = max(m0, abs(r_sub_to_f32((j0 <= M) ? s_pool_get_real(j0) : r_add(s_pool_get_real(j0 - M), py_total), lo)));
+            uint j1 = s + w1; m1 = max(m1, abs(r_sub_to_f32((j1 <= M) ? s_pool_get_real(j1) : r_add(s_pool_get_real(j1 - M), py_total), lo)));
+            uint j2 = s + w2; m2 = max(m2, abs(r_sub_to_f32((j2 <= M) ? s_pool_get_real(j2) : r_add(s_pool_get_real(j2 - M), py_total), lo)));
+            uint j3 = s + w3; m3 = max(m3, abs(r_sub_to_f32((j3 <= M) ? s_pool_get_real(j3) : r_add(s_pool_get_real(j3 - M), py_total), lo)));
             if (K > 4u) {
-                uint j4 = s + w4; m4 = max(m4, abs(r_sub_to_f32((j4 <= M) ? s_py[j4] : r_add(s_py[j4 - M], py_total), lo)));
-                uint j5 = s + w5; m5 = max(m5, abs(r_sub_to_f32((j5 <= M) ? s_py[j5] : r_add(s_py[j5 - M], py_total), lo)));
-                uint j6 = s + w6; m6 = max(m6, abs(r_sub_to_f32((j6 <= M) ? s_py[j6] : r_add(s_py[j6 - M], py_total), lo)));
-                uint j7 = s + w7; m7 = max(m7, abs(r_sub_to_f32((j7 <= M) ? s_py[j7] : r_add(s_py[j7 - M], py_total), lo)));
+                uint j4 = s + w4; m4 = max(m4, abs(r_sub_to_f32((j4 <= M) ? s_pool_get_real(j4) : r_add(s_pool_get_real(j4 - M), py_total), lo)));
+                uint j5 = s + w5; m5 = max(m5, abs(r_sub_to_f32((j5 <= M) ? s_pool_get_real(j5) : r_add(s_pool_get_real(j5 - M), py_total), lo)));
+                uint j6 = s + w6; m6 = max(m6, abs(r_sub_to_f32((j6 <= M) ? s_pool_get_real(j6) : r_add(s_pool_get_real(j6 - M), py_total), lo)));
+                uint j7 = s + w7; m7 = max(m7, abs(r_sub_to_f32((j7 <= M) ? s_pool_get_real(j7) : r_add(s_pool_get_real(j7 - M), py_total), lo)));
             }
         }
         float r0 = subgroupMax(m0), r1 = subgroupMax(m1), r2 = subgroupMax(m2), r3 = subgroupMax(m3);
@@ -945,15 +1020,15 @@ def _gen_bls_smem_shader(prec: str, modern_vk13: bool, dense: bool) -> str:
         float m0 = -1.0f, m1 = -1.0f, m2 = -1.0f, m3 = -1.0f;
         float m4 = -1.0f, m5 = -1.0f, m6 = -1.0f, m7 = -1.0f;
         for (uint s = tid; s < M; s += 128u) {
-            real_t lo = s_py[s];
-            uint j0 = s + w0 + 0u; m0 = max(m0, abs(r_sub_to_f32((j0 <= M) ? s_py[j0] : r_add(s_py[j0 - M], py_total), lo)));
-            if (tw > 1u) { uint j1 = s + w0 + 1u; m1 = max(m1, abs(r_sub_to_f32((j1 <= M) ? s_py[j1] : r_add(s_py[j1 - M], py_total), lo))); }
-            if (tw > 2u) { uint j2 = s + w0 + 2u; m2 = max(m2, abs(r_sub_to_f32((j2 <= M) ? s_py[j2] : r_add(s_py[j2 - M], py_total), lo))); }
-            if (tw > 3u) { uint j3 = s + w0 + 3u; m3 = max(m3, abs(r_sub_to_f32((j3 <= M) ? s_py[j3] : r_add(s_py[j3 - M], py_total), lo))); }
-            if (tw > 4u) { uint j4 = s + w0 + 4u; m4 = max(m4, abs(r_sub_to_f32((j4 <= M) ? s_py[j4] : r_add(s_py[j4 - M], py_total), lo))); }
-            if (tw > 5u) { uint j5 = s + w0 + 5u; m5 = max(m5, abs(r_sub_to_f32((j5 <= M) ? s_py[j5] : r_add(s_py[j5 - M], py_total), lo))); }
-            if (tw > 6u) { uint j6 = s + w0 + 6u; m6 = max(m6, abs(r_sub_to_f32((j6 <= M) ? s_py[j6] : r_add(s_py[j6 - M], py_total), lo))); }
-            if (tw > 7u) { uint j7 = s + w0 + 7u; m7 = max(m7, abs(r_sub_to_f32((j7 <= M) ? s_py[j7] : r_add(s_py[j7 - M], py_total), lo))); }
+            real_t lo = s_pool_get_real(s);
+            uint j0 = s + w0 + 0u; m0 = max(m0, abs(r_sub_to_f32((j0 <= M) ? s_pool_get_real(j0) : r_add(s_pool_get_real(j0 - M), py_total), lo)));
+            if (tw > 1u) { uint j1 = s + w0 + 1u; m1 = max(m1, abs(r_sub_to_f32((j1 <= M) ? s_pool_get_real(j1) : r_add(s_pool_get_real(j1 - M), py_total), lo))); }
+            if (tw > 2u) { uint j2 = s + w0 + 2u; m2 = max(m2, abs(r_sub_to_f32((j2 <= M) ? s_pool_get_real(j2) : r_add(s_pool_get_real(j2 - M), py_total), lo))); }
+            if (tw > 3u) { uint j3 = s + w0 + 3u; m3 = max(m3, abs(r_sub_to_f32((j3 <= M) ? s_pool_get_real(j3) : r_add(s_pool_get_real(j3 - M), py_total), lo))); }
+            if (tw > 4u) { uint j4 = s + w0 + 4u; m4 = max(m4, abs(r_sub_to_f32((j4 <= M) ? s_pool_get_real(j4) : r_add(s_pool_get_real(j4 - M), py_total), lo))); }
+            if (tw > 5u) { uint j5 = s + w0 + 5u; m5 = max(m5, abs(r_sub_to_f32((j5 <= M) ? s_pool_get_real(j5) : r_add(s_pool_get_real(j5 - M), py_total), lo))); }
+            if (tw > 6u) { uint j6 = s + w0 + 6u; m6 = max(m6, abs(r_sub_to_f32((j6 <= M) ? s_pool_get_real(j6) : r_add(s_pool_get_real(j6 - M), py_total), lo))); }
+            if (tw > 7u) { uint j7 = s + w0 + 7u; m7 = max(m7, abs(r_sub_to_f32((j7 <= M) ? s_pool_get_real(j7) : r_add(s_pool_get_real(j7 - M), py_total), lo))); }
         }
         float r0 = subgroupMax(m0), r1 = subgroupMax(m1), r2 = subgroupMax(m2), r3 = subgroupMax(m3);
         float r4 = subgroupMax(m4), r5 = subgroupMax(m5), r6 = subgroupMax(m6), r7 = subgroupMax(m7);
@@ -994,15 +1069,15 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
         + _glsl_push_constants()
         + _glsl_smem_bindings()
         + """
-shared uint   s_hist[4u * 256u];
-shared uint   s_scan[256u];
+shared uint   s_pool[2050u];
 shared uint   s_sg_tot[16u];
 shared float  s_y[1024u];
-shared real_t s_py[1025u];
-shared real_t s_red[16u];
+shared real_t s_red[32u];
 shared float  s_f_red[16u];
 shared float  s_w_red[4u * 8u];
+shared uint   s_flag;
 """
+        + _glsl_smem_pool_accessors(prec)
         + _glsl_scan_256_helpers(wg128=True)
         + _glsl_wg_real_scan_and_reduce(prec, modern_vk13, need_real_scan=True, need_f32_minmax=False)
         + _gen_smem_sort_fn()
@@ -1017,18 +1092,28 @@ void eval_bls_one(real_t freq, bool need_amp, bool need_nll,
     smem_fold_and_sort_y(freq, M, pc.sort_bits);
 
     real_t mean_y = r_from_pair(pc.c0_a, pc.c0_b);
-    if (tid == 0u) s_py[0] = r_zero();
-    real_t carry = r_zero();
-    for (uint base = 0u; base < M; base += 128u) {
-        uint idx = base + tid;
-        real_t v = (idx < M) ? r_sub(r_from_f(s_y[idx]), mean_y) : r_zero();
-        real_t nc;
-        real_t scanned = wg_scan_inclusive_real(v, tid, sg_id, num_sg, carry, nc);
-        if (idx < M) s_py[idx + 1u] = scanned;
-        carry = nc;
-    }
+    uint i0 = tid * 8u;
+    real_t a0 = (i0 + 0u < M) ? r_sub(r_from_f(s_y[i0 + 0u]), mean_y) : r_zero();
+    real_t a1 = (i0 + 1u < M) ? r_add(a0, r_sub(r_from_f(s_y[i0 + 1u]), mean_y)) : a0;
+    real_t a2 = (i0 + 2u < M) ? r_add(a1, r_sub(r_from_f(s_y[i0 + 2u]), mean_y)) : a1;
+    real_t a3 = (i0 + 3u < M) ? r_add(a2, r_sub(r_from_f(s_y[i0 + 3u]), mean_y)) : a2;
+    real_t a4 = (i0 + 4u < M) ? r_add(a3, r_sub(r_from_f(s_y[i0 + 4u]), mean_y)) : a3;
+    real_t a5 = (i0 + 5u < M) ? r_add(a4, r_sub(r_from_f(s_y[i0 + 5u]), mean_y)) : a4;
+    real_t a6 = (i0 + 6u < M) ? r_add(a5, r_sub(r_from_f(s_y[i0 + 6u]), mean_y)) : a5;
+    real_t a7 = (i0 + 7u < M) ? r_add(a6, r_sub(r_from_f(s_y[i0 + 7u]), mean_y)) : a6;
+    real_t pfx, inc, nc;
+    wg_scan_both_real_db(a7, sg_id, num_sg, r_zero(), 0u, pfx, inc, nc);
+    if (tid == 0u) s_pool_set_real(0u, r_zero());
+    if (i0 + 0u < M) s_pool_set_real(i0 + 1u, r_add(pfx, a0));
+    if (i0 + 1u < M) s_pool_set_real(i0 + 2u, r_add(pfx, a1));
+    if (i0 + 2u < M) s_pool_set_real(i0 + 3u, r_add(pfx, a2));
+    if (i0 + 3u < M) s_pool_set_real(i0 + 4u, r_add(pfx, a3));
+    if (i0 + 4u < M) s_pool_set_real(i0 + 5u, r_add(pfx, a4));
+    if (i0 + 5u < M) s_pool_set_real(i0 + 6u, r_add(pfx, a5));
+    if (i0 + 6u < M) s_pool_set_real(i0 + 7u, r_add(pfx, a6));
+    if (i0 + 7u < M) s_pool_set_real(i0 + 8u, inc);
     barrier();
-    real_t py_total = s_py[M];
+    real_t py_total = s_pool_get_real(M);
 
     float best_score = -1.0f;
     float best_dev   = -1.0f;
@@ -1037,12 +1122,12 @@ void eval_bls_one(real_t freq, bool need_amp, bool need_nll,
         + scan_body
         + """
     if (tid == 0u) {
-        s_scan[0] = best_w;
-        s_f_red[0] = best_dev;
-        s_f_red[1] = best_score;
+        s_sg_tot[0] = best_w;
+        s_f_red[0]  = best_dev;
+        s_f_red[1]  = best_score;
     }
     barrier();
-    best_w = s_scan[0];
+    best_w = s_sg_tot[0];
     best_dev = s_f_red[0];
     best_score = s_f_red[1];
     barrier();
@@ -1058,8 +1143,8 @@ void eval_bls_one(real_t freq, bool need_amp, bool need_nll,
         float sgn_ex = 0.0f;
         for (uint s = 0u; s < M; ++s) {
             uint j = s + best_w;
-            real_t hi = (j <= M) ? s_py[j] : r_add(s_py[j - M], py_total);
-            float d = r_sub_to_f32(hi, s_py[s]);
+            real_t hi = (j <= M) ? s_pool_get_real(j) : r_add(s_pool_get_real(j - M), py_total);
+            float d = r_sub_to_f32(hi, s_pool_get_real(s));
             if (abs(d) > m_exact) { m_exact = abs(d); sgn_ex = d; }
         }
         signed_dev = sgn_ex;
@@ -1070,7 +1155,7 @@ void eval_bls_one(real_t freq, bool need_amp, bool need_nll,
         real_t ref_sse = r_from_pair(pc.c1_a, pc.c1_b);
         real_t md_r = r_from_f(best_dev);
         real_t denom = r_mul_f(r_from_f(float(best_w)), float(M - best_w));
-        real_t explained = r_mul(r_mul(md_r, md_r), r_div(r_from_f(float(M)), denom));
+        real_t explained = r_mul(r_sqr(md_r), r_div(r_from_f(float(M)), denom));
         real_t r2_r = r_div(explained, ref_sse);
         if (!r_gt_zero(r2_r)) r2_r = r_zero();
         real_t cap = r_sub_f(r_one(), 1e-15f);
@@ -1090,19 +1175,72 @@ void eval_bls_one(real_t freq, bool need_amp, bool need_nll,
         s_f_red[1] = ok ? r_to_f(r2_r) : 0.0f;
         s_f_red[2] = ok ? amp_v : 0.0f;
         s_f_red[3] = ok ? (float(best_w) / float(M)) : 0.0f;
-        s_scan[1]  = ok ? 1u : 0u;
+        s_flag     = ok ? 1u : 0u;
     }
     barrier();
     out_p     = s_f_red[0];
     out_r2    = s_f_red[1];
     out_amp   = s_f_red[2];
     out_width = s_f_red[3];
-    out_ok    = (s_scan[1] != 0u);
+    out_ok    = (s_flag != 0u);
     barrier();
 }
 """
         + _glsl_smem_peak_driver("eval_bls_one", rank_by_likelihood=True)
     )
+
+
+def _glsl_gb_reduce_to_t0() -> str:
+    return """
+    uint lane = gl_SubgroupInvocationID;
+    uint last_lane = gl_SubgroupSize - 1u;
+    if (do_ols) {
+        real_t s_sxx = sg_scan_inclusive_real(loc_Sxx);
+        real_t s_sxy = sg_scan_inclusive_real(loc_Sxy);
+        if (lane == last_lane) {
+            s_red[sg_id * 4u + 0u] = s_sxx;
+            s_red[sg_id * 4u + 1u] = s_sxy;
+        }
+    }
+    if (is_gbaw) {
+        real_t s_res = sg_scan_inclusive_real(loc_res);
+        real_t s_ref = sg_scan_inclusive_real(loc_ref);
+        if (lane == last_lane) {
+            s_red[sg_id * 4u + 2u] = s_res;
+            s_red[sg_id * 4u + 3u] = s_ref;
+        }
+    }
+    if (need_amp) {
+        float s_mn = subgroupMin(loc_min);
+        float s_mx = subgroupMax(loc_max);
+        if (subgroupElect()) {
+            s_f_red[sg_id * 2u + 0u] = s_mn;
+            s_f_red[sg_id * 2u + 1u] = s_mx;
+        }
+    }
+    barrier();
+
+    real_t tot_Sxx = r_zero(), tot_Sxy = r_zero();
+    real_t tot_res = r_zero(), tot_ref = r_zero();
+    real_t tot_Syy = r_from_pair(pc.total_y_a, pc.total_y_b);
+    float  g_min_m = 1e30f, g_max_m = -1e30f;
+    if (tid == 0u) {
+        for (uint g = 0u; g < num_sg; ++g) {
+            if (do_ols) {
+                tot_Sxx = r_add(tot_Sxx, s_red[g * 4u + 0u]);
+                tot_Sxy = r_add(tot_Sxy, s_red[g * 4u + 1u]);
+            }
+            if (is_gbaw) {
+                tot_res = r_add(tot_res, s_red[g * 4u + 2u]);
+                tot_ref = r_add(tot_ref, s_red[g * 4u + 3u]);
+            }
+            if (need_amp) {
+                g_min_m = min(g_min_m, s_f_red[g * 2u + 0u]);
+                g_max_m = max(g_max_m, s_f_red[g * 2u + 1u]);
+            }
+        }
+    }
+"""
 
 
 def _glsl_gb_finalize_thread0() -> str:
@@ -1132,7 +1270,7 @@ def _glsl_gb_finalize_thread0() -> str:
             if (r_gt_zero(tot_Sxx) && r_gt_zero(tot_Syy)) {
                 real_t raw_scale = r_div(tot_Sxy, tot_Sxx);
                 scale = r_clamp_gbls_scale(raw_scale, pc.gb_clamp);
-                real_t num = r_sub(r_mul_f(r_mul(scale, tot_Sxy), 2.0f), r_mul(r_mul(scale, scale), tot_Sxx));
+                real_t num = r_sub(r_mul_f(r_mul(scale, tot_Sxy), 2.0f), r_mul(r_sqr(scale), tot_Sxx));
                 R2 = r_div(num, tot_Syy);
                 if (!r_gt_zero(R2)) R2 = r_zero();
                 real_t cap = r_sub_f(r_one(), 1e-15f);
@@ -1165,7 +1303,7 @@ def _glsl_gb_finalize_thread0() -> str:
         s_f_red[0] = ok ? nll_v  : 0.0f;
         s_f_red[1] = ok ? stat_v : 0.0f;
         s_f_red[2] = ok ? amp_v  : 0.0f;
-        s_scan[1]  = ok ? 1u : 0u;
+        s_flag     = ok ? 1u : 0u;
     }
     barrier();
 """
@@ -1194,28 +1332,80 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
         + _glsl_push_constants()
         + _glsl_smem_bindings()
         + """
-shared uint   s_hist[4u * 256u];
-shared uint   s_scan[256u];
+shared uint   s_pool[2050u];
 shared uint   s_sg_tot[16u];
 shared float  s_y[1024u];
-shared real_t s_a[1025u];
-shared real_t s_b[1024u];
-shared real_t s_red[16u];
+shared real_t s_red[32u];
 shared float  s_f_red[16u];
+shared uint   s_flag;
 """
+        + _glsl_smem_pool_accessors(prec)
         + _glsl_scan_256_helpers(wg128=True)
-        + _glsl_wg_real_scan_and_reduce(prec, modern_vk13)
+        + _glsl_wg_real_scan_and_reduce(prec, modern_vk13, need_real_scan=True, need_f32_minmax=False)
         + _gen_smem_sort_fn()
         + """
 real_t smem_box_from_prefix(uint j, int r, int M_i, real_t P_total) {
     int lo = int(j) - r;
     int hi = int(j) + r + 1;
     if (lo < 0) {
-        return r_add(r_sub(P_total, s_a[uint(lo + M_i)]), s_a[uint(hi)]);
+        return r_add(r_sub(P_total, s_pool_get_real(uint(lo + M_i))), s_pool_get_real(uint(hi)));
     } else if (hi > M_i) {
-        return r_add(r_sub(P_total, s_a[uint(lo)]), s_a[uint(hi - M_i)]);
+        return r_add(r_sub(P_total, s_pool_get_real(uint(lo))), s_pool_get_real(uint(hi - M_i)));
     } else {
-        return r_sub(s_a[uint(hi)], s_a[uint(lo)]);
+        return r_sub(s_pool_get_real(uint(hi)), s_pool_get_real(uint(lo)));
+    }
+}
+
+void smem_box8(uint i0, uint M, int r_rad, int M_i, uint W, real_t P_tot,
+               out real_t b0, out real_t b1, out real_t b2, out real_t b3,
+               out real_t b4, out real_t b5, out real_t b6, out real_t b7) {
+    if (int(i0) >= r_rad && int(i0 + 7u) + r_rad < M_i) {
+        uint lo = uint(int(i0) - r_rad);
+        b0 = r_sub(s_pool_get_real(lo + 0u + W), s_pool_get_real(lo + 0u));
+        b1 = r_sub(s_pool_get_real(lo + 1u + W), s_pool_get_real(lo + 1u));
+        b2 = r_sub(s_pool_get_real(lo + 2u + W), s_pool_get_real(lo + 2u));
+        b3 = r_sub(s_pool_get_real(lo + 3u + W), s_pool_get_real(lo + 3u));
+        b4 = r_sub(s_pool_get_real(lo + 4u + W), s_pool_get_real(lo + 4u));
+        b5 = r_sub(s_pool_get_real(lo + 5u + W), s_pool_get_real(lo + 5u));
+        b6 = r_sub(s_pool_get_real(lo + 6u + W), s_pool_get_real(lo + 6u));
+        b7 = r_sub(s_pool_get_real(lo + 7u + W), s_pool_get_real(lo + 7u));
+    } else {
+        b0 = (i0 + 0u < M) ? smem_box_from_prefix(i0 + 0u, r_rad, M_i, P_tot) : r_zero();
+        b1 = (i0 + 1u < M) ? smem_box_from_prefix(i0 + 1u, r_rad, M_i, P_tot) : r_zero();
+        b2 = (i0 + 2u < M) ? smem_box_from_prefix(i0 + 2u, r_rad, M_i, P_tot) : r_zero();
+        b3 = (i0 + 3u < M) ? smem_box_from_prefix(i0 + 3u, r_rad, M_i, P_tot) : r_zero();
+        b4 = (i0 + 4u < M) ? smem_box_from_prefix(i0 + 4u, r_rad, M_i, P_tot) : r_zero();
+        b5 = (i0 + 5u < M) ? smem_box_from_prefix(i0 + 5u, r_rad, M_i, P_tot) : r_zero();
+        b6 = (i0 + 6u < M) ? smem_box_from_prefix(i0 + 6u, r_rad, M_i, P_tot) : r_zero();
+        b7 = (i0 + 7u < M) ? smem_box_from_prefix(i0 + 7u, r_rad, M_i, P_tot) : r_zero();
+    }
+}
+
+void gb_smem_accum_pt(uint j, uint M, real_t raw_box3, real_t inv_W2, real_t correction, real_t model_mult,
+                      bool do_ols, bool need_amp, bool is_gbaw,
+                      inout real_t loc_Sxx, inout real_t loc_Sxy,
+                      inout real_t loc_res, inout real_t loc_ref,
+                      inout float loc_min, inout float loc_max) {
+    if (j >= M) return;
+    real_t box3 = r_mul(raw_box3, inv_W2);
+    float yf = s_y[j];
+    real_t sm = r_sub(box3, r_mul_f(correction, yf));
+    if (is_gbaw) sm = r_mul(sm, model_mult);
+    if (do_ols) {
+        loc_Sxx = r_add(loc_Sxx, r_sqr(sm));
+        loc_Sxy = r_add(loc_Sxy, r_mul_f(sm, yf));
+    }
+    if (need_amp) {
+        float smf = r_to_f(sm);
+        loc_min = min(loc_min, smf);
+        loc_max = max(loc_max, smf);
+    }
+    if (is_gbaw) {
+        real_t yv = r_from_f(yf);
+        real_t dd = r_sub(yv, sm);
+        real_t ss = r_add(yv, sm);
+        loc_res = r_add(loc_res, r_sqr(dd));
+        loc_ref = r_add(loc_ref, r_sqr(ss));
     }
 }
 
@@ -1227,91 +1417,117 @@ void eval_gb_one(real_t freq, bool need_amp, bool need_nll,
     uint M = pc.M;
     int  M_i = int(M);
     int  r_rad = int(pc.param_a);
-    real_t inv_W = r_div(r_one(), r_from_f(float(pc.param_b)));
+    uint W = pc.param_b;
+    real_t inv_W = r_div(r_one(), r_from_f(float(W)));
+    real_t inv_W2 = r_sqr(inv_W);
 
     smem_fold_and_sort_y(freq, M, pc.sort_bits);
 
-    for (uint j = tid; j < M; j += 128u) s_b[j] = r_from_f(s_y[j]);
+    /* Pass 0 (IPT=8 single-iteration scan): s_y -> P0 in s_pool */
+    uint i0 = tid * 8u;
+    real_t a0 = (i0 + 0u < M) ? r_from_f(s_y[i0 + 0u]) : r_zero();
+    real_t a1 = (i0 + 1u < M) ? r_add(a0, r_from_f(s_y[i0 + 1u])) : a0;
+    real_t a2 = (i0 + 2u < M) ? r_add(a1, r_from_f(s_y[i0 + 2u])) : a1;
+    real_t a3 = (i0 + 3u < M) ? r_add(a2, r_from_f(s_y[i0 + 3u])) : a2;
+    real_t a4 = (i0 + 4u < M) ? r_add(a3, r_from_f(s_y[i0 + 4u])) : a3;
+    real_t a5 = (i0 + 5u < M) ? r_add(a4, r_from_f(s_y[i0 + 5u])) : a4;
+    real_t a6 = (i0 + 6u < M) ? r_add(a5, r_from_f(s_y[i0 + 6u])) : a5;
+    real_t a7 = (i0 + 7u < M) ? r_add(a6, r_from_f(s_y[i0 + 7u])) : a6;
+    real_t pfx, inc, nc;
+    wg_scan_both_real_db(a7, sg_id, num_sg, r_zero(), 0u, pfx, inc, nc);
+    if (tid == 0u) s_pool_set_real(0u, r_zero());
+    if (i0 + 0u < M) s_pool_set_real(i0 + 1u, r_add(pfx, a0));
+    if (i0 + 1u < M) s_pool_set_real(i0 + 2u, r_add(pfx, a1));
+    if (i0 + 2u < M) s_pool_set_real(i0 + 3u, r_add(pfx, a2));
+    if (i0 + 3u < M) s_pool_set_real(i0 + 4u, r_add(pfx, a3));
+    if (i0 + 4u < M) s_pool_set_real(i0 + 5u, r_add(pfx, a4));
+    if (i0 + 5u < M) s_pool_set_real(i0 + 6u, r_add(pfx, a5));
+    if (i0 + 6u < M) s_pool_set_real(i0 + 7u, r_add(pfx, a6));
+    if (i0 + 7u < M) s_pool_set_real(i0 + 8u, inc);
     barrier();
 
-    for (uint pass = 0u; pass < 3u; ++pass) {
-        if (tid == 0u) s_a[0] = r_zero();
-        real_t carry = r_zero();
-        for (uint base = 0u; base < M; base += 128u) {
-            uint j = base + tid;
-            real_t v = (j < M) ? s_b[j] : r_zero();
-            real_t nc;
-            real_t sc = wg_scan_inclusive_real(v, tid, sg_id, num_sg, carry, nc);
-            if (j < M) s_a[j + 1u] = sc;
-            carry = nc;
-        }
-        barrier();
-        real_t P_tot = s_a[M];
-        for (uint j = tid; j < M; j += 128u) {
-            s_b[j] = r_mul(smem_box_from_prefix(j, r_rad, M_i, P_tot), inv_W);
-        }
-        barrier();
-    }
-
-    if (tid == 0u) s_a[0] = r_zero();
-    real_t carry3 = r_zero();
-    for (uint base = 0u; base < M; base += 128u) {
-        uint j = base + tid;
-        real_t v = (j < M) ? s_b[j] : r_zero();
-        real_t nc;
-        real_t sc = wg_scan_inclusive_real(v, tid, sg_id, num_sg, carry3, nc);
-        if (j < M) s_a[j + 1u] = sc;
-        carry3 = nc;
-    }
+    /* Pass 1 (IPT=8 in-place unscaled boxcar + scan): P0 -> P1 in s_pool */
+    real_t P_tot = s_pool_get_real(M);
+    real_t b0, b1, b2, b3, b4, b5, b6, b7;
+    smem_box8(i0, M, r_rad, M_i, W, P_tot, b0, b1, b2, b3, b4, b5, b6, b7);
+    a0 = b0;
+    a1 = r_add(a0, b1); a2 = r_add(a1, b2); a3 = r_add(a2, b3);
+    a4 = r_add(a3, b4); a5 = r_add(a4, b5); a6 = r_add(a5, b6); a7 = r_add(a6, b7);
+    wg_scan_both_real_db(a7, sg_id, num_sg, r_zero(), 16u, pfx, inc, nc);
+    if (i0 + 0u < M) s_pool_set_real(i0 + 1u, r_add(pfx, a0));
+    if (i0 + 1u < M) s_pool_set_real(i0 + 2u, r_add(pfx, a1));
+    if (i0 + 2u < M) s_pool_set_real(i0 + 3u, r_add(pfx, a2));
+    if (i0 + 3u < M) s_pool_set_real(i0 + 4u, r_add(pfx, a3));
+    if (i0 + 4u < M) s_pool_set_real(i0 + 5u, r_add(pfx, a4));
+    if (i0 + 5u < M) s_pool_set_real(i0 + 6u, r_add(pfx, a5));
+    if (i0 + 6u < M) s_pool_set_real(i0 + 7u, r_add(pfx, a6));
+    if (i0 + 7u < M) s_pool_set_real(i0 + 8u, inc);
     barrier();
-    real_t P_tot3 = s_a[M];
+
+    /* Pass 2 (IPT=8 in-place boxcar * inv_W2 + scan): P1 -> P2 in s_pool */
+    P_tot = s_pool_get_real(M);
+    smem_box8(i0, M, r_rad, M_i, W, P_tot, b0, b1, b2, b3, b4, b5, b6, b7);
+    a0 = r_mul(b0, inv_W2);
+    a1 = r_add(a0, r_mul(b1, inv_W2)); a2 = r_add(a1, r_mul(b2, inv_W2)); a3 = r_add(a2, r_mul(b3, inv_W2));
+    a4 = r_add(a3, r_mul(b4, inv_W2)); a5 = r_add(a4, r_mul(b5, inv_W2)); a6 = r_add(a5, r_mul(b6, inv_W2)); a7 = r_add(a6, r_mul(b7, inv_W2));
+    wg_scan_both_real_db(a7, sg_id, num_sg, r_zero(), 0u, pfx, inc, nc);
+    if (i0 + 0u < M) s_pool_set_real(i0 + 1u, r_add(pfx, a0));
+    if (i0 + 1u < M) s_pool_set_real(i0 + 2u, r_add(pfx, a1));
+    if (i0 + 2u < M) s_pool_set_real(i0 + 3u, r_add(pfx, a2));
+    if (i0 + 3u < M) s_pool_set_real(i0 + 4u, r_add(pfx, a3));
+    if (i0 + 4u < M) s_pool_set_real(i0 + 5u, r_add(pfx, a4));
+    if (i0 + 5u < M) s_pool_set_real(i0 + 6u, r_add(pfx, a5));
+    if (i0 + 6u < M) s_pool_set_real(i0 + 7u, r_add(pfx, a6));
+    if (i0 + 7u < M) s_pool_set_real(i0 + 8u, inc);
+    barrier();
+
+    /* Pass 3 (IPT=8 in-place unscaled boxcar + scan): P2 -> P3 in s_pool */
+    P_tot = s_pool_get_real(M);
+    smem_box8(i0, M, r_rad, M_i, W, P_tot, b0, b1, b2, b3, b4, b5, b6, b7);
+    a0 = b0;
+    a1 = r_add(a0, b1); a2 = r_add(a1, b2); a3 = r_add(a2, b3);
+    a4 = r_add(a3, b4); a5 = r_add(a4, b5); a6 = r_add(a5, b6); a7 = r_add(a6, b7);
+    wg_scan_both_real_db(a7, sg_id, num_sg, r_zero(), 16u, pfx, inc, nc);
+    if (i0 + 0u < M) s_pool_set_real(i0 + 1u, r_add(pfx, a0));
+    if (i0 + 1u < M) s_pool_set_real(i0 + 2u, r_add(pfx, a1));
+    if (i0 + 2u < M) s_pool_set_real(i0 + 3u, r_add(pfx, a2));
+    if (i0 + 3u < M) s_pool_set_real(i0 + 4u, r_add(pfx, a3));
+    if (i0 + 4u < M) s_pool_set_real(i0 + 5u, r_add(pfx, a4));
+    if (i0 + 5u < M) s_pool_set_real(i0 + 6u, r_add(pfx, a5));
+    if (i0 + 6u < M) s_pool_set_real(i0 + 7u, r_add(pfx, a6));
+    if (i0 + 7u < M) s_pool_set_real(i0 + 8u, inc);
+    barrier();
+
+    /* Final fused OLS / GBAW reduction reading P3 * inv_W2 + s_y */
+    real_t P_tot3 = s_pool_get_real(M);
+    smem_box8(i0, M, r_rad, M_i, W, P_tot3, b0, b1, b2, b3, b4, b5, b6, b7);
 
     bool is_gbaw = (pc.flags & 1u) != 0u;
     bool do_ols = (!is_gbaw || need_amp);
     real_t correction = r_from_pair(pc.c0_a, pc.c0_b);
     real_t model_mult = r_from_pair(pc.c1_a, pc.c1_b);
 
-    real_t loc_Sxx = r_zero(), loc_Syy = r_zero(), loc_Sxy = r_zero();
+    real_t loc_Sxx = r_zero(), loc_Sxy = r_zero();
     real_t loc_res = r_zero(), loc_ref = r_zero();
     float  loc_min = 1e30f, loc_max = -1e30f;
 
-    for (uint j = tid; j < M; j += 128u) {
-        real_t box3 = r_mul(smem_box_from_prefix(j, r_rad, M_i, P_tot3), inv_W);
-        real_t yv = r_from_f(s_y[j]);
-        real_t sm = r_mul(r_sub(box3, r_mul(correction, yv)), model_mult);
-        if (do_ols) {
-            loc_Sxx = r_add(loc_Sxx, r_mul(sm, sm));
-            loc_Syy = r_add(loc_Syy, r_mul(yv, yv));
-            loc_Sxy = r_add(loc_Sxy, r_mul(yv, sm));
-        }
-        if (need_amp) {
-            float smf = r_to_f(sm);
-            loc_min = min(loc_min, smf);
-            loc_max = max(loc_max, smf);
-        }
-        if (is_gbaw) {
-            real_t dd = r_sub(yv, sm);
-            real_t ss = r_add(yv, sm);
-            loc_res = r_add(loc_res, r_mul(dd, dd));
-            loc_ref = r_add(loc_ref, r_mul(ss, ss));
-        }
-    }
-
-    real_t tot_Sxx = do_ols ? wg_reduce_sum_real(loc_Sxx, tid, sg_id, num_sg) : r_zero();
-    real_t tot_Syy = do_ols ? wg_reduce_sum_real(loc_Syy, tid, sg_id, num_sg) : r_zero();
-    real_t tot_Sxy = do_ols ? wg_reduce_sum_real(loc_Sxy, tid, sg_id, num_sg) : r_zero();
-    real_t tot_res = is_gbaw ? wg_reduce_sum_real(loc_res, tid, sg_id, num_sg) : r_zero();
-    real_t tot_ref = is_gbaw ? wg_reduce_sum_real(loc_ref, tid, sg_id, num_sg) : r_zero();
-    float  g_min_m = need_amp ? wg_reduce_min_f32(loc_min, tid, sg_id, num_sg) : 0.0f;
-    float  g_max_m = need_amp ? wg_reduce_max_f32(loc_max, tid, sg_id, num_sg) : 0.0f;
+    gb_smem_accum_pt(i0 + 0u, M, b0, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 1u, M, b1, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 2u, M, b2, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 3u, M, b3, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 4u, M, b4, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 5u, M, b5, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 6u, M, b6, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
+    gb_smem_accum_pt(i0 + 7u, M, b7, inv_W2, correction, model_mult, do_ols, need_amp, is_gbaw, loc_Sxx, loc_Sxy, loc_res, loc_ref, loc_min, loc_max);
 """
+        + _glsl_gb_reduce_to_t0()
         + _glsl_gb_finalize_thread0()
         + """
     out_p     = s_f_red[0];
     out_stat  = s_f_red[1];
     out_amp   = s_f_red[2];
     out_width = 0.0f;
-    out_ok    = (s_scan[1] != 0u);
+    out_ok    = (s_flag != 0u);
     barrier();
 }
 """
@@ -2042,9 +2258,9 @@ layout(std430, binding = 9) writeonly buffer BsCandBuf  { uvec4  d_bs_cand[]; };
 
 shared real_t s_red[32u];
 shared float  s_f_red[16u];
-shared uint   s_scan[4u];
+shared uint   s_flag;
 """
-        + _glsl_wg_real_scan_and_reduce(prec, modern_vk13, need_real_scan=True, need_f32_minmax=True)
+        + _glsl_wg_real_scan_and_reduce(prec, modern_vk13, need_real_scan=True, need_f32_minmax=False)
         + """
 void fill_halo_py(uint off, uint M, uint r_rad) {
     uint tid = gl_LocalInvocationID.x;
@@ -2215,18 +2431,18 @@ void main() {
     real_t correction = r_from_pair(pc.c0_a, pc.c0_b);
     real_t model_mult = r_from_pair(pc.c1_a, pc.c1_b);
 
-    real_t loc_Sxx = r_zero(), loc_Syy = r_zero(), loc_Sxy = r_zero();
+    real_t loc_Sxx = r_zero(), loc_Sxy = r_zero();
     real_t loc_res = r_zero(), loc_ref = r_zero();
     float  loc_min = 1e30f, loc_max = -1e30f;
 
     for (uint j = tid; j < M; j += 256u) {
         real_t box3 = r_mul(r_sub(d_slot_aux[p_off + j + W], d_slot_aux[p_off + j]), inv_W2);
-        real_t yv = r_from_f(uintBitsToFloat(d_slot_k[k_off + j]));
-        real_t sm = r_mul(r_sub(box3, r_mul(correction, yv)), model_mult);
+        float yf = uintBitsToFloat(d_slot_k[k_off + j]);
+        real_t sm = r_sub(box3, r_mul_f(correction, yf));
+        if (is_gbaw) sm = r_mul(sm, model_mult);
         if (do_ols) {
-            loc_Sxx = r_add(loc_Sxx, r_mul(sm, sm));
-            loc_Syy = r_add(loc_Syy, r_mul(yv, yv));
-            loc_Sxy = r_add(loc_Sxy, r_mul(yv, sm));
+            loc_Sxx = r_add(loc_Sxx, r_sqr(sm));
+            loc_Sxy = r_add(loc_Sxy, r_mul_f(sm, yf));
         }
         if (need_amp) {
             float smf = r_to_f(sm);
@@ -2234,25 +2450,19 @@ void main() {
             loc_max = max(loc_max, smf);
         }
         if (is_gbaw) {
+            real_t yv = r_from_f(yf);
             real_t dd = r_sub(yv, sm);
             real_t ss = r_add(yv, sm);
-            loc_res = r_add(loc_res, r_mul(dd, dd));
-            loc_ref = r_add(loc_ref, r_mul(ss, ss));
+            loc_res = r_add(loc_res, r_sqr(dd));
+            loc_ref = r_add(loc_ref, r_sqr(ss));
         }
     }
-
-    real_t tot_Sxx = do_ols ? wg_reduce_sum_real(loc_Sxx, tid, sg_id, num_sg) : r_zero();
-    real_t tot_Syy = do_ols ? wg_reduce_sum_real(loc_Syy, tid, sg_id, num_sg) : r_zero();
-    real_t tot_Sxy = do_ols ? wg_reduce_sum_real(loc_Sxy, tid, sg_id, num_sg) : r_zero();
-    real_t tot_res = is_gbaw ? wg_reduce_sum_real(loc_res, tid, sg_id, num_sg) : r_zero();
-    real_t tot_ref = is_gbaw ? wg_reduce_sum_real(loc_ref, tid, sg_id, num_sg) : r_zero();
-    float  g_min_m = need_amp ? wg_reduce_min_f32(loc_min, tid, sg_id, num_sg) : 0.0f;
-    float  g_max_m = need_amp ? wg_reduce_max_f32(loc_max, tid, sg_id, num_sg) : 0.0f;
 """
+        + _glsl_gb_reduce_to_t0()
         + _glsl_gb_finalize_thread0()
         + """
     if (tid == 0u) {
-        bool out_ok  = (s_scan[1] != 0u);
+        bool out_ok  = (s_flag != 0u);
         float out_p  = s_f_red[0];
         float out_st = s_f_red[1];
         float out_am = s_f_red[2];

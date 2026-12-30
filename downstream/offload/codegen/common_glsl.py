@@ -259,6 +259,24 @@ df_t df_div(df_t a, df_t b) {{
     return df_add(vec2(oh, ol), vec2(q3, 0.0f));
 }}
 
+df_t df_div_fast(df_t a, df_t b) {{
+    precise float q1 = a.x / b.x;
+    df_t r1 = df_sub(a, df_mul_f(b, q1));
+    precise float q2 = r1.x / b.x;
+    float oh, ol;
+    df_two_sum_quick(q1, q2, oh, ol);
+    return vec2(oh, ol);
+}}
+
+df_t df_rcp_fast(df_t b) {{
+    precise float q1 = 1.0f / b.x;
+    df_t r1 = df_sub(vec2(1.0f, 0.0f), df_mul_f(b, q1));
+    precise float q2 = r1.x * q1;
+    float oh, ol;
+    df_two_sum_quick(q1, q2, oh, ol);
+    return vec2(oh, ol);
+}}
+
 df_t df_sqrt(df_t a) {{
     if (a.x <= 0.0f) return vec2(0.0f, 0.0f);
     precise float x0 = sqrt(a.x);

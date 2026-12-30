@@ -110,6 +110,7 @@ typedef struct VkEvalPreparedJob {
     double mean_y;
     double ref_sse;
     double total_y;
+    double total_y2;
     double corr_r;
     double model_mult;
     double ln_beta;
