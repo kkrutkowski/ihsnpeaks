@@ -108,6 +108,7 @@ typedef struct {
 
 typedef struct {
     double cpu_sec;
+    double gpu_only_exec_sec;
     double gpu_exec_sec;
     double gpu_overhead_sec;
     double gpu_total_sec;
@@ -624,7 +625,11 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
     if (out_rep) memset(out_rep, 0, sizeof(*out_rep));
     if (!params || !(cpu_sec > 0.0)) return 0.0;
     const bool is_eval = (params->mode >= 3);
-    const bool hybrid = is_eval && offload_vk_hybrid_eval_available(params);
+    bool hybrid = is_eval && offload_vk_hybrid_eval_available(params);
+    if (hybrid && has_tun && tun->eval_calibrated) {
+        int sp_flag = (params->gbEvalMode == GB_EVAL_BLS) ? tun->bls_spares_beneficial : tun->gb_spares_beneficial;
+        if (sp_flag == -1) hybrid = false;
+    }
     const double n_targets = (double)kv_size(params->targets);
     double M = (params->avgLen > 0U) ? (double)params->avgLen : (double)params->maxLen;
     if (M < 1.0) M = 1.0;
@@ -821,6 +826,7 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
     double speedup = (pred_s > 1e-9) ? (cpu_sec / pred_s) : 0.0;
     if (out_rep) {
         out_rep->cpu_sec = cpu_sec;
+        out_rep->gpu_only_exec_sec = gpu_exec_s;
         out_rep->gpu_exec_sec = combined_exec_s;
         out_rep->gpu_overhead_sec = overhead_s;
         out_rep->gpu_total_sec = pred_s;
@@ -1010,8 +1016,8 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
                 if (!info.is_discrete_gpu && dev_ratio < 0.35) continue;
                 double sp = offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, &tun, true, info.is_discrete_gpu != 0, cpu_sec, &rep);
                 if (sp < 1.08) continue;
-                if (rep.gpu_exec_sec > 1e-9) {
-                    exec_ratio = cpu_sec / rep.gpu_exec_sec;
+                if (rep.gpu_only_exec_sec > 1e-9) {
+                    exec_ratio = cpu_sec / rep.gpu_only_exec_sec;
                     dev_ratio = exec_ratio;
                 }
             } else {
@@ -1020,8 +1026,8 @@ static inline int offload_vk_resolve_devices(const parameters *params, const top
                 if (has_tun) {
                     double sp = offload_vk_device_predicted_speedup_ex(params, has_csc ? &csc : NULL, &tun, true, info.is_discrete_gpu != 0, cpu_sec, &rep);
                     if (sp < 1.08) continue;
-                    if (tun.gpu_model_calibrated && rep.gpu_exec_sec > 1e-9) {
-                        exec_ratio = cpu_sec / rep.gpu_exec_sec;
+                    if (tun.gpu_model_calibrated && rep.gpu_only_exec_sec > 1e-9) {
+                        exec_ratio = cpu_sec / rep.gpu_only_exec_sec;
                         dev_ratio = exec_ratio;
                     }
                 }

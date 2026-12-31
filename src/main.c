@@ -1114,6 +1114,8 @@ static int run_generate_mode(int level) {
                     double best_bls_ratio = 0.0, best_gb_ratio = 0.0;
                     double g_bls_smem_rate = 0.0, g_gb_smem_rate = 0.0;
                     double g_bls_glob_rate = 0.0, g_gb_glob_rate = 0.0;
+                    double bls_ratio_2k = 0.0, gb_ratio_2k = 0.0;
+                    double bls_ratio_16k = 0.0, gb_ratio_16k = 0.0;
                     if (has_2k) {
                         /* Warmup + timed */
                         (void)bench_eval_synthetic(eval_dat_2k, m_fast, 100.0, 1, 0.05, true, 24, SORT_MODE_AUTO, topo, topo->total_workers, eff_bind, &desc, 1,
@@ -1133,12 +1135,14 @@ static int run_generate_mode(int level) {
                         }
                         if (cpu_bls_2k > 1e3 && g_bls > 0.0) {
                             double r = g_bls / cpu_bls_2k;
+                            bls_ratio_2k = r;
                             bls_ratio_sum += r;
                             bls_ratio_n++;
                             if (r > best_bls_ratio) best_bls_ratio = r;
                         }
                         if (cpu_gb_2k > 1e3 && g_gb > 0.0) {
                             double r = g_gb / cpu_gb_2k;
+                            gb_ratio_2k = r;
                             gb_ratio_sum += r;
                             gb_ratio_n++;
                             if (r > best_gb_ratio) best_gb_ratio = r;
@@ -1153,12 +1157,14 @@ static int run_generate_mode(int level) {
                         g_gb_glob_rate = g_gb;
                         if (cpu_bls_16k > 1e3 && g_bls > 0.0) {
                             double r = g_bls / cpu_bls_16k;
+                            bls_ratio_16k = r;
                             bls_ratio_sum += r;
                             bls_ratio_n++;
                             if (r > best_bls_ratio) best_bls_ratio = r;
                         }
                         if (cpu_gb_16k > 1e3 && g_gb > 0.0) {
                             double r = g_gb / cpu_gb_16k;
+                            gb_ratio_16k = r;
                             gb_ratio_sum += r;
                             gb_ratio_n++;
                             if (r > best_gb_ratio) best_gb_ratio = r;
@@ -1220,24 +1226,31 @@ static int run_generate_mode(int level) {
 
                     int bls_spares_ok = -1;
                     int gb_spares_ok = -1;
-                    const char *sp_dat = has_43k ? eval_dat_43k : (has_16k ? eval_dat_16k : (has_2k ? eval_dat_2k : NULL));
-                    int sp_M = has_43k ? 43600 : (has_16k ? 16384 : m_fast);
+                    const char *sp_dat = has_16k ? eval_dat_16k : (has_2k ? eval_dat_2k : (has_43k ? eval_dat_43k : NULL));
+                    int sp_M = has_16k ? 16384 : (has_2k ? m_fast : 43600);
                     if (sp_dat && topo->total_workers >= 4) {
-                        int n_batch = (level >= 2) ? 10 : 8;
-                        double bls_fmax = has_43k ? 0.45 : (has_16k ? 0.60 : 0.80);
-                        double gb_fmax = has_43k ? 4.0 : (has_16k ? 4.0 : 5.0);
+                        int n_batch = (level >= 2) ? 16 : 12;
+                        double bls_fmax = has_16k ? 0.35 : (has_2k ? 0.80 : 0.30);
+                        double gb_fmax = has_16k ? 2.5 : (has_2k ? 5.0 : 2.5);
+                        double sp_bls_r = (has_16k && bls_ratio_16k > 0.05) ? bls_ratio_16k : ((has_2k && bls_ratio_2k > 0.05) ? bls_ratio_2k : bls_ratio);
+                        double sp_gb_r = (has_16k && gb_ratio_16k > 0.05) ? gb_ratio_16k : ((has_2k && gb_ratio_2k > 0.05) ? gb_ratio_2k : gb_ratio);
                         desc.eval_calibrated = 1;
-                        desc.bls_gpu_vs_cpu_ratio = (bls_ratio > 0.1) ? bls_ratio : 1.0;
-                        desc.gb_gpu_vs_cpu_ratio = (gb_ratio > 0.1) ? gb_ratio : 1.0;
+                        desc.bls_gpu_vs_cpu_ratio = (sp_bls_r > 0.1) ? sp_bls_r : 1.0;
+                        desc.gb_gpu_vs_cpu_ratio = (sp_gb_r > 0.1) ? sp_gb_r : 1.0;
 
-                        /* Measure spares first then GPU-only to avoid cold-boost bias favoring GPU-only. */
+                        /* Brief 2-target warmup so persistent scratch & GPU boost settle before comparison. */
+                        desc.bls_spares_beneficial = 1;
+                        (void)bench_eval_synthetic(sp_dat, sp_M, 100.0, 2, bls_fmax * 0.5, true, 24, SORT_MODE_AUTO, topo, topo->total_workers, eff_bind, &desc,
+                                                   1, &vops);
+
+                        /* Measure spares first then GPU-only; only disable spares when co-execution genuinely regresses. */
                         desc.bls_spares_beneficial = 1;
                         double g_sp_bls = bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, bls_fmax, true, 24, SORT_MODE_AUTO, topo, topo->total_workers,
                                                                eff_bind, &desc, 1, &vops);
                         desc.bls_spares_beneficial = -1;
                         double g_only_bls = bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, bls_fmax, true, 24, SORT_MODE_AUTO, topo, topo->total_workers,
                                                                  eff_bind, &desc, 1, &vops);
-                        if (g_sp_bls > g_only_bls * 1.02) bls_spares_ok = 1;
+                        if (g_sp_bls >= g_only_bls * 0.99) bls_spares_ok = 1;
 
                         desc.gb_spares_beneficial = 1;
                         double g_sp_gb = bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, gb_fmax, false, 0, SORT_MODE_AUTO, topo, topo->total_workers,
@@ -1245,7 +1258,7 @@ static int run_generate_mode(int level) {
                         desc.gb_spares_beneficial = -1;
                         double g_only_gb = bench_eval_synthetic(sp_dat, sp_M, 100.0, n_batch, gb_fmax, false, 0, SORT_MODE_AUTO, topo, topo->total_workers,
                                                                 eff_bind, &desc, 1, &vops);
-                        if (g_sp_gb > g_only_gb * 1.02) gb_spares_ok = 1;
+                        if (g_sp_gb >= g_only_gb * 0.99) gb_spares_ok = 1;
                     }
                     /* 4d. Calibrate on-GPU vs on-CPU peak refinement for m2, m3, m4, m6 (BLS & GB) */
                     unsigned bls_rm = 0xEu, gb_rm = 0xEu; /* default: m3/m4/m6 on GPU, m2 on CPU */

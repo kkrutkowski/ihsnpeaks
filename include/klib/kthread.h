@@ -185,6 +185,10 @@ typedef struct kt_forpool_t {
     pthread_mutex_t mutex;
     pthread_cond_t cv_m, cv_s;
     kt_thread_sched_t sched;
+    void (*thread_init)(void *, int);
+    void *thread_init_ctx;
+    void *aux_cache;
+    void (*aux_cache_free)(void *);
 } kt_forpool_t;
 
 static inline long kt_fp_steal_work(kt_forpool_t *t) {
@@ -202,7 +206,9 @@ static inline long kt_fp_steal_work(kt_forpool_t *t) {
 static void *kt_fp_worker(void *data) {
     kto_worker_t *w = (kto_worker_t *)data;
     kt_forpool_t *fp = w->t;
+    int tid = (int)(w - fp->w);
     (void)kt_apply_thread_sched(fp->sched);
+    if (fp->thread_init) fp->thread_init(fp->thread_init_ctx, tid);
     for (;;) {
         long i;
         int action;
@@ -242,7 +248,7 @@ static void kt_forpool_abort_partial(kt_forpool_t *fp, int created) {
     free(fp);
 }
 
-static inline void *kt_forpool_init_ex(int n_threads, kt_thread_sched_t sched) {
+static inline void *kt_forpool_init_ex2(int n_threads, kt_thread_sched_t sched, void (*thread_init)(void *, int), void *thread_init_ctx) {
     kt_forpool_t *fp;
     int i, rc;
     if (n_threads <= 0) return NULL;
@@ -251,6 +257,8 @@ static inline void *kt_forpool_init_ex(int n_threads, kt_thread_sched_t sched) {
     if (!fp) return NULL;
     fp->n_threads = fp->n_pending = n_threads;
     fp->sched = sched;
+    fp->thread_init = thread_init;
+    fp->thread_init_ctx = thread_init_ctx;
     fp->tid = (pthread_t *)calloc((size_t)fp->n_threads, sizeof(pthread_t));
     fp->w = (kto_worker_t *)calloc((size_t)fp->n_threads, sizeof(kto_worker_t));
     if (!fp->tid || !fp->w) {
@@ -299,6 +307,8 @@ static inline void *kt_forpool_init_ex(int n_threads, kt_thread_sched_t sched) {
     return fp;
 }
 
+static inline void *kt_forpool_init_ex(int n_threads, kt_thread_sched_t sched) { return kt_forpool_init_ex2(n_threads, sched, NULL, NULL); }
+
 static inline void *kt_forpool_init(int n_threads, bool idle) { return kt_forpool_init_ex(n_threads, idle ? kt_sched_idle() : kt_sched_batch(KT_NICE_19)); }
 
 static inline void kt_forpool_destroy(void *_fp) {
@@ -310,6 +320,10 @@ static inline void kt_forpool_destroy(void *_fp) {
     pthread_cond_broadcast(&fp->cv_s);
     pthread_mutex_unlock(&fp->mutex);
     for (i = 0; i < fp->n_threads; ++i) pthread_join(fp->tid[i], 0);
+    if (fp->aux_cache && fp->aux_cache_free) {
+        fp->aux_cache_free(fp->aux_cache);
+        fp->aux_cache = NULL;
+    }
     pthread_cond_destroy(&fp->cv_s);
     pthread_cond_destroy(&fp->cv_m);
     pthread_mutex_destroy(&fp->mutex);

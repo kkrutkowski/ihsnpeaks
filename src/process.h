@@ -907,6 +907,54 @@ static inline void direct_grid_worker(void *data, long i, int thread_id) {
     work->status = 0;
 }
 
+typedef struct {
+    int nthreads;
+    buffer_t *scratch;
+    uint32_t work_cap;
+    direct_grid_workset_t *worksets;
+    size_t *val_caps;
+    int *peak_caps;
+} direct_pool_cache_t;
+
+static inline void direct_pool_cache_free(void *ptr) {
+    direct_pool_cache_t *c = (direct_pool_cache_t *)ptr;
+    if (!c) return;
+    if (c->worksets) {
+        for (uint32_t w = 0U; w < c->work_cap; ++w) {
+            sdsfree(c->worksets[w].spectrum);
+            free(c->worksets[w].values);
+            free(c->worksets[w].peaks);
+        }
+        free(c->worksets);
+    }
+    free(c->val_caps);
+    free(c->peak_caps);
+    if (c->scratch) {
+        for (int t = 0; t < c->nthreads; ++t) free_direct_scratch(&c->scratch[t]);
+        free(c->scratch);
+    }
+    free(c);
+}
+
+static inline void direct_scratch_bind_target(buffer_t *dst, const buffer_t *source) {
+    dst->len = source->len;
+    dst->n = source->n;
+    dst->terms = source->terms;
+    dst->neff = source->neff;
+    dst->amp_neff = source->amp_neff;
+    dst->hasResolvedTargetConfig = source->hasResolvedTargetConfig;
+    dst->resolvedUseAov = source->resolvedUseAov;
+    dst->resolvedStatistic = source->resolvedStatistic;
+    dst->magnitude = source->magnitude;
+    dst->maxFreqCount = source->maxFreqCount;
+    dst->x = source->x;
+    dst->y = source->y;
+    dst->dy = source->dy;
+    dst->wy = source->wy;
+    dst->peaks = NULL;
+    dst->nPeaks = 0U;
+}
+
 static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, const eval_method_t *eval_method, kt_forpool_t *direct_pool, double fmin,
                                        double fstep, uint32_t nfreq, float threshold, bool threshold_valid, double df, int precision, bool scan_peaks,
                                        bool write_spectrum) {
@@ -1013,72 +1061,158 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
         if (target_step < emit_step) emit_step = target_step;
     }
 
-    direct_grid_workset_t *worksets = calloc(nworksets, sizeof(*worksets));
-    buffer_t *scratch = calloc((size_t)nthreads, sizeof(*scratch));
-    if (!worksets || !scratch) {
-        free(worksets);
-        free(scratch);
-        return false;
-    }
-
     bool ok = true;
     const size_t need_gb = gb_scratch_elems((size_t)buffer->n);
     const size_t need_rh = rhsort_scratch_capacity((size_t)buffer->n);
-    bool can_reuse = (params->isFile && params->buffers != NULL && params->nbuffers >= nthreads);
-    for (int t = 0; can_reuse && t < nthreads; ++t) {
-        buffer_t *pb = params->buffers[t];
-        if (!pb || !pb->buf || pb->gbBufElems < need_gb || !pb->rhAux || pb->rhAuxCap < need_rh) {
-            can_reuse = false;
-        }
-    }
-    if (can_reuse) {
-        for (int t = 0; t < nthreads; ++t) {
-            buffer_t *pb = params->buffers[t];
-            scratch[t].allocated = false;
-            scratch[t].len = buffer->len;
-            scratch[t].n = buffer->n;
-            scratch[t].terms = buffer->terms;
-            scratch[t].neff = buffer->neff;
-            scratch[t].amp_neff = buffer->amp_neff;
-            scratch[t].hasResolvedTargetConfig = buffer->hasResolvedTargetConfig;
-            scratch[t].resolvedUseAov = buffer->resolvedUseAov;
-            scratch[t].resolvedStatistic = buffer->resolvedStatistic;
-            scratch[t].magnitude = buffer->magnitude;
-            scratch[t].maxFreqCount = buffer->maxFreqCount;
-            scratch[t].x = buffer->x;
-            scratch[t].y = buffer->y;
-            scratch[t].dy = buffer->dy;
-            scratch[t].wy = buffer->wy;
-            scratch[t].buf = pb->buf;
-            scratch[t].gbBufElems = pb->gbBufElems;
-            scratch[t].rhAux = pb->rhAux;
-            scratch[t].rhAuxCap = pb->rhAuxCap;
-        }
-    } else {
-        for (int t = 0; t < nthreads; ++t) {
-            if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) {
-                ok = false;
-                break;
+    const int max_peaks = params->npeaks > 0 ? params->npeaks : 0;
+
+    direct_pool_cache_t *pcache = NULL;
+    if (direct_pool && direct_pool->n_threads == nthreads) {
+        if (!direct_pool->aux_cache) {
+            direct_pool_cache_t *nc = (direct_pool_cache_t *)calloc(1, sizeof(direct_pool_cache_t));
+            if (nc) {
+                nc->nthreads = nthreads;
+                nc->scratch = (buffer_t *)calloc((size_t)nthreads, sizeof(buffer_t));
+                if (nc->scratch) {
+                    direct_pool->aux_cache = nc;
+                    direct_pool->aux_cache_free = direct_pool_cache_free;
+                } else {
+                    free(nc);
+                }
             }
+        }
+        if (direct_pool->aux_cache && direct_pool->aux_cache_free == direct_pool_cache_free) {
+            pcache = (direct_pool_cache_t *)direct_pool->aux_cache;
         }
     }
 
-    int max_peaks = params->npeaks > 0 ? params->npeaks : 0;
-    for (uint32_t w = 0; ok && w < nworksets; ++w) {
-        uint32_t core_begin = w * chunk;
-        uint32_t core_end = core_begin + chunk;
-        if (core_end > nfreq) core_end = nfreq;
-        uint32_t eval_begin = core_begin > 0U ? core_begin - 1U : core_begin;
-        uint32_t eval_end = core_end < nfreq ? core_end + 1U : core_end;
-        worksets[w].core_begin = core_begin;
-        worksets[w].core_end = core_end;
-        worksets[w].eval_begin = eval_begin;
-        worksets[w].eval_end = eval_end;
-        worksets[w].status = -1;
-        worksets[w].spectrum = write_spectrum ? sdsempty() : NULL;
-        worksets[w].values = malloc((size_t)(eval_end - eval_begin) * sizeof(float));
-        worksets[w].peaks = max_peaks > 0 ? calloc((size_t)max_peaks, sizeof(peak_t)) : NULL;
-        if (!worksets[w].values || (write_spectrum && !worksets[w].spectrum) || (max_peaks > 0 && !worksets[w].peaks)) ok = false;
+    direct_grid_workset_t *worksets = NULL;
+    buffer_t *scratch = NULL;
+    bool owned_local = false;
+
+    if (pcache) {
+        scratch = pcache->scratch;
+        for (int t = 0; t < nthreads; ++t) {
+            if (!scratch[t].allocated || !scratch[t].buf || scratch[t].gbBufElems < need_gb || !scratch[t].rhAux || scratch[t].rhAuxCap < need_rh) {
+                free_direct_scratch(&scratch[t]);
+                if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                direct_scratch_bind_target(&scratch[t], buffer);
+            }
+        }
+        if (ok && nworksets > pcache->work_cap) {
+            direct_grid_workset_t *nw = (direct_grid_workset_t *)realloc(pcache->worksets, (size_t)nworksets * sizeof(*nw));
+            size_t *nvc = (size_t *)realloc(pcache->val_caps, (size_t)nworksets * sizeof(*nvc));
+            int *npc = (int *)realloc(pcache->peak_caps, (size_t)nworksets * sizeof(*npc));
+            if (!nw || !nvc || !npc) {
+                if (nw) pcache->worksets = nw;
+                if (nvc) pcache->val_caps = nvc;
+                if (npc) pcache->peak_caps = npc;
+                ok = false;
+            } else {
+                memset(nw + pcache->work_cap, 0, (size_t)(nworksets - pcache->work_cap) * sizeof(*nw));
+                memset(nvc + pcache->work_cap, 0, (size_t)(nworksets - pcache->work_cap) * sizeof(*nvc));
+                memset(npc + pcache->work_cap, 0, (size_t)(nworksets - pcache->work_cap) * sizeof(*npc));
+                pcache->worksets = nw;
+                pcache->val_caps = nvc;
+                pcache->peak_caps = npc;
+                pcache->work_cap = nworksets;
+            }
+        }
+        worksets = pcache->worksets;
+        for (uint32_t w = 0; ok && w < nworksets; ++w) {
+            uint32_t core_begin = w * chunk;
+            uint32_t core_end = core_begin + chunk;
+            if (core_end > nfreq) core_end = nfreq;
+            uint32_t eval_begin = core_begin > 0U ? core_begin - 1U : core_begin;
+            uint32_t eval_end = core_end < nfreq ? core_end + 1U : core_end;
+            size_t eval_len = (size_t)(eval_end - eval_begin);
+            worksets[w].core_begin = core_begin;
+            worksets[w].core_end = core_end;
+            worksets[w].eval_begin = eval_begin;
+            worksets[w].eval_end = eval_end;
+            worksets[w].nPeaks = 0U;
+            worksets[w].status = -1;
+            if (write_spectrum) {
+                if (!worksets[w].spectrum) {
+                    worksets[w].spectrum = sdsempty();
+                } else {
+                    sdsclear(worksets[w].spectrum);
+                }
+                if (!worksets[w].spectrum) ok = false;
+            }
+            if (ok && eval_len > pcache->val_caps[w]) {
+                float *nv = (float *)realloc(worksets[w].values, eval_len * sizeof(float));
+                if (!nv) {
+                    ok = false;
+                } else {
+                    worksets[w].values = nv;
+                    pcache->val_caps[w] = eval_len;
+                }
+            }
+            if (ok && max_peaks > pcache->peak_caps[w]) {
+                peak_t *np = (peak_t *)realloc(worksets[w].peaks, (size_t)max_peaks * sizeof(peak_t));
+                if (!np) {
+                    ok = false;
+                } else {
+                    worksets[w].peaks = np;
+                    pcache->peak_caps[w] = max_peaks;
+                }
+            }
+        }
+    } else {
+        owned_local = true;
+        worksets = calloc(nworksets, sizeof(*worksets));
+        scratch = calloc((size_t)nthreads, sizeof(*scratch));
+        if (!worksets || !scratch) {
+            free(worksets);
+            free(scratch);
+            return false;
+        }
+        bool can_reuse = (params->isFile && params->buffers != NULL && params->nbuffers >= nthreads);
+        for (int t = 0; can_reuse && t < nthreads; ++t) {
+            buffer_t *pb = params->buffers[t];
+            if (!pb || !pb->buf || pb->gbBufElems < need_gb || !pb->rhAux || pb->rhAuxCap < need_rh) {
+                can_reuse = false;
+            }
+        }
+        if (can_reuse) {
+            for (int t = 0; t < nthreads; ++t) {
+                buffer_t *pb = params->buffers[t];
+                scratch[t].allocated = false;
+                direct_scratch_bind_target(&scratch[t], buffer);
+                scratch[t].buf = pb->buf;
+                scratch[t].gbBufElems = pb->gbBufElems;
+                scratch[t].rhAux = pb->rhAux;
+                scratch[t].rhAuxCap = pb->rhAuxCap;
+            }
+        } else {
+            for (int t = 0; t < nthreads; ++t) {
+                if (alloc_direct_scratch(&scratch[t], buffer, params, false) != 0) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        for (uint32_t w = 0; ok && w < nworksets; ++w) {
+            uint32_t core_begin = w * chunk;
+            uint32_t core_end = core_begin + chunk;
+            if (core_end > nfreq) core_end = nfreq;
+            uint32_t eval_begin = core_begin > 0U ? core_begin - 1U : core_begin;
+            uint32_t eval_end = core_end < nfreq ? core_end + 1U : core_end;
+            worksets[w].core_begin = core_begin;
+            worksets[w].core_end = core_end;
+            worksets[w].eval_begin = eval_begin;
+            worksets[w].eval_end = eval_end;
+            worksets[w].status = -1;
+            worksets[w].spectrum = write_spectrum ? sdsempty() : NULL;
+            worksets[w].values = malloc((size_t)(eval_end - eval_begin) * sizeof(float));
+            worksets[w].peaks = max_peaks > 0 ? calloc((size_t)max_peaks, sizeof(peak_t)) : NULL;
+            if (!worksets[w].values || (write_spectrum && !worksets[w].spectrum) || (max_peaks > 0 && !worksets[w].peaks)) ok = false;
+        }
     }
 
     if (ok) {
@@ -1129,14 +1263,16 @@ static inline bool execute_direct_grid(buffer_t *buffer, parameters *params, con
         }
     }
 
-    for (uint32_t w = 0; w < nworksets; ++w) {
-        sdsfree(worksets[w].spectrum);
-        free(worksets[w].values);
-        free(worksets[w].peaks);
+    if (owned_local) {
+        for (uint32_t w = 0; w < nworksets; ++w) {
+            sdsfree(worksets[w].spectrum);
+            free(worksets[w].values);
+            free(worksets[w].peaks);
+        }
+        for (int t = 0; t < nthreads; ++t) free_direct_scratch(&scratch[t]);
+        free(worksets);
+        free(scratch);
     }
-    for (int t = 0; t < nthreads; ++t) free_direct_scratch(&scratch[t]);
-    free(worksets);
-    free(scratch);
     return ok;
 }
 
