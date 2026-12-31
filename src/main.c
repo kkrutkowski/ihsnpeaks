@@ -1607,13 +1607,13 @@ int main(int argc, char *argv[]) {
             single_offload && nThreads > 1 &&
             ((params.mode == 1) || (params.mode == 2 && ((vk_ops.gpu_refine_mask & 1u) == 0u)) || (params.mode == 3 && ((vk_ops.gpu_refine_mask & 2u) == 0u)) ||
              (params.mode == 4 && ((vk_ops.gpu_refine_mask & 4u) == 0u)) || m6_cpu_refine);
-        const bool allow_hybrid_single = single_offload && !m6_cpu_refine && mode_uses_direct_eval_grid(params.mode) && nThreads >= 4 && !params.idle &&
+        const bool allow_hybrid_single = single_offload && !m6_cpu_refine && mode_uses_direct_eval_grid(params.mode) && nThreads >= 4 &&
                                          !params.sweepObserver && !(no_sp_env && no_sp_env[0] != '\0' && strcmp(no_sp_env, "0") != 0) &&
                                          (nThreads - num_offload_devs >= 2);
         kt_forpool_t *directPool = NULL;
         kt_thread_sched_t direct_sched = batch_default_compute_sched(&params);
         if (allow_hybrid_single) {
-            directPool = kt_forpool_init_ex(nThreads - num_offload_devs, kt_sched_idle());
+            directPool = kt_forpool_init_ex(nThreads - num_offload_devs, batch_spare_sched(&params));
         } else if (single_cpu_refine_pool) {
             directPool = kt_forpool_init_ex(nThreads, direct_sched);
         } else if (!single_offload && nThreads > 1) {
@@ -1647,11 +1647,13 @@ int main(int argc, char *argv[]) {
             }
         }
         if (single_offload) {
+            if (params.idle) (void)kt_apply_thread_sched(kt_sched_idle());
             int dev_ids[MAX_OFFLOAD_DEVICES];
             for (int d = 0; d < num_offload_devs; ++d) dev_ids[d] = offload_devs[d].device_id;
             process_target_offload_ex(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, active_offload_ops, dev_ids,
                                       num_offload_devs, (allow_hybrid_single || single_cpu_refine_pool) ? directPool : NULL);
         } else {
+            (void)kt_apply_thread_sched(direct_sched);
             process_target(kv_A(params.targets, 0).path, kv_A(params.targets, 0).label, &buffer, &params, false, directPool);
         }
         // print_buffer(&buffer);
@@ -1738,6 +1740,7 @@ int main(int argc, char *argv[]) {
             if (nThreads > 1) {
                 directPool = kt_forpool_init_ex(nThreads, batch_default_compute_sched(&params));
             }
+            (void)kt_apply_thread_sched(batch_default_compute_sched(&params));
             int permile = (int)targetCount / 1000;
             if (permile == 0) permile = 1;
             if (!params.buffers[0]->allocated) {
@@ -1785,6 +1788,7 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
+        disp->lower_main_sched = true;
         bool dispatch_ok = l3_dispatcher_run(disp);
 
         for (int i = 0; i < params.nbuffers; i++) {

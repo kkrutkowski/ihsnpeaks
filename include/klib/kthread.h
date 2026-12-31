@@ -106,10 +106,10 @@ static inline int kt_apply_thread_sched(kt_thread_sched_t sched) {
     if (sched.policy == KT_POLICY_IDLE) {
 #    ifdef SCHED_IDLE
         os_policy = SCHED_IDLE;
-        nice_val = 0;
+        nice_val = KT_NICE_19;
 #    else
         os_policy = SCHED_OTHER;
-        nice_val = 19;
+        nice_val = KT_NICE_19;
 #    endif
     } else if (sched.policy == KT_POLICY_BATCH) {
 #    ifdef SCHED_BATCH
@@ -126,8 +126,14 @@ static inline int kt_apply_thread_sched(kt_thread_sched_t sched) {
     memset(&attr, 0, sizeof(attr));
     attr.size = (uint32_t)sizeof(attr);
     attr.sched_policy = (uint32_t)os_policy;
-    attr.sched_nice = (int32_t)nice_val;
+    attr.sched_nice = (int32_t)((sched.policy == KT_POLICY_IDLE) ? 0 : nice_val);
     if (syscall(SYS_sched_setattr, (pid_t)0, &attr, (unsigned int)0) == 0) {
+        /* Linux ignores attr.sched_nice for SCHED_IDLE, leaving static nice=0 in /proc
+         * (which makes htop/top display NI=0). Also set nice=19 via setpriority() so
+         * the thread keeps SCHED_IDLE kernel priority AND cleanly reports NI=19 / PRI=39. */
+        if (sched.policy == KT_POLICY_IDLE) {
+            (void)setpriority(PRIO_PROCESS, 0, KT_NICE_19);
+        }
         return 0;
     }
 #    endif
@@ -138,7 +144,7 @@ static inline int kt_apply_thread_sched(kt_thread_sched_t sched) {
     struct sched_param param;
     memset(&param, 0, sizeof(param));
     int rc_pol = sched_setscheduler(0, os_policy, &param);
-    int rc_nice = (sched.policy != KT_POLICY_IDLE) ? setpriority(PRIO_PROCESS, 0, nice_val) : 0;
+    int rc_nice = setpriority(PRIO_PROCESS, 0, nice_val);
     return (rc_pol == 0 && rc_nice == 0) ? 0 : -1;
 #elif defined(__APPLE__)
     qos_class_t qos = QOS_CLASS_DEFAULT;

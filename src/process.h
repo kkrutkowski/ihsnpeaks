@@ -1691,6 +1691,7 @@ static void *hybrid_eval_gpu_thread(void *arg) {
     hybrid_eval_ctx_t *ctx = ga->ctx;
     const parameters *params = ctx->params;
     const buffer_t *src = ctx->primary;
+    (void)kt_apply_thread_sched(params->idle ? kt_sched_idle() : kt_sched_other(KT_NICE_DEFAULT));
 
     buffer_t gbuf = {0};
     gbuf.len = src->len;

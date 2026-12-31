@@ -132,11 +132,11 @@ static inline uint64_t batch_spares_work_score(const parameters* params) {
     return (nfreq * terms / 1000ULL) * m_factor_x1000 + ((nfreq * terms % 1000ULL) * m_factor_x1000) / 1000ULL;
 }
 
-/* Workload-adaptive decision for enabling SCHED_IDLE spare CPU workers
+/* Workload-adaptive decision for enabling spare CPU workers
  * alongside GPU offload workers on the same NUMA node.
  * In -m1/-m2, all local cores act as offload+reevaluation workers instead of spares. */
 static inline bool batch_workload_wants_spares(const parameters* params, const offload_device_desc_t* dev) {
-    if (!params || !dev || params->idle) return false;
+    if (!params || !dev) return false;
     const char* no_sp = getenv("IHSNPEAKS_NO_SPARES");
     if (no_sp && no_sp[0] != '\0' && strcmp(no_sp, "0") != 0) return false;
     if (params->mode >= 3) {
@@ -147,7 +147,7 @@ static inline bool batch_workload_wants_spares(const parameters* params, const o
             int flag = (params->gbEvalMode == GB_EVAL_BLS) ? dev->bls_spares_beneficial : dev->gb_spares_beneficial;
             return flag != -1;
         }
-        /* m3/m4: 1-thread SCHED_IDLE spares on disjoint cores only when --generate proved benefit. */
+        /* m3/m4: 1-thread CPU spares on disjoint cores only when --generate proved benefit. */
         if (!dev->eval_calibrated) return false;
         int flag = (params->gbEvalMode == GB_EVAL_BLS) ? dev->bls_spares_beneficial : dev->gb_spares_beneficial;
         return flag > 0;
@@ -169,30 +169,37 @@ static inline kt_thread_sched_t batch_default_compute_sched(const parameters* pa
     return (params && params->idle) ? kt_sched_idle() : kt_sched_batch(KT_NICE_19);
 }
 
+static inline kt_thread_sched_t batch_spare_sched(const parameters* params) {
+    if (params && params->idle) return kt_sched_idle();
+    const char* ov = getenv("IHSNPEAKS_SPARE_SCHED");
+    if (ov && ov[0] != '\0') {
+        if (strcmp(ov, "batch") == 0) return kt_sched_batch(KT_NICE_19);
+        if (strcmp(ov, "idle") == 0) return kt_sched_idle();
+    }
+    /* Default non-idle spares to SCHED_BATCH nice 19 (outperforms SCHED_IDLE nice 19 on hybrid
+     * AoV/IHS batches while still yielding to SCHED_OTHER nice 0 GPU offload feeders). */
+    return kt_sched_batch(KT_NICE_19);
+}
+
 static inline kt_thread_sched_t batch_offload_sched(const parameters* params, int local_ndevs, int local_spares) {
+    (void)local_ndevs;
+    (void)local_spares;
     if (params && params->idle) return kt_sched_idle();
     const char* ov = getenv("IHSNPEAKS_OFFLOAD_SCHED");
     if (ov && ov[0] != '\0') {
+        if (strcmp(ov, "other:0") == 0) return kt_sched_other(KT_NICE_DEFAULT);
         if (strcmp(ov, "other:14") == 0) return kt_sched_other(KT_NICE_14);
         if (strcmp(ov, "other:19") == 0) return kt_sched_other(KT_NICE_19);
         if (strcmp(ov, "batch:14") == 0) return kt_sched_batch(KT_NICE_14);
         if (strcmp(ov, "batch:19") == 0) return kt_sched_batch(KT_NICE_19);
     }
-    if (params && params->mode >= 3) {
-        /* m3-m6: GPU feeder threads double-buffer detrend+submit while spares (if any) run SCHED_IDLE. */
-        return (local_spares > 0) ? kt_sched_other(KT_NICE_9) : kt_sched_other(KT_NICE_14);
-    }
-    if (params && params->mode >= 2) {
-        /* -m2: full GBLS + binary search dominates CPU across all logical PUs. */
+    if (params && (params->mode == 1 || params->mode == 2)) {
+        /* -m1/-m2 spawn local_budget workers performing heavy CPU GBLS reevaluation
+         * alongside GPU sweeps; keep them at SCHED_BATCH nice 14 instead of nice 0. */
         return kt_sched_batch(KT_NICE_14);
     }
-    if (params && params->mode == 1) {
-        /* -m1: single GBLS eval per candidate peak; switch to SCHED_BATCH for larger M. */
-        return (params->avgLen >= 2000U) ? kt_sched_batch(KT_NICE_14) : kt_sched_other(KT_NICE_14);
-    }
-    if (local_ndevs > 1) return kt_sched_other(KT_NICE_4);
-    if (local_spares > 0) return kt_sched_other(KT_NICE_9);
-    return kt_sched_other(KT_NICE_14);
+    /* Dedicated GPU offload feeders (-m0, -m3..-m6): SCHED_OTHER nice 0 for minimal wakeup latency. */
+    return kt_sched_other(KT_NICE_DEFAULT);
 }
 
 static bool batch_plan_append(batch_role_plan_t* plan, int* cap, const worker_plan_t* wp) {
@@ -296,7 +303,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
         if (k_offload > total) k_offload = total;
         if (k_offload < 1) k_offload = 1;
         bool want_group_spare = false;
-        if (mode_uses_direct_eval_grid(params->mode) && !params->idle && total - k_offload >= 2) {
+        if (mode_uses_direct_eval_grid(params->mode) && total - k_offload >= 2) {
             for (int g = 0; g < ndevs; g++) {
                 if (batch_workload_wants_spares(params, &devs[g])) {
                     want_group_spare = true;
@@ -328,10 +335,11 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             double sum_ratio = batch_sum_gpu_cpu_ratio(params, devs, ndevs);
             long total_files = (long)kv_size(params->targets);
             if (batch_direct_eval_use_indep_spares(total_files, sum_ratio, total, spare_pus)) {
+                kt_thread_sched_t sp_sched = batch_spare_sched(params);
                 for (int s = 0; s < spare_pus; s++) {
                     worker_plan_t wp = {
                         .role = WORKER_ROLE_COMPUTE_SPARE,
-                        .sched = kt_sched_idle(),
+                        .sched = sp_sched,
                         .pool_idx = 0,
                         .numa_node_idx = 0,
                         .core_idx = -1,
@@ -348,7 +356,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
             } else {
                 worker_plan_t wp = {
                     .role = WORKER_ROLE_COMPUTE_SPARE_GROUP,
-                    .sched = kt_sched_idle(),
+                    .sched = batch_spare_sched(params),
                     .pool_idx = 0,
                     .numa_node_idx = 0,
                     .core_idx = -1,
@@ -529,7 +537,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
         int k_offload = 0;
         if (params->mode >= 3) {
             /* m3-m6: 2 feeder threads per GPU double-buffer I/O & detrend without VRAM bloat;
-             * remaining disjoint cores can run SCHED_IDLE CPU spares when --generate proved beneficial. */
+             * remaining disjoint cores can run CPU spares when --generate proved beneficial. */
             if (!wants_spares) {
                 k_offload = 2 * local_ndevs;
                 if (k_offload > local_budget) k_offload = local_budget;
@@ -728,7 +736,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
         //    WORKER_ROLE_COMPUTE_SPARE_GROUP so CPU finishes 1 file at full multi-core speed.
         // For m0/m3/m4, spawn individual 1-thread SCHED_IDLE spares on disjoint physical cores.
         int local_spares = 0;
-        if (wants_spares && !params->idle) {
+        if (wants_spares) {
             if (mode_uses_direct_eval_grid(params->mode)) {
                 int max_avail = 0;
                 for (int di = 0; di < n_local_doms; di++) {
@@ -770,11 +778,12 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                 double sum_ratio = batch_sum_gpu_cpu_ratio(params, devs, ndevs);
                 int n_cpu_scale = (topo->total_workers > 0) ? topo->total_workers : avail_pus;
                 long total_files = (long)kv_size(params->targets);
+                kt_thread_sched_t sp_sched = batch_spare_sched(params);
                 if (avail_pus >= 1 && batch_direct_eval_use_indep_spares(total_files, sum_ratio, n_cpu_scale, avail_pus)) {
                     for (int k = 0; k < avail_pus; k++) {
                         worker_plan_t wp = {
                             .role = WORKER_ROLE_COMPUTE_SPARE,
-                            .sched = kt_sched_idle(),
+                            .sched = sp_sched,
                             .pool_idx = sp_pools[k],
                             .numa_node_idx = n,
                             .core_idx = sp_cores[k],
@@ -798,7 +807,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                 } else if (avail_pus >= 2) {
                     worker_plan_t wp = {
                         .role = WORKER_ROLE_COMPUTE_SPARE_GROUP,
-                        .sched = kt_sched_idle(),
+                        .sched = sp_sched,
                         .pool_idx = first_pool,
                         .numa_node_idx = n,
                         .core_idx = -1,
@@ -823,6 +832,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                     free(sp_cores);
                 }
             } else {
+                kt_thread_sched_t sp_sched = batch_spare_sched(params);
                 for (int di = 0; di < n_local_doms; di++) {
                     int p = local_doms[di];
                     const l3_domain_t* dom = &topo->domains[p];
@@ -833,7 +843,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                         }
                         worker_plan_t wp = {
                             .role = WORKER_ROLE_COMPUTE_SPARE,
-                            .sched = kt_sched_idle(),
+                            .sched = sp_sched,
                             .pool_idx = p,
                             .numa_node_idx = n,
                             .core_idx = b->core_idx,
@@ -856,7 +866,7 @@ static batch_role_plan_t batch_plan_roles(const topo_config_t* topo, const param
                         }
                         worker_plan_t wp = {
                             .role = WORKER_ROLE_COMPUTE_SPARE,
-                            .sched = kt_sched_idle(),
+                            .sched = sp_sched,
                             .pool_idx = p,
                             .numa_node_idx = n,
                             .core_idx = b->core_idx,
@@ -913,6 +923,7 @@ struct l3_dispatcher {
     const offload_backend_ops_t* offload_ops;
     int failed;
     bool silent_progress;
+    bool lower_main_sched;
 };
 
 static void l3_dispatcher_destroy(l3_dispatcher_t* d);
@@ -1108,6 +1119,9 @@ static bool l3_dispatcher_run(l3_dispatcher_t* d) {
             break;
         }
         created++;
+    }
+    if (d->lower_main_sched && d->params) {
+        (void)kt_apply_thread_sched(batch_default_compute_sched(d->params));
     }
     for (int i = 0; i < created; i++) {
         pthread_join(d->workers[i].thread, NULL);

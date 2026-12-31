@@ -185,6 +185,10 @@ static inline bool vk_os_amd_kfd_l2_bytes(uint32_t vendor_id, uint32_t device_id
 #    include <pthread.h>
 #    include <stdatomic.h>
 #    include <sys/stat.h>
+#    if defined(__linux__)
+#        include <errno.h>
+#        include <sys/resource.h>
+#    endif
 #    if defined(__APPLE__)
 #        include <sys/sysctl.h>
 #    endif
@@ -536,6 +540,15 @@ static inline void* vk_par_worker_posix(void* p) {
     VkParWorkerArg* a = (VkParWorkerArg*)p;
     VkParPoolState* st = a->st;
     size_t wid = a->worker_id;
+#    if defined(__linux__)
+    if (wid > 0u) {
+        errno = 0;
+        int cur = getpriority(PRIO_PROCESS, 0);
+        if ((errno == 0) && cur < 14) {
+            (void)setpriority(PRIO_PROCESS, 0, 14);
+        }
+    }
+#    endif
     for (;;) {
         size_t i = atomic_fetch_add_explicit(&st->next_idx, 1u, memory_order_relaxed);
         if (i >= st->n_items) break;

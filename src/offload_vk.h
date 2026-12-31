@@ -608,7 +608,7 @@ static inline double offload_vk_estimate_cpu_sec(const parameters *params, const
 
 static inline bool offload_vk_hybrid_eval_available(const parameters *params) {
     if (!params || !mode_uses_direct_eval_grid(params->mode)) return false;
-    if (params->idle || params->sweepObserver) return false;
+    if (params->sweepObserver) return false;
     const char *no_sp = getenv("IHSNPEAKS_NO_SPARES");
     if (no_sp && no_sp[0] != '\0' && strcmp(no_sp, "0") != 0) return false;
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -788,7 +788,7 @@ static inline double offload_vk_device_predicted_speedup_ex(const parameters *pa
     if (hybrid) {
         /* Dynamic chunk stealing: GPU and CPU workers run in parallel */
         combined_exec_s = 1.0 / ((1.0 / fmax(gpu_exec_s, 1e-9)) + (0.80 / fmax(cpu_sec, 1e-9)));
-    } else if (!is_eval && has_tun && n_targets > 1.0 && !params->idle) {
+    } else if (!is_eval && has_tun && n_targets > 1.0) {
         bool m0_spares = false;
         if (params->mode == 0) {
             uint32_t m_cap = (tun->max_spares_M > 0U) ? tun->max_spares_M : 20000U;
