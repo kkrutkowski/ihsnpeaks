@@ -1748,6 +1748,7 @@ int main(int argc, char *argv[]) {
                     if (directPool) kt_forpool_destroy(directPool);
                     if (topo) free_topology(topo);
                     free_parameters(&params);
+                    ihs_vk_shutdown();
                     return 1;
                 }
             }
@@ -1773,6 +1774,7 @@ int main(int argc, char *argv[]) {
             if (directPool) kt_forpool_destroy(directPool);
             if (topo) free_topology(topo);
             free_parameters(&params);
+            ihs_vk_shutdown();
             return io_failed ? 1 : 0;
         }
 
